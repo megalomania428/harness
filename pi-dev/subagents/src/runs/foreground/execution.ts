@@ -578,6 +578,7 @@ async function runSingleAttempt(
 		}
 	}
 	const childSessions = options.childSessionFactory ?? childSessionFactory();
+	let cancellationWarning: string | undefined;
 	const exitCode = await new Promise<number>((resolve) => {
 		const jsonlWriter = createJsonlWriter(shared.jsonlPath, { pause() {}, resume() {} });
 		let session: ChildSession | undefined;
@@ -602,10 +603,16 @@ async function runSingleAttempt(
 				timeoutHardFinishTimer = undefined;
 			}
 		};
+		let cancellationPending = false;
 		const abortChild = (): void => {
 			if (!session || sessionSettled || lifecycleFinished) return;
-			void session.abort().catch(() => {
-				// The session settles through its prompt promise; abort failures are not separately actionable.
+			cancellationPending = session.abortRequiresConfirmation === true;
+			void session.abort().then(() => {
+				cancellationPending = false;
+			}, (error) => {
+				cancellationPending = false;
+				const message = `Subagent cancellation failed: ${error instanceof Error ? error.message : String(error)}`;
+				result.error = result.error ? `${result.error}\n${message}` : message;
 			});
 		};
 
@@ -1209,6 +1216,10 @@ async function runSingleAttempt(
 				abortChild();
 				timeoutHardFinishTimer = setTimeout(() => {
 					if (sessionSettled || lifecycleFinished) return;
+					if (cancellationPending) {
+						cancellationWarning = "PI WEB child cancellation is not confirmed; the child may still be running. Check /subagents-web status for the eventual cancellation error.";
+						result.error = `${result.error}\n${cancellationWarning}`;
+					}
 					settle(undefined, true);
 				}, 4000);
 				timeoutHardFinishTimer.unref?.();
@@ -1530,6 +1541,7 @@ async function runSingleAttempt(
 			? `${timeoutMessage}\n\n${result.timeoutRecovery.message}\n\nPartial output before timeout:\n${fullOutput}`
 			: `${timeoutMessage}\n\n${result.timeoutRecovery.message}`;
 	}
+	if (cancellationWarning) fullOutput = `${fullOutput}\n\n${cancellationWarning}`;
 	const completionGuardEnabled = isAgentContract(options.agentContract) ? agent.completionGuard === true : agent.completionGuard !== false;
 	const completionGuard = ((result.exitCode === 0 && !result.error) || toolAvailabilityError) && completionGuardEnabled
 		? evaluateCompletionMutationGuard({

@@ -65,6 +65,10 @@ import { formatControlIntercomMessage, formatControlNoticeMessage, resolveContro
 import { formatSpawnBudget, getSpawnBudgetSnapshot, grantSpawnBudget, preflightSpawnBudget, preflightSpawnBudgetGrant, reserveSpawnBudget } from "../shared/spawn-budget.ts";
 import { claimRunFanoutBatch, claimRunFanoutBatchWithCommit, createRunFanoutBudget, formatRunFanoutBudget, getRunFanoutBudgetSnapshot, readRunFanoutBudgetDescriptor, RunFanoutLimitError, writeRunFanoutBudgetDescriptor } from "../shared/run-fanout-budget.ts";
 import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
+import { hasWebChildCompanionForRun } from "../../web/registry.ts";
+import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
+import { continueWebChild } from "../../web/slash.ts";
+import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
 import { usageBudgetExceededMessage, usageBudgetState, validateUsageBudgetConfig } from "../shared/usage-budget.ts";
 import { intersectSubagentCapabilityCeilings, resolveCurrentSubagentCapabilityCeiling, type ResolvedSubagentCapabilityCeiling } from "../shared/capability-ceiling.ts";
@@ -502,6 +506,8 @@ interface ExecutionContextData {
 	sessionDirForIndex: (idx?: number) => string;
 	sessionFileForIndex: (idx?: number) => string | undefined;
 	sessionFileForTask: ForkSessionFileForTask;
+	/** PI WEB adapter factory; set only when the parent runs inside a PI WEB daemon. */
+	webChildSessionFactory?: WebChildSessionFactory;
 	thinkingOverrideForTask: ThinkingOverrideForTask;
 	artifactConfig: ArtifactConfig;
 	artifactsDir: string;
@@ -4013,6 +4019,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		const launched = await runSync(ctx.cwd, agents, params.agent!, task, compactOptional<Parameters<typeof runSync>[4]>({
 			machine: foregroundMachine,
 			parentProviderRegistry: ctx.modelRegistry,
+			childSessionFactory: data.webChildSessionFactory,
 			remoteReads: foregroundMachine ? readsOverride : undefined,
 			permissions: deps.config.permissions,
 			runtimeSnapshotHost: deps.pi,
@@ -5037,6 +5044,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const normalizedGate = normalizeGateParams(params);
 		if (!normalizedGate.ok) return buildRequestedModeError(params, normalizedGate.error);
 		let requestParams = normalizedGate.params;
+		// PI WEB hosts only foreground children: a launch without async runs in the
+		// foreground there, and only an explicit async request is refused.
+		if (!requestParams.action && requestParams.async === undefined && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
 		const capacityOverrideError = validateWorkflowCapacityOverrides(requestParams);
 		if (capacityOverrideError) return buildRequestedModeError(requestParams, capacityOverrideError);
 		let workflowPreflight: import("../../shared/types.ts").WorkflowPreflight | undefined;
@@ -5134,6 +5144,20 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				const warning = getProjectArtifactPackagingWarning(workflowCwd);
 				if (warning) console.warn(`[pi-subagents] ${warning}`);
 			}
+			let webWorkflowRefusal: string | undefined;
+			try {
+				webWorkflowRefusal = webLaunchRefusal(ctx, {
+					async: requestParams.async !== false,
+					fork: requestParams.context === "fork",
+					chain: (requestParams.chain?.length ?? 0) > 0,
+					tasks: (requestParams.tasks?.length ?? 0) > 0,
+					worktree: (requestParams.worktree ?? deps.config.worktree) === true,
+					cwd: workflowCwd,
+				});
+			} catch (error) {
+				webWorkflowRefusal = error instanceof Error ? error.message : String(error);
+			}
+			if (webWorkflowRefusal) return { content: [{ type: "text", text: webWorkflowRefusal }], isError: true, details: { mode: "workflow", results: [] } };
 			const chatProgressResult = resolveWorkflowChatProgress({ requested: requestParams.chatProgress, parentCwd, workflowCwd, background: requestParams.async !== false });
 			if (chatProgressResult.error) return { content: [{ type: "text", text: chatProgressResult.error }], isError: true, details: { mode: "workflow", results: [] } };
 			const chatProgress = chatProgressResult.projection!;
@@ -6569,6 +6593,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
 			}
 			if (action === "resume") {
+				const webRefusal = webLaunchRefusal(ctx, { action, async: false, fork: false, chain: false, tasks: false, worktree: false, cwd: ctx.cwd });
+				if (webRefusal) return { content: [{ type: "text", text: webRefusal }], isError: true, details: { mode: "management", results: [] } };
 				return resumeAsyncRun(omitUndefinedProperties({ params: paramsWithResolvedCwd, requestCwd, ctx, deps, parentModel: requestParentModel, signal }));
 			}
 			if (action === "steer") {
@@ -6621,6 +6647,32 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				} catch (error) {
 					const text = error instanceof Error ? error.message : String(error);
 					return { content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } };
+				}
+				if (webForegroundByDefault(ctx)
+					&& (!resolved || (resolved.kind === "foreground"
+						&& !deps.state.foregroundControls.get(resolved.id)?.parentWorkflowRunId))) {
+					// PI WEB queues into a running child or continues an idle child in
+					// its own session; workflow-owned steering retains its upstream route.
+					try {
+						const deadline = Date.now() + 30_000;
+						while (resolved?.kind === "foreground"
+							&& deps.state.foregroundControls.has(resolved.id)
+							&& !hasWebChildCompanionForRun(resolved.id)
+							&& Date.now() < deadline) {
+							if (signal?.aborted) throw new Error("The steering request was cancelled before the child was prepared.");
+							await new Promise((resolve) => setTimeout(resolve, 20));
+						}
+						const continued = await continueWebChild(ctx, resolved?.id ?? targetRunId, message, signal, paramsWithResolvedCwd.steeringRecovery !== false);
+						const label = `${continued.ledger.agent} (${continued.ledger.sessionId})`;
+						const text = continued.queued ? `Queued steer for child ${label}.`
+							: continued.outcome === "completed"
+							? `Continued child ${label}:\n\n${continued.text ?? "(no assistant text)"}`
+							: `The continuation turn of child ${label} ${continued.outcome === "aborted" ? "was aborted" : `failed: ${continued.error ?? "unknown error"}`}.`;
+						return { content: [{ type: "text", text }], isError: continued.outcome !== "completed", details: { mode: "management", results: [] } };
+					} catch (error) {
+						const text = error instanceof Error ? error.message : String(error);
+						return { content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } };
+					}
 				}
 				if (resolved?.kind === "nested") return steerNestedRun(omitUndefinedProperties({ target: resolved, message, mode: resolveSteerDeliveryMode(paramsWithResolvedCwd.mode), index: paramsWithResolvedCwd.index, signal }));
 				if (resolved?.kind === "foreground") {
@@ -6764,6 +6816,24 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					}
 				}
 				if (!targetRunId) return { content: [{ type: "text", text: "action='stop' requires id or dir." }], isError: true, details: { mode: "management", results: [] } };
+				if (webForegroundByDefault(ctx)) {
+					try {
+						const children = findWebChildStopAddresses(ctx, targetRunId);
+						if (children.length > 0) {
+							const reason = `stopped by subagent action for ${targetRunId}`;
+							const outcomes = await Promise.allSettled(children.map((child) => {
+								const live = findWebChildren(deps.state, child.sessionId)[0];
+								return live ? live.session.stop(reason) : stopWebChildByLedger(child, reason);
+							}));
+							const failures = outcomes.flatMap((outcome) => outcome.status === "rejected" ? [String(outcome.reason)] : []);
+							const text = failures.length ? `Stop failed for PI WEB child sessions: ${failures.join("; ")}`
+								: `Stopped PI WEB child sessions: ${children.map((child) => child.sessionId).join(", ")}. They stay readable in PI WEB and refuse further turns.`;
+							return { content: [{ type: "text", text }], ...(failures.length ? { isError: true } : {}), details: { mode: "management", results: [] } };
+						}
+					} catch (error) {
+						return { content: [{ type: "text", text: String(error) }], isError: true, details: { mode: "management", results: [] } };
+					}
+				}
 				try {
 					resolved = resolveSubagentRunId(targetRunId, omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps) }));
 				} catch (error) {
@@ -6771,7 +6841,19 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
 				}
 				if (resolved?.kind === "nested") return { content: [{ type: "text", text: "action='stop' supports current-session top-level async runs only." }], isError: true, details: { mode: "management", results: [] } };
-				if (resolved?.kind === "foreground") return { content: [{ type: "text", text: "action='stop' supports async runs only. Use action='interrupt' for foreground runs." }], isError: true, details: { mode: "management", results: [] } };
+				if (resolved?.kind === "foreground") {
+					const webChildren = findWebChildren(deps.state, resolved.id);
+					if (webChildren.length > 0) {
+						const reason = `stopped by subagent action for run ${resolved.id}`;
+						const outcomes = await Promise.allSettled(webChildren.map((child) => child.session.stop(reason)));
+						const failures = outcomes.flatMap((outcome, index) => outcome.status === "rejected" ? [`${webChildren[index]!.sessionId}: ${outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)}`] : []);
+						const text = failures.length > 0
+							? `Stop failed for PI WEB child sessions: ${failures.join("; ")}`
+							: `Stopped PI WEB child sessions of run ${resolved.id}: ${webChildren.map((child) => child.sessionId).join(", ")}. They stay readable in PI WEB and refuse further turns.`;
+						return { content: [{ type: "text", text }], ...(failures.length > 0 ? { isError: true } : {}), details: { mode: "management", results: [] } };
+					}
+					return { content: [{ type: "text", text: "action='stop' supports async runs only. Use action='interrupt' for foreground runs." }], isError: true, details: { mode: "management", results: [] } };
+				}
 				const stopResult = stopAsyncRun(
 					deps.state,
 					resolved?.kind === "async" ? resolved.id : targetRunId,
@@ -6991,8 +7073,27 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const requestedAsync = externalAsyncRequired ? true : effectiveParams.async ?? deps.asyncByDefault;
 		const backgroundRequestedWhileClarifying = (hasChain || hasTasks) && requestedAsync && effectiveParams.clarify === true;
 		const effectiveAsync = requestedAsync && effectiveParams.clarify !== true;
+		if (externalAgent && webForegroundByDefault(ctx)) {
+			return buildRequestedModeError(effectiveParams, `Agent '${externalAgent.name}' uses runner.type='${externalAgent.runner?.type}', which supports async/background execution only; PI WEB hosted children run in the foreground, so this agent cannot run inside PI WEB.`);
+		}
 		if (externalAgent && (!effectiveAsync || effectiveParams.foregroundOnly === true)) {
 			return buildRequestedModeError(effectiveParams, `Agent '${externalAgent.name}' uses runner.type='${externalAgent.runner?.type}', which currently supports async/background execution only. Omit async or pass async:true; clarify and foregroundOnly are unsupported.`);
+		}
+		let webChildSessionFactory: WebChildSessionFactory | undefined;
+		try {
+			const webRefusal = webLaunchRefusal(ctx, {
+				async: effectiveAsync,
+				forceTopLevelAsync: depth === 0 && deps.config.forceTopLevelAsync === true,
+				fork: contextPolicy.usesFork,
+				chain: hasChain,
+				tasks: hasTasks,
+				worktree: effectiveParams.worktree === true,
+				cwd: effectiveCwd,
+			});
+			if (webRefusal) return buildRequestedModeError(effectiveParams, webRefusal);
+			webChildSessionFactory = webChildSessionFactoryFor(deps.state, ctx);
+		} catch (error) {
+			return buildRequestedModeError(effectiveParams, error instanceof Error ? error.message : String(error));
 		}
 		const foregroundTimeout = resolveSingleAgentLaunchTimeout(
 			effectiveParams,
@@ -7087,8 +7188,20 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			await prepareForkSessionForIndex(idx);
 		};
 		const thinkingOverrideForTask: ThinkingOverrideForTask = () => delegatedThinkingOverride;
-		const childSessionFileForTask: ForkSessionFileForTask = (agentName, idx, modelOverride, modelOverrideFromParent, modelOrigin) =>
-			forkSessionFileForTask(agentName, idx, modelOverride, modelOverrideFromParent, modelOrigin) ?? path.join(sessionDirForIndex(idx), "session.jsonl");
+		const webChildSessionFiles = new Map<number, string>();
+		const childSessionFileForTask: ForkSessionFileForTask = (agentName, idx, modelOverride, modelOverrideFromParent, modelOrigin) => {
+			if (webChildSessionFactory) {
+				// One prepared PI WEB session per child index, reused by retried attempts.
+				const key = idx ?? 0;
+				let file = webChildSessionFiles.get(key);
+				if (!file) {
+					file = allocateWebChildSessionFileFor(ctx);
+					webChildSessionFiles.set(key, file);
+				}
+				return file;
+			}
+			return forkSessionFileForTask(agentName, idx, modelOverride, modelOverrideFromParent, modelOrigin) ?? path.join(sessionDirForIndex(idx), "session.jsonl");
+		};
 		const childSessionFileForIndex = (idx?: number) =>
 			path.join(sessionDirForIndex(idx), "session.jsonl");
 		try {
@@ -7175,6 +7288,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			sessionDirForIndex,
 			sessionFileForIndex: childSessionFileForIndex,
 			sessionFileForTask: childSessionFileForTask,
+			webChildSessionFactory,
 			thinkingOverrideForTask,
 			artifactConfig,
 			artifactsDir,
@@ -7421,8 +7535,10 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		ctx: ExtensionContext,
 	): Promise<AgentToolResult<Details>> => {
 		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
-		const requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
+		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
 		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
+		// Same PI WEB default as in execute, decided before the foreground guard.
+		if (requestParams.async === undefined && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
 		const { depth } = checkSubagentDepth(deps.config.maxSubagentDepth, deps.childRuntime);
 		const dispatchParams = applyForceTopLevelAsyncOverride(requestParams, depth, deps.config.forceTopLevelAsync === true);
 		const runsForeground = dispatchParams.clarify === true || (dispatchParams.async ?? deps.asyncByDefault) !== true;

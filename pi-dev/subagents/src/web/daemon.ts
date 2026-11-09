@@ -1,0 +1,308 @@
+/**
+ * The PI WEB session daemon that hosts the current process.
+ *
+ * A session runs inside the daemon process, so the daemon is found through its
+ * owner marker: `<data dir>/sessiond-owner.json` names the owning pid and its
+ * `/proc` start time. `PI_WEB_SESSION=1` alone is not enough because every
+ * process a session spawns inherits it. A process started from pi-web's
+ * daemon entry point without a valid marker is a broken daemon, not "outside
+ * PI WEB": launches fail there instead of falling back to in-process
+ * children nobody can see. The HTTP API is versioned by the
+ * installed pi-web build, so only builds this adapter was written against are
+ * accepted.
+ */
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Agent, WebSocket } from "undici";
+
+export const PI_WEB_SESSION_ENV = "PI_WEB_SESSION";
+export const PI_WEB_OWNER_MARKER = "sessiond-owner.json";
+/** pi-web release whose session daemon HTTP API this adapter implements; its draft builds share the API. */
+export const PI_WEB_SUPPORTED_RUNTIME_VERSIONS: readonly string[] = ["1.202609.0-p8"];
+const SUPPORTED_RUNTIME_VERSION = /^1\.202609\.0-p8(?:\.dev\.\d+\.\d+)?$/;
+
+export function isSupportedPiWebRuntimeVersion(version: string): boolean {
+	return SUPPORTED_RUNTIME_VERSION.test(version);
+}
+export const PI_WEB_SUPPORTED_PI_VERSION = "0.85.1";
+/** Capability a future pi-web announces in `/runtime` when it creates parented child sessions itself. */
+export const PI_WEB_CHILD_PARENT_CAPABILITY = "pi-subagents.child-session.parent.v1";
+const REQUEST_TIMEOUT_MS = 30_000;
+
+export type PiWebEndpoint = { kind: "socket"; socketPath: string } | { kind: "tcp"; host: string; port: number };
+
+export interface PiWebResponse {
+	status: number;
+	body: unknown;
+}
+
+export interface PiWebRuntimeInfo {
+	runtimeVersion: string;
+	piVersion: string;
+	capabilities: string[];
+}
+
+export interface PiWebDaemon {
+	readonly dataDir: string;
+	readonly endpoint: PiWebEndpoint;
+	request(method: "GET" | "POST", route: string, body?: unknown, timeoutMs?: number): Promise<PiWebResponse>;
+	/** Observe transport availability; uncorrelated session errors never reject a turn. */
+	observe(sessionId: string, onEvent?: (event: Record<string, unknown>) => void): Promise<() => void>;
+	/** Health and runtime check, cached after the first success. */
+	runtime(): Promise<PiWebRuntimeInfo>;
+}
+
+interface OwnerMarker {
+	pid: number;
+	processStartTime?: string;
+	endpoint: string;
+}
+
+/** Same rule as pi-web: a configured data dir resolves against the daemon cwd, otherwise `~/.pi-web`. */
+export function piWebDataDir(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
+	const configured = env.PI_WEB_DATA_DIR;
+	if (configured === undefined || configured === "") return path.join(os.homedir(), ".pi-web");
+	return path.resolve(cwd, configured);
+}
+
+/** Field 22 of `/proc/<pid>/stat`, exactly as pi-web records it in the owner marker. */
+export function readProcessStartTime(pid: number): string | undefined {
+	try {
+		const stat = fs.readFileSync(`/proc/${String(pid)}/stat`, "utf8");
+		const closeParen = stat.lastIndexOf(")");
+		if (closeParen === -1) return undefined;
+		return stat.slice(closeParen + 2).split(" ")[19];
+	} catch {
+		return undefined;
+	}
+}
+
+function readOwnerMarker(dataDir: string): OwnerMarker | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(fs.readFileSync(path.join(dataDir, PI_WEB_OWNER_MARKER), "utf8"));
+	} catch {
+		return undefined;
+	}
+	if (!parsed || typeof parsed !== "object") return undefined;
+	const record = parsed as Record<string, unknown>;
+	if (typeof record.pid !== "number" || typeof record.endpoint !== "string") return undefined;
+	if (record.processStartTime !== undefined && typeof record.processStartTime !== "string") return undefined;
+	return { pid: record.pid, endpoint: record.endpoint, ...(typeof record.processStartTime === "string" ? { processStartTime: record.processStartTime } : {}) };
+}
+
+/** The listener the daemon selected, by the same environment rules the daemon used. */
+export function piWebEndpoint(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): { endpoint: PiWebEndpoint; description: string } {
+	const port = env.PI_WEB_SESSIOND_PORT;
+	if (port !== undefined && port !== "") {
+		const host = env.PI_WEB_SESSIOND_HOST ?? "127.0.0.1";
+		const description = `${host}:${port}`;
+		const parsed = Number(port);
+		if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
+			throw new Error(`PI WEB session daemon port '${port}' is not addressable from an extension; configure a fixed PI_WEB_SESSIOND_PORT or use the unix socket.`);
+		}
+		return { endpoint: { kind: "tcp", host, port: parsed }, description };
+	}
+	const configured = env.PI_WEB_SESSIOND_SOCKET;
+	const description = configured ?? path.join(piWebDataDir(env, cwd), "sessiond.sock");
+	return { endpoint: { kind: "socket", socketPath: path.resolve(cwd, description) }, description };
+}
+
+function httpRequest(endpoint: PiWebEndpoint, method: string, route: string, body: unknown, timeoutMs: number): Promise<PiWebResponse> {
+	return new Promise((resolve, reject) => {
+		const payload = body === undefined ? undefined : JSON.stringify(body);
+		const request = http.request({
+			...(endpoint.kind === "socket" ? { socketPath: endpoint.socketPath } : { host: endpoint.host, port: endpoint.port }),
+			method,
+			path: route,
+			headers: payload === undefined ? {} : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) },
+		}, (response) => {
+			const chunks: Buffer[] = [];
+			response.on("data", (chunk: Buffer) => chunks.push(chunk));
+			response.on("end", () => {
+				const text = Buffer.concat(chunks).toString("utf8");
+				let parsed: unknown = text;
+				try {
+					parsed = text ? JSON.parse(text) : undefined;
+				} catch {
+					// Keep the raw text for the error message.
+				}
+				resolve({ status: response.statusCode ?? 0, body: parsed });
+			});
+			response.on("error", reject);
+		});
+		request.setTimeout(timeoutMs, () => request.destroy(new Error(`PI WEB session daemon request ${method} ${route} timed out after ${timeoutMs}ms`)));
+		request.on("error", reject);
+		if (payload !== undefined) request.write(payload);
+		request.end();
+	});
+}
+
+export function piWebErrorText(response: PiWebResponse): string {
+	const body = response.body;
+	if (body && typeof body === "object") {
+		const record = body as Record<string, unknown>;
+		if (typeof record.error === "string") return record.error;
+		if (typeof record.message === "string") return record.message;
+	}
+	return typeof body === "string" && body ? body : `HTTP ${response.status}`;
+}
+
+function createDaemon(dataDir: string, endpoint: PiWebEndpoint): PiWebDaemon {
+	let runtimeInfo: Promise<PiWebRuntimeInfo> | undefined;
+	const daemon: PiWebDaemon = {
+		dataDir,
+		endpoint,
+		request: (method, route, body, timeoutMs = REQUEST_TIMEOUT_MS) => httpRequest(endpoint, method, route, body, timeoutMs),
+		async observe(sessionId, onEvent) {
+			const dispatcher = new Agent(endpoint.kind === "socket"
+				? { connect: { socketPath: endpoint.socketPath } } : {});
+			const host = endpoint.kind === "socket" ? "localhost"
+				: `${endpoint.host.includes(":") ? `[${endpoint.host}]` : endpoint.host}:${endpoint.port}`;
+			let closed = false;
+			let socket: WebSocket | undefined;
+			let retry: ReturnType<typeof setTimeout> | undefined;
+			const connect = (): Promise<void> => new Promise((resolve, reject) => {
+				const next = new WebSocket(`ws://${host}/sessions/${encodeURIComponent(sessionId)}/events`, { dispatcher });
+				socket = next;
+				const timer = setTimeout(() => {
+					next.close();
+					reject(new Error("PI WEB child event subscription timed out"));
+				}, REQUEST_TIMEOUT_MS);
+				next.addEventListener("open", () => {
+					clearTimeout(timer);
+					resolve();
+					if (!onEvent) return;
+					// The endpoint only subscribes: it does not send a join snapshot.
+					void daemon.request("GET", `/sessions/${encodeURIComponent(sessionId)}/status`).then((response) => {
+						if (closed || socket !== next) return;
+						if (response.status !== 200) throw new Error(piWebErrorText(response));
+						onEvent({ type: "status.update", status: response.body });
+					}).catch(() => { next.close(); });
+				}, { once: true });
+				next.addEventListener("error", () => {
+					clearTimeout(timer);
+					reject(new Error("PI WEB child event subscription failed"));
+				}, { once: true });
+				// session.error has no request id or operation source, even for shell
+				// failures. Outcomes come only from the in-process companion registry.
+				next.addEventListener("message", (message) => {
+					if (!onEvent || closed) return;
+					try { onEvent(JSON.parse(String(message.data))); }
+					catch { /* malformed transport frames carry no queue evidence */ }
+				});
+				next.addEventListener("close", () => {
+					if (socket === next) socket = undefined;
+					clearTimeout(timer);
+					reject(new Error("PI WEB child event subscription closed before opening"));
+					if (!closed) {
+						onEvent?.({ type: "pi_subagents_observation_interrupted" });
+						retry = setTimeout(() => { void connect().catch(() => undefined); }, 200);
+						retry.unref?.();
+					}
+				});
+			});
+			const dispose = () => {
+				closed = true;
+				if (retry) clearTimeout(retry);
+				socket?.close();
+				void dispatcher.destroy();
+			};
+			try {
+				await connect();
+				return dispose;
+			} catch (error) {
+				dispose();
+				throw error;
+			}
+		},
+		runtime() {
+			runtimeInfo ??= (async () => {
+				const health = await daemon.request("GET", "/health");
+				const version = (health.body as { version?: { runtimeVersion?: unknown; piVersion?: unknown } } | undefined)?.version;
+				if (health.status !== 200 || (health.body as { ok?: unknown } | undefined)?.ok !== true) {
+					throw new Error(`PI WEB session daemon is not healthy: ${piWebErrorText(health)}`);
+				}
+				const runtimeVersion = typeof version?.runtimeVersion === "string" ? version.runtimeVersion : "";
+				const piVersion = typeof version?.piVersion === "string" ? version.piVersion : "";
+				if (!isSupportedPiWebRuntimeVersion(runtimeVersion)) {
+					throw new Error(`PI WEB ${runtimeVersion || "(unknown version)"} is not supported by pi-subagents PI WEB hosting; supported: ${PI_WEB_SUPPORTED_RUNTIME_VERSIONS.join(", ")} and its draft builds.`);
+				}
+				if (piVersion !== PI_WEB_SUPPORTED_PI_VERSION) {
+					throw new Error(`PI WEB runs Pi ${piVersion || "(unknown)"}; pi-subagents PI WEB hosting requires Pi ${PI_WEB_SUPPORTED_PI_VERSION}.`);
+				}
+				const runtime = await daemon.request("GET", "/runtime");
+				const capabilities = (runtime.body as { capabilities?: unknown } | undefined)?.capabilities;
+				return {
+					runtimeVersion,
+					piVersion,
+					capabilities: Array.isArray(capabilities) ? capabilities.filter((value): value is string => typeof value === "string") : [],
+				};
+			})();
+			runtimeInfo.catch(() => { runtimeInfo = undefined; });
+			return runtimeInfo;
+		},
+	};
+	return daemon;
+}
+
+let detected: { key: string; daemon: PiWebDaemon | undefined } | undefined;
+
+/** True when `entry` resolves to `dist/server/sessiond.js` of an installed pi-web package. */
+export function isPiWebSessiondEntrypoint(entry: string | undefined = process.argv[1]): boolean {
+	if (!entry) return false;
+	let real: string;
+	try {
+		real = fs.realpathSync(entry);
+	} catch {
+		return false;
+	}
+	const server = path.dirname(real);
+	const dist = path.dirname(server);
+	if (path.basename(real) !== "sessiond.js" || path.basename(server) !== "server" || path.basename(dist) !== "dist") return false;
+	try {
+		const name = (JSON.parse(fs.readFileSync(path.join(path.dirname(dist), "package.json"), "utf8")) as { name?: unknown }).name;
+		return typeof name === "string" && /(?:^|\/)pi-web$/.test(name);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The daemon that owns this process, or undefined outside PI WEB (including
+ * processes merely spawned from a PI WEB session). Throws inside a pi-web
+ * daemon process whose owner marker does not name it.
+ */
+export function detectPiWebDaemon(env: NodeJS.ProcessEnv = process.env, entry: string | undefined = process.argv[1]): PiWebDaemon | undefined {
+	if (env[PI_WEB_SESSION_ENV] !== "1") return undefined;
+	const dataDir = piWebDataDir(env);
+	const marker = readOwnerMarker(dataDir);
+	const ownStart = readProcessStartTime(process.pid);
+	const owned = marker !== undefined && marker.pid === process.pid && (marker.processStartTime === undefined || marker.processStartTime === ownStart);
+	if (!owned) {
+		if (isPiWebSessiondEntrypoint(entry)) {
+			throw new Error(`This process is a PI WEB session daemon, but its owner marker ${path.join(dataDir, PI_WEB_OWNER_MARKER)} is missing, unreadable or names another process; pi-subagents does not run children in-process here.`);
+		}
+		return undefined;
+	}
+	const key = `${dataDir}\0${marker.endpoint}`;
+	if (detected?.key === key) return detected.daemon;
+	const { endpoint, description } = piWebEndpoint(env);
+	if (description !== marker.endpoint) {
+		throw new Error(`PI WEB owner marker endpoint '${marker.endpoint}' does not match this process environment ('${description}').`);
+	}
+	detected = { key, daemon: createDaemon(dataDir, endpoint) };
+	return detected.daemon;
+}
+
+/** Testing hook: forget the cached daemon so a test can point the process at another one. */
+export function resetPiWebDaemonDetection(): void {
+	detected = undefined;
+}
+
+/** Exposed for contract tests that drive the adapter against a scripted daemon. */
+export function createPiWebDaemonForTest(dataDir: string, endpoint: PiWebEndpoint): PiWebDaemon {
+	return createDaemon(dataDir, endpoint);
+}

@@ -1,0 +1,405 @@
+/**
+ * The durable contract of a PI WEB hosted child.
+ *
+ * The parent writes a never-executed top-level session file next to its own:
+ * the header names the parent session and its cwd, a `session_info` entry
+ * names the child, and a `custom` entry carries the policy the companion
+ * restores on every open of the child before the model runs. Live state the
+ * policy cannot carry (hook closures) travels through the process registry;
+ * the policy records which closures the launch had, so an open without the
+ * launching run binds each of them explicitly or refuses to run.
+ * The per-child ledger outside the session file records terminal stops and
+ * outcomes, so they survive reconnects, reopens and daemon restarts; a child
+ * without a readable ledger does not run.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { ChildRuntimeConfig } from "../runs/shared/child-runtime-config.ts";
+import { getAgentDir } from "../shared/utils.ts";
+import { PI_WEB_SUPPORTED_PI_VERSION } from "./daemon.ts";
+import type { WebChildTurnOutcome } from "./registry.ts";
+
+export const WEB_CHILD_POLICY_TYPE = "pi-subagents.web-child-policy";
+const SESSION_VERSION = 3;
+
+export type WebSystemPromptMode = "replace" | "append";
+
+/**
+ * The child runtime config as data, plus the paths of the values data cannot
+ * carry (closures, Maps, class instances). `runtimeState` is not recorded: the
+ * child hooks build a fresh child-safe state when it is absent.
+ */
+export interface SerializedChildRuntimeConfig {
+	config: Record<string, unknown>;
+	bindings: string[];
+}
+
+/**
+ * Closures of the launch config that only report to the observing parent run.
+ * An open without that run binds the first two to the ledger and leaves the
+ * others out, which the child hooks treat as "no observer".
+ */
+export const WEB_CHILD_DETACHED_BINDINGS: readonly string[] = [
+	"structuredOutput.capture", "watchdogStatus", "holdFinalDrain", "hasPendingSupervisorRequest", "toolDiagnostic", "runtimeAcknowledgements",
+];
+
+export interface WebChildDetachedSinks {
+	structuredOutput(value: unknown, acceptanceReport: unknown): void;
+	watchdogStatus(event: unknown): void;
+}
+
+export interface WebChildPolicyBody {
+	schemaVersion: 1;
+	piVersion: string;
+	runId: string;
+	agent: string;
+	childIndex: number;
+	cwd: string;
+	parentSessionFile: string;
+	parentSessionId?: string;
+	model?: string;
+	tools?: string[];
+	excludeTools?: string[];
+	systemPromptMode: WebSystemPromptMode;
+	agentPrompt: string;
+	noSkills: boolean;
+	noContextFiles: boolean;
+	runtime: SerializedChildRuntimeConfig;
+}
+
+export interface WebChildPolicy extends WebChildPolicyBody {
+	digest: string;
+}
+
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value && typeof value === "object") {
+		const record = value as Record<string, unknown>;
+		return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+export function webChildPolicyDigest(body: WebChildPolicyBody): string {
+	return createHash("sha256").update(canonicalJson(body)).digest("hex");
+}
+
+function serializeValue(value: unknown, at: string, bindings: string[]): unknown {
+	if (typeof value === "function" || typeof value === "bigint" || typeof value === "symbol") {
+		bindings.push(at);
+		return undefined;
+	}
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map((item, index) => serializeValue(item, `${at}[${index}]`, bindings) ?? null);
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) {
+		bindings.push(at);
+		return undefined;
+	}
+	const result: Record<string, unknown> = {};
+	for (const [key, item] of Object.entries(value)) {
+		const serialized = serializeValue(item, at ? `${at}.${key}` : key, bindings);
+		if (serialized !== undefined) result[key] = serialized;
+	}
+	return result;
+}
+
+export function serializeChildRuntimeConfig(config: ChildRuntimeConfig): SerializedChildRuntimeConfig {
+	const { runtimeState: _runtimeState, ...rest } = config;
+	const bindings: string[] = [];
+	const serialized = serializeValue(rest, "", bindings) as Record<string, unknown>;
+	return { config: serialized, bindings };
+}
+
+/**
+ * Rebuild the runtime config for an open without the launching run. Every
+ * closure the launch had is either bound to a detached sink or known to be an
+ * optional observer; anything else cannot be restored and is an error.
+ */
+export function deserializeChildRuntimeConfig(serialized: SerializedChildRuntimeConfig, sinks: WebChildDetachedSinks): ChildRuntimeConfig {
+	const unsupported = serialized.bindings.filter((binding) => !WEB_CHILD_DETACHED_BINDINGS.includes(binding));
+	if (unsupported.length > 0) {
+		throw new Error(`the agent runtime needs ${unsupported.join(", ")} of the run that launched it, which cannot be restored without that run`);
+	}
+	const config = structuredClone(serialized.config) as unknown as ChildRuntimeConfig;
+	if (serialized.bindings.includes("structuredOutput.capture") && config.structuredOutput) {
+		config.structuredOutput = { ...config.structuredOutput, capture: (value, acceptanceReport) => sinks.structuredOutput(value, acceptanceReport) };
+	}
+	if (serialized.bindings.includes("watchdogStatus")) config.watchdogStatus = (event) => sinks.watchdogStatus(event);
+	return config;
+}
+
+export function createWebChildPolicy(body: Omit<WebChildPolicyBody, "schemaVersion" | "piVersion">): WebChildPolicy {
+	const complete: WebChildPolicyBody = { schemaVersion: 1, piVersion: PI_WEB_SUPPORTED_PI_VERSION, ...body };
+	return { ...complete, digest: webChildPolicyDigest(complete) };
+}
+
+/** Parse and verify a policy entry; returns an error text for anything not exactly as written. */
+export function verifyWebChildPolicy(data: unknown): { policy: WebChildPolicy } | { error: string } {
+	if (!data || typeof data !== "object") return { error: "the policy entry is not an object" };
+	const policy = data as Partial<WebChildPolicy>;
+	if (policy.schemaVersion !== 1) return { error: `unsupported policy schema ${String(policy.schemaVersion)}` };
+	if (typeof policy.digest !== "string") return { error: "the policy has no digest" };
+	const { digest, ...body } = policy as WebChildPolicy;
+	if (webChildPolicyDigest(body) !== digest) return { error: "the policy digest does not match its content" };
+	if (typeof body.runId !== "string" || typeof body.agent !== "string" || typeof body.cwd !== "string" || typeof body.agentPrompt !== "string") {
+		return { error: "the policy is missing required fields" };
+	}
+	if (body.systemPromptMode !== "replace" && body.systemPromptMode !== "append") return { error: "the policy has an unknown system prompt mode" };
+	const runtime = body.runtime as Partial<SerializedChildRuntimeConfig> | undefined;
+	if (!runtime || typeof runtime.config !== "object" || runtime.config === null || !Array.isArray(runtime.bindings) || !runtime.bindings.every((binding) => typeof binding === "string")) {
+		return { error: "the policy has no valid runtime config" };
+	}
+	return { policy: policy as WebChildPolicy };
+}
+
+/** Find the policy entry of a session, if it is a PI WEB hosted child. */
+export function findWebChildPolicyEntry(entries: readonly unknown[]): unknown | undefined {
+	for (const entry of entries) {
+		const record = entry as { type?: unknown; customType?: unknown; data?: unknown };
+		if (record?.type === "custom" && record.customType === WEB_CHILD_POLICY_TYPE) return record.data ?? null;
+	}
+	return undefined;
+}
+
+export interface WebChildSessionAllocation {
+	sessionId: string;
+	sessionFile: string;
+	timestamp: string;
+}
+
+function entryId(): string {
+	return randomUUID().slice(0, 8);
+}
+
+/** Choose the id and file name of a new child in the parent's session directory, the way Pi names sessions. */
+export function allocateWebChildSessionFile(sessionDir: string): WebChildSessionAllocation {
+	const sessionId = randomUUID();
+	const timestamp = new Date().toISOString();
+	return { sessionId, timestamp, sessionFile: path.join(sessionDir, `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`) };
+}
+
+/** Recover the allocation from a file name produced by `allocateWebChildSessionFile`. */
+export function parseWebChildSessionFile(sessionFile: string): WebChildSessionAllocation | undefined {
+	const match = /^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)_([0-9a-f-]{36})\.jsonl$/.exec(path.basename(sessionFile));
+	if (!match) return undefined;
+	const [, stamp, sessionId] = match;
+	const timestamp = `${stamp!.slice(0, 13)}:${stamp!.slice(14, 16)}:${stamp!.slice(17, 19)}.${stamp!.slice(20, 23)}Z`;
+	return { sessionId: sessionId!, timestamp, sessionFile };
+}
+
+/** Atomically write a fresh, never-executed child session file. */
+export function prepareWebChildSessionFile(input: { allocation: WebChildSessionAllocation; parentSessionFile: string; cwd: string; name: string; policy: WebChildPolicy }): void {
+	const { sessionId, sessionFile, timestamp } = input.allocation;
+	const infoId = entryId();
+	let policyId = entryId();
+	while (policyId === infoId) policyId = entryId();
+	const lines = [
+		{ type: "session", version: SESSION_VERSION, id: sessionId, timestamp, cwd: input.cwd, parentSession: input.parentSessionFile, piSubagentsChild: true },
+		{ type: "session_info", id: infoId, parentId: null, timestamp, name: input.name.replace(/[\r\n]+/g, " ").trim() || input.policy.agent },
+		{ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: input.policy, id: policyId, parentId: infoId, timestamp },
+	];
+	const content = `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
+	const sessionDir = path.dirname(sessionFile);
+	const temporary = path.join(sessionDir, `.${path.basename(sessionFile)}.${process.pid}.tmp`);
+	fs.mkdirSync(sessionDir, { recursive: true });
+	try {
+		fs.writeFileSync(temporary, content, { flag: "wx" });
+		if (fs.existsSync(sessionFile)) throw new Error(`Child session file already exists: ${sessionFile}`);
+		fs.renameSync(temporary, sessionFile);
+	} catch (error) {
+		fs.rmSync(temporary, { force: true });
+		throw error;
+	}
+}
+
+export type WebChildLedgerState = "prepared" | "running" | "settled" | "failed" | "aborted" | "stopped" | "unknown";
+
+const WEB_CHILD_LEDGER_STATES: readonly WebChildLedgerState[] = ["prepared", "running", "settled", "failed", "aborted", "stopped", "unknown"];
+
+export interface WebChildLedger {
+	schemaVersion: 1;
+	sessionId: string;
+	sessionFile: string;
+	cwd: string;
+	parentSessionFile: string;
+	runId: string;
+	agent: string;
+	digest: string;
+	state: WebChildLedgerState;
+	updatedAt: string;
+	error?: string;
+	terminated?: { at: string; reason: string };
+	/** Outcome of the last turn that carried a correlated request, written by the companion. */
+	lastTurn?: { requestIds: string[]; outcome: WebChildTurnOutcome; at: string; error?: string };
+	/** Structured output captured while no launching run observed the child. */
+	structuredOutput?: { value: unknown; acceptanceReport?: unknown; at: string };
+	/** Last watchdog status reported while no launching run observed the child. */
+	watchdog?: { event: unknown; at: string };
+	/** Tool calls counted against the agent's tool budget over every open of the child. */
+	toolBudgetUsed?: number;
+}
+
+export function webChildLedgerDir(): string {
+	return path.join(getAgentDir(), "pi-subagents", "web-children");
+}
+
+function ledgerPath(sessionId: string): string {
+	if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sessionId)) throw new Error(`Invalid child session id '${sessionId}'.`);
+	return path.join(webChildLedgerDir(), `${sessionId}.json`);
+}
+
+/** The ledger of a child, or why there is none usable. */
+export function loadWebChildLedger(sessionId: string): { ledger: WebChildLedger } | { error: string; missing?: boolean } {
+	let target: string;
+	try {
+		target = ledgerPath(sessionId);
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+	let text: string;
+	try {
+		text = fs.readFileSync(target, "utf8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return { missing: code === "ENOENT", error: code === "ENOENT" ? `the child has no pi-subagents ledger (${target})` : `the pi-subagents ledger ${target} cannot be read: ${(error as Error).message}` };
+	}
+	let parsed: Partial<WebChildLedger>;
+	try {
+		parsed = JSON.parse(text) as Partial<WebChildLedger>;
+	} catch {
+		return { error: `the pi-subagents ledger ${target} is not valid JSON` };
+	}
+	if (parsed?.schemaVersion !== 1 || parsed.sessionId !== sessionId || typeof parsed.digest !== "string") {
+		return { error: `the pi-subagents ledger ${target} does not describe this child` };
+	}
+	// A damaged ledger may have lost its tombstone, so anything but the full
+	// shape written by this package is unusable.
+	const strings = ["sessionFile", "cwd", "parentSessionFile", "runId", "agent", "updatedAt"] as const;
+	const terminated = parsed.terminated;
+	if (
+		strings.some((key) => typeof parsed[key] !== "string")
+		|| !WEB_CHILD_LEDGER_STATES.includes(parsed.state as WebChildLedgerState)
+		|| (terminated !== undefined && (typeof terminated !== "object" || terminated === null || typeof terminated.reason !== "string" || typeof terminated.at !== "string"))
+		|| (parsed.state === "stopped" && terminated === undefined)
+		|| (parsed.toolBudgetUsed !== undefined && !(Number.isSafeInteger(parsed.toolBudgetUsed) && parsed.toolBudgetUsed >= 0))
+	) {
+		return { error: `the pi-subagents ledger ${target} is incomplete or damaged` };
+	}
+	return { ledger: parsed as WebChildLedger };
+}
+
+/** Read a bounded header prefix, never the session's message history. */
+export function readWebSessionHeader(file: string): Record<string, unknown> | undefined {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(file, "r");
+		const buffer = Buffer.alloc(1024);
+		const chunks: Buffer[] = [];
+		for (let total = 0; total < 65536; total += buffer.length) {
+			const count = fs.readSync(fd, buffer, 0, buffer.length, null);
+			const newline = buffer.subarray(0, count).indexOf(10);
+			chunks.push(Buffer.from(buffer.subarray(0, newline < 0 ? count : newline)));
+			if (newline >= 0 || count === 0) {
+				const header: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+				return header && typeof header === "object"
+					? header as Record<string, unknown> : undefined;
+			}
+		}
+	} catch { /* no trustworthy header */ }
+	finally {
+		if (fd !== undefined) {
+			try { fs.closeSync(fd); } catch { /* header recovery is best effort */ }
+		}
+	}
+	return undefined;
+}
+
+export function hasWebChildLedger(sessionId: string): boolean {
+	try { fs.lstatSync(ledgerPath(sessionId)); return true; }
+	catch { return false; }
+}
+
+export function readWebChildLedger(sessionId: string): WebChildLedger | undefined {
+	const loaded = loadWebChildLedger(sessionId);
+	return "ledger" in loaded ? loaded.ledger : undefined;
+}
+
+export function writeWebChildLedger(ledger: WebChildLedger): void {
+	const target = ledgerPath(ledger.sessionId);
+	fs.mkdirSync(path.dirname(target), { recursive: true });
+	const temporary = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+	// The ledger carries terminal stops: flush the file and the rename, so a
+	// crash cannot bring back an older version without the tombstone.
+	try {
+		const fd = fs.openSync(temporary, "w");
+		try {
+			fs.writeFileSync(fd, `${JSON.stringify(ledger, null, 2)}\n`);
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(temporary, target);
+	} catch (error) {
+		try { fs.rmSync(temporary, { force: true }); } catch { /* preserve the write error */ }
+		throw error;
+	}
+	syncDirectory(path.dirname(target));
+}
+
+/** Errors of platforms that cannot open or flush a directory at all. */
+const DIRECTORY_SYNC_UNSUPPORTED = new Set(["EISDIR", "EINVAL", "ENOTSUP", "EPERM", "EBADF"]);
+
+function syncDirectory(dir: string): void {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(dir, "r");
+		fs.fsyncSync(fd);
+	} catch (error) {
+		// Where a directory cannot be flushed the file itself is; a failing flush
+		// (EIO and the like) may lose the rename and is a failed write.
+		if (!DIRECTORY_SYNC_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+}
+
+/** Record the terminal stop of a child; a stop that cannot be recorded throws. */
+export function recordWebChildTombstone(sessionId: string, reason: string): WebChildLedger {
+	const loaded = loadWebChildLedger(sessionId);
+	if (!("ledger" in loaded)) throw new Error(`the stop could not be recorded: ${loaded.error}`);
+	const recorded = updateWebChildLedger(sessionId, { state: "stopped", terminated: { at: new Date().toISOString(), reason } });
+	if (!recorded) throw new Error("the stop could not be recorded: the child state file disappeared");
+	return recorded;
+}
+
+export function updateWebChildLedger(sessionId: string, update: Partial<Omit<WebChildLedger, "schemaVersion" | "sessionId">>): WebChildLedger | undefined {
+	const current = readWebChildLedger(sessionId);
+	if (!current) return undefined;
+	// A terminal stop is final: later outcome updates never clear it.
+	const next: WebChildLedger = { ...current, ...update, terminated: current.terminated ?? update.terminated, updatedAt: new Date().toISOString() };
+	if (current.terminated) next.state = "stopped";
+	writeWebChildLedger(next);
+	return next;
+}
+
+export function listWebChildLedgers(parentSessionFile?: string, problems?: string[]): WebChildLedger[] {
+	let names: string[];
+	try {
+		names = fs.readdirSync(webChildLedgerDir());
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") problems?.push(`Cannot list PI WEB child ledgers: ${String(error)}`);
+		return [];
+	}
+	return names
+		.filter((name) => name.endsWith(".json"))
+		.map((name) => {
+			const loaded = loadWebChildLedger(name.slice(0, -".json".length));
+			if ("ledger" in loaded) return loaded.ledger;
+			problems?.push(loaded.error);
+			return undefined;
+		})
+		.filter((ledger): ledger is WebChildLedger => ledger !== undefined && (parentSessionFile === undefined || ledger.parentSessionFile === parentSessionFile))
+		.sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
+}

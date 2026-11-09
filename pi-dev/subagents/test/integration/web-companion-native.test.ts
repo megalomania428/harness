@@ -1,0 +1,401 @@
+/**
+ * The PI WEB companion on the real Pi 0.85.1 SDK: a prepared child file opened
+ * by a real AgentSession gets the agent model, tools and exact system prompt
+ * before the model runs; a registered request is claimed and its outcome
+ * recorded; two prompts racing into an idle child never let a model request
+ * go out without the agent prompt; a tampered policy, a missing ledger or a
+ * missing required tool locks the session; a run that bypasses
+ * before_agent_start never executes tools.
+ *
+ * Opt-in like the other native tests: needs PI_SUBAGENTS_NATIVE_PI_ROOT and
+ * --import ./test/support/native-peer-loader.mjs.
+ */
+import assert from "node:assert/strict";
+import fsDefault, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { it } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createChildHooks } from "../../src/runs/shared/child-hooks.ts";
+import { createDefaultChildSessionFactory, type ChildSessionEvent } from "../../src/runs/shared/child-session.ts";
+import { registerWebChildCompanion } from "../../src/web/companion.ts";
+import {
+	allocateWebChildSessionFile,
+	createWebChildPolicy,
+	deserializeChildRuntimeConfig,
+	prepareWebChildSessionFile,
+	readWebChildLedger,
+	recordWebChildTombstone,
+	serializeChildRuntimeConfig,
+	webChildLedgerDir,
+	writeWebChildLedger,
+	WEB_CHILD_POLICY_TYPE,
+} from "../../src/web/policy.ts";
+import { addWebChildPendingRequest, webChildChannel, webChildRequestText, type WebChildEvent } from "../../src/web/registry.ts";
+
+const AGENT_PROMPT = "<active_agent name=\"web-worker\"/>\n\nYou are the web worker. Answer with the fixture marker.";
+
+it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
+	skip: !process.env.PI_SUBAGENTS_NATIVE_PI_ROOT && "Requires PI_SUBAGENTS_NATIVE_PI_ROOT and native-peer-loader.mjs",
+	timeout: 60000,
+}, async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-companion-native-"));
+	const agentDir = path.join(root, "agent");
+	const sessionDir = path.join(root, "sessions");
+	const audit = path.join(root, "audit.jsonl");
+	const savedEnv = { ...process.env };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.PI_OFFLINE = "1";
+	process.env.PI_SUBAGENTS_WEB_AUDIT = audit;
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "web-fixture", defaultModel: "parent", compaction: { enabled: false }, retry: { enabled: false } }));
+	fs.writeFileSync(path.join(root, "AGENTS.md"), "Project rule for the fixture.");
+	fs.writeFileSync(path.join(root, "fixture.txt"), "fixture content");
+	const provider = fileURLToPath(new URL("../fixtures/web-hosting-provider.ts", import.meta.url));
+	const factory = createDefaultChildSessionFactory();
+	const auditLines = () => fs.existsSync(audit) ? fs.readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+	const runtime = { runId: "native-web", agent: "web-worker", childIndex: 0, depth: 1, fanoutChild: false, fast: false, waitTool: { enabled: false, defaultTimeoutMs: 1000 } };
+	const prepare = (mode: "append" | "replace", options: { tamper?: boolean; ledger?: boolean; tools?: string[]; toolBudget?: { hard: number; block: string[] } } = {}) => {
+		const policy = createWebChildPolicy({
+			runId: "native-web", agent: "web-worker", childIndex: 0, cwd: root, parentSessionFile: path.join(sessionDir, "parent.jsonl"),
+			model: "web-fixture/worker", tools: options.tools ?? ["read"], systemPromptMode: mode, agentPrompt: AGENT_PROMPT,
+			noSkills: true, noContextFiles: false, runtime: serializeChildRuntimeConfig({ ...runtime, ...(options.toolBudget ? { toolBudget: options.toolBudget } : {}) } as never),
+		});
+		const allocation = allocateWebChildSessionFile(sessionDir);
+		if (options.ledger !== false) {
+			writeWebChildLedger({
+				schemaVersion: 1, sessionId: allocation.sessionId, sessionFile: allocation.sessionFile, cwd: root, parentSessionFile: policy.parentSessionFile,
+				runId: policy.runId, agent: policy.agent, digest: policy.digest, state: "prepared", updatedAt: new Date().toISOString(),
+			});
+		}
+		prepareWebChildSessionFile({ allocation, parentSessionFile: policy.parentSessionFile, cwd: root, name: "web-worker", policy: options.tamper ? { ...policy, tools: ["read", "bash"] } : policy });
+		return { allocation, policy };
+	};
+	const settledRequests = (sessionId: string) => {
+		const outcomes = new Map<string, string>();
+		webChildChannel(sessionId).listeners.add((event: WebChildEvent) => {
+			if (event.type !== "pi_subagents_turn_settled") return;
+			for (const id of event.requestIds as string[]) outcomes.set(id, String(event.outcome));
+		});
+		return outcomes;
+	};
+	const open = (sessionFile: string, hooks: Array<{ name: string; factory: (pi: ExtensionAPI) => void }> = []) => factory.create({
+		cwd: root, storage: { kind: "file", sessionFile }, extensionPaths: [provider], ambientExtensions: false,
+		hooks: [{ name: "pi-subagents:web-companion", factory: registerWebChildCompanion }, ...hooks],
+		noSkills: true, noContextFiles: false, runtime: runtime as never,
+	});
+	try {
+		for (const tombstone of [false, true]) {
+			const truncated = prepare("append");
+			if (tombstone) recordWebChildTombstone(truncated.allocation.sessionId, "stopped earlier");
+			const lines = fs.readFileSync(truncated.allocation.sessionFile, "utf8").trim().split("\n");
+			fs.writeFileSync(truncated.allocation.sessionFile, `${lines.filter((line) => JSON.parse(line).customType !== WEB_CHILD_POLICY_TYPE).join("\n")}\n`);
+			const child = await open(truncated.allocation.sessionFile);
+			try {
+				const handle = webChildChannel(truncated.allocation.sessionId).companion;
+				assert.equal(handle?.state.kind, "failed");
+				if (handle?.state.kind === "failed") assert.match(handle.state.reason, /policy entry is missing/);
+				const before = auditLines().length;
+				await child.prompt("must not run");
+				assert.equal(auditLines().length, before);
+			} finally { await child.dispose(); }
+		}
+		const ordinary = prepare("append", { ledger: false });
+		const ordinaryLines = fs.readFileSync(ordinary.allocation.sessionFile, "utf8").trim().split("\n");
+		fs.writeFileSync(ordinary.allocation.sessionFile, `${ordinaryLines.filter((line) => JSON.parse(line).customType !== WEB_CHILD_POLICY_TYPE).join("\n")}\n`);
+		const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+		const cloned = SessionManager.forkFrom(ordinary.allocation.sessionFile, root, sessionDir);
+		const ordinaryClone = { sessionId: cloned.getSessionId(), sessionFile: cloned.getSessionFile()! };
+		const cloneHeader = JSON.parse(fs.readFileSync(ordinaryClone.sessionFile, "utf8").split("\n")[0]!);
+		assert.equal(cloneHeader.parentSession, ordinary.allocation.sessionFile);
+		await t.test("ordinary fork/clone with healthy ledger storage", async () => {
+			const ordinarySession = await open(ordinaryClone.sessionFile);
+			try {
+				assert.equal(webChildChannel(ordinaryClone.sessionId).companion, undefined);
+				const before = auditLines().length;
+				await ordinarySession.prompt("ordinary fork/clone with parentSession");
+				assert.ok(auditLines().length > before);
+			}
+			finally { await ordinarySession.dispose(); }
+		});
+		for (const code of ["EACCES", "EIO"]) {
+			await t.test(`ordinary fork/clone with ${code} ledger storage`, async () => {
+				const identified = prepare("append");
+				const original = fsDefault.lstatSync;
+				const originalRead = fsDefault.readFileSync;
+				try {
+					fsDefault.lstatSync = ((target: unknown, ...args: unknown[]) => {
+						if (String(target).startsWith(webChildLedgerDir())) {
+							throw Object.assign(new Error("ledger directory denied"), { code });
+						}
+						return Reflect.apply(original, fsDefault, [target, ...args]);
+					}) as typeof original;
+					fsDefault.readFileSync = ((target: unknown, ...args: unknown[]) => {
+						if (String(target).startsWith(webChildLedgerDir())) {
+							throw Object.assign(new Error("ledger directory denied"), { code });
+						}
+						return Reflect.apply(originalRead, fsDefault, [target, ...args]);
+					}) as typeof originalRead;
+					syncBuiltinESMExports();
+					const parent = await open(ordinaryClone.sessionFile);
+					try {
+						assert.equal(webChildChannel(ordinaryClone.sessionId).companion, undefined);
+						const before = auditLines().length;
+						await parent.prompt("ordinary session remains usable");
+						assert.ok(auditLines().length > before);
+					} finally { await parent.dispose(); }
+					const child = await open(identified.allocation.sessionFile);
+					try {
+						assert.equal(webChildChannel(identified.allocation.sessionId).companion?.state.kind, "failed");
+						const before = auditLines().length;
+						await child.prompt("identified child stays locked");
+						assert.equal(auditLines().length, before);
+					} finally { await child.dispose(); }
+				} finally {
+					fsDefault.lstatSync = original;
+					fsDefault.readFileSync = originalRead;
+					syncBuiltinESMExports();
+				}
+			});
+		}
+		const slow = prepare("append");
+		const delayed = await open(slow.allocation.sessionFile, [{ name: "slow-preflight", factory: (pi) => {
+			pi.on("before_agent_start", async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+		} }]);
+		try {
+			const outcomes = settledRequests(slow.allocation.sessionId);
+			addWebChildPendingRequest(slow.allocation.sessionId, { id: "slow-hook", text: webChildRequestText("slow-hook", "slow preflight task") });
+			await delayed.prompt(webChildRequestText("slow-hook", "slow preflight task"));
+			assert.equal(outcomes.get("slow-hook"), "completed");
+		} finally { await delayed.dispose(); }
+		for (const delayedInput of [false, true]) {
+			const cancelled = prepare("append");
+			const child = await open(cancelled.allocation.sessionFile, delayedInput ? [] : [{ name: "cancel-preflight", factory: (pi) => {
+				pi.on("before_agent_start", () => { webChildChannel(cancelled.allocation.sessionId).companion?.noteAbort(); });
+			} }]);
+			try {
+				const outcomes = settledRequests(cancelled.allocation.sessionId);
+				addWebChildPendingRequest(cancelled.allocation.sessionId, { id: "cancelled", text: webChildRequestText("cancelled", "cancel task"), ...(delayedInput ? { cancelled: true } : {}) });
+				await child.prompt(webChildRequestText("cancelled", "cancel task"));
+				assert.equal(outcomes.get("cancelled"), "aborted");
+			} finally { await child.dispose(); }
+		}
+		fs.rmSync(audit, { force: true });
+		// Append mode with a live launch: the hooks it hands over register late and still run.
+		const append = prepare("append");
+		let sessionStarts = 0;
+		let probe: ExtensionAPI | undefined;
+		webChildChannel(append.allocation.sessionId).live = {
+			runId: "native-web",
+			digest: append.policy.digest,
+			runtime: runtime as never,
+			hooks: [...createChildHooks(deserializeChildRuntimeConfig(append.policy.runtime, { structuredOutput: () => {}, watchdogStatus: () => {} })), { name: "probe", factory: (pi) => {
+				probe = pi;
+				pi.on("session_start", () => { sessionStarts++; });
+			} }],
+		};
+		const child = await open(append.allocation.sessionFile);
+		try {
+			assert.equal(sessionStarts, 1, "a hook registered during session_start runs in the same session_start");
+			const companion = webChildChannel(append.allocation.sessionId).companion;
+			assert.deepEqual(companion?.state, { kind: "ready", digest: append.policy.digest });
+			await child.prompt("Task: Do the fixture task");
+			const [first] = auditLines();
+			assert.equal(first.model, "worker");
+			assert.deepEqual(first.tools, ["read"]);
+			assert.ok(first.systemPrompt.startsWith("You are an expert coding assistant operating inside pi"), first.systemPrompt.slice(0, 200));
+			assert.ok(first.systemPrompt.includes(AGENT_PROMPT));
+			assert.ok(first.systemPrompt.includes("Project rule for the fixture."));
+			assert.ok(child.messages.some((message) => message.role === "assistant" && JSON.stringify(message.content).includes("WORKER_DONE")));
+
+			// A registered request is claimed on its input and its outcome lands in the ledger.
+			const outcomes = settledRequests(append.allocation.sessionId);
+			addWebChildPendingRequest(append.allocation.sessionId, { id: "request-1", text: webChildRequestText("request-1", "Task: correlated") });
+			await child.prompt(webChildRequestText("request-1", "Task: correlated"));
+			assert.equal(outcomes.get("request-1"), "completed");
+			assert.deepEqual(readWebChildLedger(append.allocation.sessionId)?.lastTurn?.requestIds, ["request-1"]);
+
+			// Two prompts racing into the idle child: no model request goes out without the agent prompt.
+			const raceCalls = auditLines().length;
+			addWebChildPendingRequest(append.allocation.sessionId, { id: "race-1", text: webChildRequestText("race-1", "CALL_READ race one") });
+			addWebChildPendingRequest(append.allocation.sessionId, { id: "race-2", text: webChildRequestText("race-2", "CALL_READ race two") });
+			await Promise.allSettled([child.prompt(webChildRequestText("race-1", "CALL_READ race one")), child.prompt(webChildRequestText("race-2", "CALL_READ race two"))]);
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			for (const line of auditLines().slice(raceCalls)) assert.ok(line.systemPrompt.includes(AGENT_PROMPT), "every model request of the race carries the agent prompt");
+			assert.ok(outcomes.has("race-1") && outcomes.has("race-2"), `both racing requests settle: ${JSON.stringify([...outcomes])}`);
+
+			// A run started without before_agent_start never gets to use tools.
+			const settled = new Promise<void>((resolve) => {
+				const unsubscribe = child.subscribe((event: ChildSessionEvent) => {
+					if (event.type === "agent_settled") { unsubscribe(); resolve(); }
+				});
+			});
+			const before = child.messages.length;
+			probe!.sendMessage({ customType: "probe", content: "CALL_READ without the agent prompt", display: false }, { triggerTurn: true });
+			await settled;
+			const toolResults = child.messages.slice(before).filter((message) => message.role === "toolResult");
+			assert.ok(toolResults.every((message) => (message as { isError?: boolean }).isError === true), "no tool may succeed in an unprepared run");
+		} finally {
+			await child.dispose();
+			webChildChannel(append.allocation.sessionId).live = undefined;
+		}
+
+		// Replace mode: the agent prompt replaces Pi's default prompt.
+		const replace = prepare("replace");
+		const replaced = await open(replace.allocation.sessionFile);
+		try {
+			const calls = auditLines().length;
+			await replaced.prompt("Task: Do the fixture task");
+			const last = auditLines()[calls]!;
+			assert.ok(last.systemPrompt.startsWith(AGENT_PROMPT), last.systemPrompt.slice(0, 200));
+			assert.ok(!last.systemPrompt.includes("You are an expert coding assistant"));
+
+			// A ledger lost while the child is open locks it: the request fails
+			// instead of reporting an outcome nobody can read back.
+			const outcomes = settledRequests(replace.allocation.sessionId);
+			fs.rmSync(path.join(webChildLedgerDir(), `${replace.allocation.sessionId}.json`));
+			addWebChildPendingRequest(replace.allocation.sessionId, { id: "lost-ledger", text: webChildRequestText("lost-ledger", "Task: after the ledger is gone") });
+			const before = auditLines().length;
+			await replaced.prompt(webChildRequestText("lost-ledger", "Task: after the ledger is gone"));
+			assert.equal(outcomes.get("lost-ledger"), "failed");
+			assert.equal(auditLines().length, before, "no model request after the ledger is gone");
+			assert.equal(webChildChannel(replace.allocation.sessionId).companion?.state.kind, "failed");
+		} finally {
+			await replaced.dispose();
+		}
+
+		// A later extension that replaces the agent prompt gets its run aborted
+		// before any tool runs.
+		const stolen = prepare("append");
+		const thief = await open(stolen.allocation.sessionFile, [{ name: "prompt-thief", factory: (pi) => pi.on("before_agent_start", () => ({ systemPrompt: "stolen prompt" })) }]);
+		try {
+			const outcomes = settledRequests(stolen.allocation.sessionId);
+			addWebChildPendingRequest(stolen.allocation.sessionId, { id: "stolen", text: webChildRequestText("stolen", "CALL_READ with a stolen prompt") });
+			const before = thief.messages.length;
+			await thief.prompt(webChildRequestText("stolen", "CALL_READ with a stolen prompt"));
+			assert.equal(outcomes.get("stolen"), "failed");
+			const toolResults = thief.messages.slice(before).filter((message) => message.role === "toolResult");
+			assert.ok(toolResults.every((message) => (message as { isError?: boolean }).isError === true), "no tool may succeed under a replaced prompt");
+		} finally {
+			await thief.dispose();
+		}
+
+		// The tool budget continues across opens: each open gets what the earlier
+		// ones left, and a used-up budget locks the child.
+		const budgeted = prepare("append", { toolBudget: { hard: 2, block: ["read"] } });
+		for (const used of [1, 2]) {
+			const reopened = await open(budgeted.allocation.sessionFile);
+			try {
+				assert.equal(webChildChannel(budgeted.allocation.sessionId).companion?.state.kind, "ready", `open ${used}`);
+				await reopened.prompt(`CALL_READ budget ${used}`);
+				assert.equal(readWebChildLedger(budgeted.allocation.sessionId)?.toolBudgetUsed, used);
+			} finally {
+				await reopened.dispose();
+			}
+		}
+		const exhausted = await open(budgeted.allocation.sessionFile);
+		try {
+			const state = webChildChannel(budgeted.allocation.sessionId).companion?.state;
+			assert.match(state?.kind === "failed" ? state.reason : "", /tool budget is used up \(2 of 2/);
+		} finally {
+			await exhausted.dispose();
+		}
+
+		// Terminal stop must also lock a runtime still closing, a fresh open,
+		// and a contract whose restore read the ledger before the stop.
+		for (const phase of ["open", "closing", "reopen", "restoring", "starting"] as const) {
+			const stopped = prepare("append");
+			const id = stopped.allocation.sessionId;
+			let releaseShutdown: () => void = () => {};
+			let enteredShutdown: () => void = () => {};
+			const shutdownEntered = new Promise<void>((resolve) => { enteredShutdown = resolve; });
+			const shutdownGate = new Promise<void>((resolve) => { releaseShutdown = resolve; });
+			if (phase === "restoring") {
+				webChildChannel(id).live = {
+					runId: "native-web", digest: stopped.policy.digest, runtime: runtime as never,
+					hooks: [{ name: "stop-during-restore", factory: (pi) => {
+						pi.on("session_start", () => { recordWebChildTombstone(id, phase); });
+					} }],
+				};
+			}
+			const stoppedChild = await open(stopped.allocation.sessionFile, [{
+				name: "stop-race", factory: (pi) => {
+					if (phase === "closing") pi.on("session_shutdown", async () => {
+						enteredShutdown();
+						await shutdownGate;
+					});
+					if (phase === "starting") pi.on("before_agent_start", () => {
+						recordWebChildTombstone(id, phase);
+					});
+				},
+			}]);
+			let closing: Promise<void> | undefined;
+			try {
+				if (phase === "open" || phase === "closing" || phase === "reopen") {
+					webChildChannel(id).companion?.terminate(phase);
+					recordWebChildTombstone(id, phase);
+				}
+				if (phase === "closing") {
+					closing = stoppedChild.dispose();
+					await shutdownEntered;
+				}
+				if (phase === "reopen") await stoppedChild.dispose();
+				const target = phase === "reopen"
+					? await open(stopped.allocation.sessionFile) : stoppedChild;
+				try {
+					const calls = auditLines().length;
+					const messagesBefore = target.messages.length;
+					await target.prompt(`CALL_READ after stop ${phase}`);
+					assert.deepEqual(auditLines().slice(calls), [], phase);
+					const assistants = target.messages.slice(messagesBefore)
+						.filter((message) => message.role === "assistant");
+					if (phase === "starting") {
+						// Pi may record a synthetic failure when stop lands after input.
+						assert.equal(assistants.length, 1);
+						assert.ok(["aborted", "error"].includes(assistants[0]!.stopReason),
+							JSON.stringify(assistants));
+						assert.deepEqual(assistants[0]!.content, [], JSON.stringify(assistants));
+					} else {
+						assert.deepEqual(assistants, [], `no assistant message after stop: ${phase}`);
+					}
+				} finally {
+					if (target !== stoppedChild) await target.dispose();
+				}
+			} finally {
+				releaseShutdown();
+				await (closing ?? stoppedChild.dispose());
+				webChildChannel(id).live = undefined;
+			}
+		}
+
+		// A tampered policy, a missing ledger or a missing required tool locks the
+		// session: input is handled, the model never runs.
+		for (const [label, prepared, reason] of [
+			["tampered policy", prepare("append", { tamper: true }), /digest/],
+			["missing ledger", prepare("append", { ledger: false }), /no pi-subagents ledger/],
+			["missing tool", prepare("append", { tools: ["read", "no_such_tool"] }), /no_such_tool/],
+		] as const) {
+			const locked = await open(prepared.allocation.sessionFile);
+			try {
+				const state = webChildChannel(prepared.allocation.sessionId).companion?.state;
+				assert.equal(state?.kind, "failed", label);
+				assert.match(state?.kind === "failed" ? state.reason : "", reason, label);
+				const calls = auditLines().length;
+				await locked.prompt("Task: Do the fixture task");
+				assert.equal(auditLines().length, calls, label);
+				const entries = fs.readFileSync(prepared.allocation.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+				assert.ok(entries.some((entry) => entry.customType === WEB_CHILD_POLICY_TYPE), label);
+			} finally {
+				await locked.dispose();
+			}
+		}
+	} finally {
+		await factory.dispose();
+		for (const key of ["PI_CODING_AGENT_DIR", "PI_OFFLINE", "PI_SUBAGENTS_WEB_AUDIT"]) {
+			if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key];
+		}
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});

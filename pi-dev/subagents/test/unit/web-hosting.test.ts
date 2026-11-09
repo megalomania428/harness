@@ -1,0 +1,336 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import fsDefault from "node:fs";
+import * as http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { after, describe, it } from "node:test";
+import { parseWebChildModel } from "../../src/web/companion.ts";
+import {
+	PI_WEB_SUPPORTED_RUNTIME_VERSIONS,
+	createPiWebDaemonForTest,
+	detectPiWebDaemon,
+	isPiWebSessiondEntrypoint,
+	piWebDataDir,
+	piWebEndpoint,
+	readProcessStartTime,
+	resetPiWebDaemonDetection,
+} from "../../src/web/daemon.ts";
+import { webLaunchRefusal } from "../../src/web/host-integration.ts";
+import {
+	allocateWebChildSessionFile,
+	createWebChildPolicy,
+	deserializeChildRuntimeConfig,
+	findWebChildPolicyEntry,
+	loadWebChildLedger,
+	parseWebChildSessionFile,
+	prepareWebChildSessionFile,
+	readWebChildLedger,
+	serializeChildRuntimeConfig,
+	updateWebChildLedger,
+	webChildLedgerDir,
+	verifyWebChildPolicy,
+	writeWebChildLedger,
+	WEB_CHILD_POLICY_TYPE,
+} from "../../src/web/policy.ts";
+import { renderWebChildSystemPrompt, splitPiWebHostSections, webChildPromptOptions } from "../../src/web/prompt.ts";
+import { buildSystemPrompt } from "../../src/web/system-prompt.ts";
+
+const tempDirs: string[] = [];
+function tempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-web-"));
+	tempDirs.push(dir);
+	return dir;
+}
+after(() => {
+	for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const SESSION_FACTS = "<pi_web_session_environment>\nFacts about the PI WEB session this agent runs in:\n- fact\n</pi_web_session_environment>";
+const DOCKER_FACTS = "<pi_web_docker_environment>\nFacts about the environment this session runs in:\n- docker\n</pi_web_docker_environment>";
+
+function policy(overrides: Partial<Parameters<typeof createWebChildPolicy>[0]> = {}) {
+	return createWebChildPolicy({
+		runId: "run-1",
+		agent: "worker",
+		childIndex: 0,
+		cwd: "/work",
+		parentSessionFile: "/sessions/parent.jsonl",
+		model: "faux/worker:low",
+		tools: ["read"],
+		systemPromptMode: "append",
+		agentPrompt: "<active_agent name=\"worker\"/>\n\nYou are the worker.",
+		noSkills: true,
+		noContextFiles: false,
+		runtime: { config: { runId: "run-1", agent: "worker", depth: 1, fanoutChild: false, fast: false, waitTool: { enabled: false } }, bindings: [] },
+		...overrides,
+	});
+}
+
+describe("PI WEB host sections", () => {
+	it("separates the operator append text from PI WEB's trailing sections", () => {
+		assert.deepEqual(splitPiWebHostSections(`operator text\n\n${SESSION_FACTS}\n\n${DOCKER_FACTS}`), { operator: "operator text", host: [SESSION_FACTS, DOCKER_FACTS] });
+		assert.deepEqual(splitPiWebHostSections(SESSION_FACTS), { host: [SESSION_FACTS] });
+		assert.deepEqual(splitPiWebHostSections("operator only"), { operator: "operator only", host: [] });
+		assert.deepEqual(splitPiWebHostSections(undefined), { host: [] });
+	});
+
+	it("does not treat a tag inside the operator text as a PI WEB section", () => {
+		const glued = `operator <pi_web_session_environment>\nnot ours\n</pi_web_session_environment>`;
+		assert.deepEqual(splitPiWebHostSections(glued), { operator: glued, host: [] });
+	});
+
+	it("keeps upstream replace and append semantics and PI WEB facts after the agent prompt", () => {
+		const options = { customPrompt: "SYSTEM.md", appendSystemPrompt: `APPEND_SYSTEM.md\n\n${SESSION_FACTS}`, cwd: "/work", contextFiles: [{ path: "/work/AGENTS.md", content: "ctx" }], skills: [] };
+		const append = webChildPromptOptions(policy(), options);
+		assert.equal(append.customPrompt, "SYSTEM.md");
+		assert.equal(append.appendSystemPrompt, `<active_agent name="worker"/>\n\nYou are the worker.\n\n${SESSION_FACTS}`);
+		const replace = webChildPromptOptions(policy({ systemPromptMode: "replace", noContextFiles: true }), options);
+		assert.equal(replace.customPrompt, "<active_agent name=\"worker\"/>\n\nYou are the worker.");
+		assert.equal(replace.appendSystemPrompt, `APPEND_SYSTEM.md\n\n${SESSION_FACTS}`);
+		assert.deepEqual(replace.contextFiles, []);
+	});
+
+	it("renders only when the pinned renderer reproduces Pi's base prompt", () => {
+		const options = { customPrompt: "SYSTEM.md", appendSystemPrompt: SESSION_FACTS, cwd: "/work" };
+		const base = buildSystemPrompt(options);
+		const rendered = renderWebChildSystemPrompt(policy(), options, base);
+		assert.ok(rendered.startsWith("SYSTEM.md\n\n<active_agent name=\"worker\"/>"));
+		assert.ok(rendered.includes(SESSION_FACTS));
+		assert.throws(() => renderWebChildSystemPrompt(policy(), options, `${base}\nchanged by another extension`), /pinned Pi system prompt renderer/);
+	});
+});
+
+describe("PI WEB child policy and session file", () => {
+	it("detects any change to the policy", () => {
+		const value = policy();
+		assert.ok("policy" in verifyWebChildPolicy(structuredClone(value)));
+		assert.match((verifyWebChildPolicy({ ...value, tools: ["read", "bash"] }) as { error: string }).error, /digest/);
+		assert.match((verifyWebChildPolicy({ ...value, schemaVersion: 2 }) as { error: string }).error, /schema/);
+	});
+
+	it("writes a never-executed child file Pi and PI WEB can open", () => {
+		const dir = tempDir();
+		const allocation = allocateWebChildSessionFile(dir);
+		assert.deepEqual(parseWebChildSessionFile(allocation.sessionFile), allocation);
+		const value = policy();
+		prepareWebChildSessionFile({ allocation, parentSessionFile: "/sessions/parent.jsonl", cwd: "/work", name: "worker: task\nline", policy: value });
+		const text = fs.readFileSync(allocation.sessionFile, "utf8");
+		assert.ok(text.endsWith("\n"));
+		const [header, info, custom] = text.trim().split("\n").map((line) => JSON.parse(line));
+		assert.deepEqual(header, { type: "session", version: 3, id: allocation.sessionId, timestamp: allocation.timestamp, cwd: "/work", parentSession: "/sessions/parent.jsonl", piSubagentsChild: true });
+		assert.equal(info.type, "session_info");
+		assert.equal(info.parentId, null);
+		assert.equal(info.name, "worker: task line");
+		assert.equal(custom.parentId, info.id);
+		assert.equal(custom.customType, WEB_CHILD_POLICY_TYPE);
+		assert.deepEqual(findWebChildPolicyEntry([info, custom]), value);
+		assert.deepEqual(fs.readdirSync(dir), [path.basename(allocation.sessionFile)]);
+		assert.throws(() => prepareWebChildSessionFile({ allocation, parentSessionFile: "/p", cwd: "/work", name: "x", policy: value }), /already exists/);
+	});
+
+	it("records the closures of the runtime config and restores only the known observers", () => {
+		const captured: unknown[] = [];
+		const config = {
+			runId: "run-1", agent: "worker", depth: 1, fanoutChild: false, fast: false, waitTool: { enabled: true, defaultTimeoutMs: 5 },
+			structuredOutput: { schema: { type: "object" }, capture: () => {} },
+			watchdogStatus: () => {},
+			toolDiagnostic: () => {},
+			runtimeAcknowledgements: () => {},
+			runtimeState: { live: new Map() },
+		} as never;
+		const serialized = serializeChildRuntimeConfig(config);
+		assert.deepEqual(serialized.bindings.sort(), ["runtimeAcknowledgements", "structuredOutput.capture", "toolDiagnostic", "watchdogStatus"]);
+		assert.equal("runtimeState" in serialized.config, false);
+		const restored = deserializeChildRuntimeConfig(serialized, { structuredOutput: (value) => captured.push(value), watchdogStatus: (event) => captured.push(event) });
+		restored.structuredOutput!.capture({ answer: 42 }, undefined);
+		restored.watchdogStatus!({ kind: "status" } as never);
+		assert.deepEqual(captured, [{ answer: 42 }, { kind: "status" }]);
+		assert.equal(restored.toolDiagnostic, undefined);
+		const unknown = serializeChildRuntimeConfig({ ...(config as object), permissions: { rules: new Map() } } as never);
+		assert.ok(unknown.bindings.includes("permissions.rules"));
+		assert.throws(() => deserializeChildRuntimeConfig(unknown, { structuredOutput: () => {}, watchdogStatus: () => {} }), /permissions\.rules/);
+	});
+
+	it("tells a missing ledger from an unreadable one", () => {
+		const missing = "0193a2b4-0000-7000-8000-0000000000aa";
+		assert.match((loadWebChildLedger(missing) as { error: string }).error, /no pi-subagents ledger/);
+		fs.mkdirSync(webChildLedgerDir(), { recursive: true });
+		fs.writeFileSync(path.join(webChildLedgerDir(), `${missing}.json`), "{ broken");
+		assert.match((loadWebChildLedger(missing) as { error: string }).error, /not valid JSON/);
+		fs.writeFileSync(path.join(webChildLedgerDir(), `${missing}.json`), JSON.stringify({ schemaVersion: 1, sessionId: "someone-else", digest: "d" }));
+		assert.match((loadWebChildLedger(missing) as { error: string }).error, /does not describe this child/);
+		const full = { schemaVersion: 1, sessionId: missing, sessionFile: "/s.jsonl", cwd: "/work", parentSessionFile: "/p.jsonl", runId: "r", agent: "worker", digest: "d", state: "stopped", updatedAt: "now", terminated: { at: "now", reason: "user" } };
+		const damaged = [
+			{ schemaVersion: 1, sessionId: missing, digest: "d" },
+			{ ...full, terminated: undefined },
+			{ ...full, state: "gone" },
+			{ ...full, terminated: { at: "now" } },
+			{ ...full, toolBudgetUsed: -1 },
+		];
+		for (const ledger of damaged) {
+			fs.writeFileSync(path.join(webChildLedgerDir(), `${missing}.json`), JSON.stringify(ledger));
+			assert.match((loadWebChildLedger(missing) as { error: string }).error, /incomplete or damaged/, JSON.stringify(ledger));
+		}
+		fs.writeFileSync(path.join(webChildLedgerDir(), `${missing}.json`), JSON.stringify(full));
+		assert.equal(readWebChildLedger(missing)?.terminated?.reason, "user");
+	});
+
+	it("keeps a terminal stop in the ledger across later outcome updates", () => {
+		const sessionId = "0193a2b4-0000-7000-8000-000000000001";
+		writeWebChildLedger({ schemaVersion: 1, sessionId, sessionFile: "/s.jsonl", cwd: "/work", parentSessionFile: "/p.jsonl", runId: "r", agent: "worker", digest: "d", state: "running", updatedAt: new Date().toISOString() });
+		updateWebChildLedger(sessionId, { state: "stopped", terminated: { at: "now", reason: "user" } });
+		updateWebChildLedger(sessionId, { state: "settled" });
+		const ledger = readWebChildLedger(sessionId);
+		assert.equal(ledger?.state, "stopped");
+		assert.deepEqual(ledger?.terminated, { at: "now", reason: "user" });
+	});
+
+	for (const operation of ["writeFileSync", "fsyncSync", "renameSync"] as const) {
+		it(`cleans temporary ledgers on ${operation} failure`, () => {
+			const sessionId = allocateWebChildSessionFile(tempDir()).sessionId;
+			const ledger = {
+				schemaVersion: 1 as const, sessionId, sessionFile: "/s.jsonl", cwd: "/work",
+				parentSessionFile: "/p.jsonl", runId: "r", agent: "worker", digest: "d",
+				state: "running" as const, updatedAt: "now",
+			};
+			writeWebChildLedger(ledger);
+			for (const code of ["ENOSPC", "EIO", "EACCES"]) {
+				const original = fsDefault[operation];
+				const failure = Object.assign(new Error(`${operation}: ${code}`), { code });
+				try {
+					Object.assign(fsDefault, { [operation]: () => { throw failure; } });
+					syncBuiltinESMExports();
+					assert.throws(() => writeWebChildLedger(ledger), (error) => error === failure);
+					assert.deepEqual(fs.readdirSync(webChildLedgerDir()).filter((name) =>
+						name.startsWith(sessionId) && name.endsWith(".tmp")), []);
+				} finally {
+					Object.assign(fsDefault, { [operation]: original });
+					syncBuiltinESMExports();
+				}
+			}
+		});
+	}
+
+	it("fails a ledger write whose directory flush fails, but not where a directory cannot be flushed", () => {
+		const sessionId = "0193a2b4-0000-7000-8000-000000000002";
+		const ledger = { schemaVersion: 1 as const, sessionId, sessionFile: "/s.jsonl", cwd: "/work", parentSessionFile: "/p.jsonl", runId: "r", agent: "worker", digest: "d", state: "running" as const, updatedAt: new Date().toISOString() };
+		writeWebChildLedger(ledger);
+		const original = fsDefault.fsyncSync;
+		// The file is flushed first and its directory second.
+		const failDirectoryFlush = (code: string) => {
+			let calls = 0;
+			fsDefault.fsyncSync = (fd) => {
+				calls += 1;
+				if (calls === 2) throw Object.assign(new Error(`${code}: directory flush`), { code });
+				original(fd);
+			};
+			syncBuiltinESMExports();
+		};
+		try {
+			failDirectoryFlush("EIO");
+			assert.throws(() => updateWebChildLedger(sessionId, { state: "stopped", terminated: { at: "now", reason: "user" } }), /EIO/);
+			failDirectoryFlush("EACCES");
+			assert.throws(() => updateWebChildLedger(sessionId, { state: "stopped", terminated: { at: "now", reason: "user" } }), /EACCES/);
+			failDirectoryFlush("EINVAL");
+			// A failed directory flush follows rename; the tombstone is already visible.
+			const updated = updateWebChildLedger(sessionId, { state: "settled" });
+			assert.equal(updated?.state, "stopped");
+			assert.deepEqual(updated?.terminated, { at: "now", reason: "user" });
+		} finally {
+			fsDefault.fsyncSync = original;
+			syncBuiltinESMExports();
+		}
+	});
+
+	it("parses agent model references with and without a thinking suffix", () => {
+		assert.deepEqual(parseWebChildModel("faux/worker:low"), { provider: "faux", id: "worker", thinking: "low" });
+		assert.deepEqual(parseWebChildModel("openrouter/vendor/model:free"), { provider: "openrouter", id: "vendor/model:free" });
+		assert.throws(() => parseWebChildModel("worker"), /provider\/id/);
+	});
+});
+
+describe("PI WEB daemon detection", () => {
+	it("finds only the daemon whose owner marker names this process", () => {
+		const dataDir = tempDir();
+		const env = { PI_WEB_SESSION: "1", PI_WEB_DATA_DIR: dataDir };
+		const marker = path.join(dataDir, "sessiond-owner.json");
+		const endpoint = path.join(dataDir, "sessiond.sock");
+		assert.equal(piWebDataDir(env), dataDir);
+		assert.deepEqual(piWebEndpoint(env), { endpoint: { kind: "socket", socketPath: endpoint }, description: endpoint });
+		resetPiWebDaemonDetection();
+		fs.writeFileSync(marker, JSON.stringify({ pid: process.pid + 1, startedAt: "x", endpoint }));
+		assert.equal(detectPiWebDaemon(env), undefined);
+		const startTime = readProcessStartTime(process.pid);
+		fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, startedAt: "x", ...(startTime ? { processStartTime: startTime } : {}), endpoint }));
+		resetPiWebDaemonDetection();
+		assert.equal(detectPiWebDaemon(env)?.dataDir, dataDir);
+		resetPiWebDaemonDetection();
+		assert.equal(detectPiWebDaemon({ ...env, PI_WEB_SESSION: undefined }), undefined);
+		fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, startedAt: "x", processStartTime: "not-this-process", endpoint }));
+		resetPiWebDaemonDetection();
+		assert.equal(detectPiWebDaemon(env), undefined);
+		resetPiWebDaemonDetection();
+	});
+
+	it("refuses to fall back to in-process children inside a pi-web daemon whose marker is broken", () => {
+		const dir = tempDir();
+		const pkg = path.join(dir, "node_modules", "@raven428", "pi-web");
+		fs.mkdirSync(path.join(pkg, "dist", "server"), { recursive: true });
+		fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "@raven428/pi-web" }));
+		fs.writeFileSync(path.join(pkg, "dist", "server", "sessiond.js"), "");
+		fs.mkdirSync(path.join(dir, "node_modules", ".bin"));
+		const bin = path.join(dir, "node_modules", ".bin", "pi-web-sessiond");
+		fs.symlinkSync(path.join(pkg, "dist", "server", "sessiond.js"), bin);
+		fs.writeFileSync(path.join(dir, "other.js"), "");
+		assert.equal(isPiWebSessiondEntrypoint(bin), true);
+		assert.equal(isPiWebSessiondEntrypoint(path.join(dir, "other.js")), false);
+		const env = { PI_WEB_SESSION: "1", PI_WEB_DATA_DIR: path.join(dir, "data") };
+		resetPiWebDaemonDetection();
+		assert.throws(() => detectPiWebDaemon(env, bin), /owner marker .* is missing, unreadable or names another process/);
+		fs.mkdirSync(env.PI_WEB_DATA_DIR);
+		fs.writeFileSync(path.join(env.PI_WEB_DATA_DIR, "sessiond-owner.json"), "{ broken");
+		assert.throws(() => detectPiWebDaemon(env, bin), /owner marker/);
+		assert.equal(detectPiWebDaemon(env, path.join(dir, "other.js")), undefined, "a process spawned from a PI WEB session keeps the upstream behavior");
+		resetPiWebDaemonDetection();
+	});
+
+	it("refuses a TCP port an extension cannot address", () => {
+		assert.throws(() => piWebEndpoint({ PI_WEB_SESSIOND_PORT: "0" }), /not addressable/);
+		assert.deepEqual(piWebEndpoint({ PI_WEB_SESSIOND_PORT: "8505" }).endpoint, { kind: "tcp", host: "127.0.0.1", port: 8505 });
+	});
+
+	it("accepts only the pi-web builds and Pi version the adapter implements", async () => {
+		const dir = tempDir();
+		const socketPath = path.join(dir, "d.sock");
+		let health = { runtimeVersion: PI_WEB_SUPPORTED_RUNTIME_VERSIONS[0], piVersion: "0.85.1" };
+		const server = http.createServer((request, response) => {
+			response.setHeader("content-type", "application/json");
+			if (request.url === "/health") response.end(JSON.stringify({ ok: true, version: health }));
+			else response.end(JSON.stringify({ capabilities: ["x"] }));
+		});
+		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+		try {
+			assert.deepEqual(await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), { ...health, capabilities: ["x"] });
+			health = { runtimeVersion: "1.202609.0-p8.dev.100.1", piVersion: "0.85.1" };
+			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p8.dev.100.1");
+			health = { runtimeVersion: "1.202609.0-p9", piVersion: "0.85.1" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /not supported/);
+			health = { runtimeVersion: "9.9.9", piVersion: "0.85.1" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /not supported/);
+			health = { runtimeVersion: PI_WEB_SUPPORTED_RUNTIME_VERSIONS[0]!, piVersion: "0.86.0" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /requires Pi 0\.85\.1/);
+		} finally {
+			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+
+	it("leaves launches alone outside PI WEB and refuses nested launches from a hosted child", () => {
+		resetPiWebDaemonDetection();
+		const sessionManager = { getEntries: () => [] } as never;
+		assert.equal(webLaunchRefusal({ cwd: "/work", sessionManager }, { async: true, fork: true, chain: true, tasks: true, worktree: true, cwd: "/elsewhere" }), undefined);
+		const child = { getEntries: () => [{ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: {} }] } as never;
+		assert.match(webLaunchRefusal({ cwd: "/work", sessionManager: child }, { async: false, fork: false, chain: false, tasks: false, worktree: false, cwd: "/work" }) ?? "", /Nested/);
+	});
+});

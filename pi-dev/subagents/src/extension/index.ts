@@ -69,6 +69,9 @@ import registerSubagentNotify, { parseSubagentNotifyContent, type SubagentNotify
 import { formatSteeringNotice, handleSubagentSteeringNotice, SUBAGENT_STEERING_MESSAGE_TYPE, type SubagentSteeringMessageDetails } from "./steering-notices.ts";
 import { SUBAGENT_CHILD_ENV, SUBAGENT_PARENT_SESSION_ENV } from "../runs/shared/child-runtime-config.ts";
 import { disposeChildSessions } from "../runs/shared/child-session.ts";
+import { registerWebChildCompanion } from "../web/companion.ts";
+import { disposeWebChildSessions } from "../web/host-integration.ts";
+import { registerWebSlashCommands } from "../web/slash.ts";
 import { resolveCurrentSubagentCapabilityCeiling } from "../runs/shared/capability-ceiling.ts";
 import { formatDuration, shortenPath } from "../shared/formatters.ts";
 import { loadConfig, resolveAsyncByDefault, resolveScheduledStoreRoot } from "./config.ts";
@@ -424,6 +427,9 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	if (process.env[SUBAGENT_CHILD_ENV] === "1") {
 		return;
 	}
+	// First, so its before_agent_start renders a PI WEB child's agent prompt
+	// before any other handler of this extension sees it.
+	registerWebChildCompanion(pi);
 	const runtimeRegistry = getRuntimeRegistry();
 
 	DIRS.results = ensureAccessibleDir(DIRS.results);
@@ -855,6 +861,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		fleetKeybindings: config.fleetKeybindings,
 		foregroundDetachShortcut: config.foregroundDetachShortcut,
 	});
+	registerWebSlashCommands(pi, state);
 
 	let visibleControlNotices = new Set<string>();
 	const activeHerdrRuns = () => projectActiveHerdrRuns(state);
@@ -1188,12 +1195,17 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		supervisorChannel.activateTransport();
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (_event, ctx) => {
 		runtimeEntry.cleanup();
 		try {
 			await disposeChildSessions();
 		} catch (error) {
 			console.error("Failed to dispose in-process child sessions:", error);
+		}
+		try {
+			await disposeWebChildSessions(state, ctx);
+		} catch (error) {
+			console.error("Failed to abort PI WEB child sessions:", error);
 		}
 		await herdrStatusBridge.flush();
 	});

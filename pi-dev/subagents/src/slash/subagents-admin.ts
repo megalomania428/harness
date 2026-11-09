@@ -409,13 +409,14 @@ export async function openSubagentsAdmin(pi: ExtensionAPI, ctx: ExtensionContext
 	}
 	const agent = selection.agent;
 
+	const requestedAction = args.trim().split(/\s+/)[1]?.toLowerCase();
 	if (!ctx.hasUI) {
-		// Non-interactive (tool/headless): emit full metadata as the inspection result.
-		sendAdminMessage(pi, metadataFor(agent));
+		if (requestedAction && requestedAction !== "details" && requestedAction !== "info") {
+			sendAdminMessage(pi, `Action '${requestedAction}' for '${agent.name}' is unavailable in PI WEB/text mode: this admin editor requires the terminal UI (custom/editor). Run /subagents ${agent.name} ${requestedAction} in terminal Pi, or edit the agent configuration at ${agent.filePath}.`);
+		} else sendAdminMessage(pi, metadataFor(agent));
 		return;
 	}
 
-	const requestedAction = args.trim().split(/\s+/)[1]?.toLowerCase();
 	let action: string | undefined;
 	if (requestedAction === "model") action = "Change model";
 	else if (requestedAction === "thinking") action = "Change thinking level";

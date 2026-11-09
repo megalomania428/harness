@@ -31,6 +31,7 @@ import { openSubagentsAdmin } from "./subagents-admin.ts";
 import { SUBAGENT_GUIDE_TOPICS } from "../extension/subagent-guide.ts";
 import { openSubagentFleet } from "../tui/fleet.ts";
 import { createBuiltinInspectorPlugins } from "../inspectors/plugins.ts";
+import { detectPiWebDaemon } from "../web/daemon.ts";
 import {
 	applySlashUpdate,
 	buildSlashInitialResult,
@@ -576,6 +577,26 @@ function isStaleExtensionContextError(error: unknown): boolean {
 			|| error.message.includes("Extension context no longer active"));
 }
 
+/** Inside a PI WEB session daemon, including a daemon whose owner marker is broken. */
+function piWebHosted(): boolean {
+	try {
+		return detectPiWebDaemon() !== undefined;
+	} catch {
+		return true;
+	}
+}
+
+/** PI WEB has no TUI result renderer: its chat shows the result text itself. */
+function slashResultVisible(hasUI: boolean): boolean {
+	return !hasUI || piWebHosted();
+}
+
+/** PI WEB answers `ctx.ui.custom` and `ctx.ui.editor` with nothing, so TUI-only command paths take their text branches there. */
+function textModeContext(ctx: ExtensionContext): ExtensionContext {
+	if (!ctx.hasUI || !piWebHosted()) return ctx;
+	return new Proxy(ctx, { get: (target, property) => (property === "hasUI" ? false : Reflect.get(target, property, target)) });
+}
+
 function slashHasUI(ctx: ExtensionContext): boolean | undefined {
 	try {
 		return ctx.hasUI;
@@ -793,7 +814,7 @@ async function runSlashSubagent(
 		pi.sendMessage({
 			customType: SLASH_RESULT_TYPE,
 			content: buildSlashExportText(response),
-			display: !hasUI,
+			display: slashResultVisible(hasUI),
 			details: finalDetails,
 		});
 		persistSlashSessionSnapshot(ctx);
@@ -812,7 +833,7 @@ async function runSlashSubagent(
 		pi.sendMessage({
 			customType: SLASH_RESULT_TYPE,
 			content: `## Subagent result\n\n${message}`,
-			display: !hasUI,
+			display: slashResultVisible(hasUI),
 			details: failedDetails,
 		});
 		persistSlashSessionSnapshot(ctx);
@@ -849,9 +870,11 @@ export function registerSlashCommands(
 		void runCommand(ctx, params);
 	};
 	const showFleet = async (ctx: ExtensionContext) => {
-		state.lastUiContext = ctx;
-		if (!ctx.hasUI) {
-			await runCommand(ctx, { action: "status", view: "fleet" });
+		const textMode = textModeContext(ctx);
+		// The text mode of a PI WEB chat leaves the saved UI context alone.
+		if (textMode.hasUI || !ctx.hasUI) state.lastUiContext = ctx;
+		if (!textMode.hasUI) {
+			await runCommand(textMode, { action: "status", view: "fleet" });
 			return;
 		}
 		if (fleetOpen) {
@@ -869,7 +892,7 @@ export function registerSlashCommands(
 	pi.registerCommand("subagents", {
 		description: "Administer subagents: inspect metadata and update models, thinking, or prompts",
 		handler: async (args, ctx) => {
-			await openSubagentsAdmin(pi, ctx, args);
+			await openSubagentsAdmin(pi, textModeContext(ctx), args);
 		},
 	});
 
@@ -1013,7 +1036,8 @@ export function registerSlashCommands(
 
 	pi.registerCommand("subagents-stop", {
 		description: "Stop a current-session async subagent run, or one child of it with /subagents-stop <run-id> <child-id>",
-		handler: async (args, ctx) => {
+		handler: async (args, hostCtx) => {
+			const ctx = textModeContext(hostCtx);
 			const [id, childId, ...extra] = args.trim().split(/\s+/).filter(Boolean);
 			if (extra.length > 0) {
 				sendSlashText(pi, "Usage: /subagents-stop [run-id] [child-id]");

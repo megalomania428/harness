@@ -527,6 +527,37 @@ describe("subagents watchdog slash command", { skip: !available ? "watchdog comm
 	});
 });
 
+it("PI WEB explicit admin actions never silently become metadata", async () => {
+	await withIsolatedHome(async () => withTempProject("pi-web-admin-", async (root) => {
+		const { readProcessStartTime, resetPiWebDaemonDetection } = await import("../../src/web/daemon.ts");
+		const keys = ["PI_WEB_SESSION", "PI_WEB_DATA_DIR", "PI_WEB_SESSIOND_SOCKET", "PI_WEB_SESSIOND_PORT"];
+		const saved = keys.map((key) => [key, process.env[key]] as const);
+		const socket = path.join(root, "unused.sock");
+		fs.writeFileSync(path.join(root, "sessiond-owner.json"), JSON.stringify({ pid: process.pid, processStartTime: readProcessStartTime(process.pid), endpoint: socket }));
+		process.env.PI_WEB_SESSION = "1"; process.env.PI_WEB_DATA_DIR = root;
+		process.env.PI_WEB_SESSIOND_SOCKET = socket; delete process.env.PI_WEB_SESSIOND_PORT;
+		resetPiWebDaemonDetection();
+		fs.writeFileSync(path.join(root, ".pi", "agents", "web-admin-fixture.md"), "---\nname: web-admin-fixture\ndescription: Fixture\n---\nWork.");
+		const commands = new Map<string, RegisteredSlashCommand>();
+		const sent: unknown[] = [];
+		const pi = { events: createEventBus(), registerCommand(name: string, spec: RegisteredSlashCommand) { commands.set(name, spec); }, registerShortcut() {}, sendMessage(message: unknown) { sent.push(message); } };
+		const runtime = registerSlashCommands!(pi, createState(root));
+		try {
+			for (const action of ["model", "thinking", "prompt", "system-prompt", "edit", "unknown"]) {
+				await commands.get("subagents")!.handler(`web-admin-fixture ${action}`, createCommandContext({ cwd: root, hasUI: true }));
+				const content = String((sent.at(-1) as { content: unknown }).content);
+				assert.ok(content.includes(`Action '${action}'`), content);
+				assert.match(content, /unavailable in PI WEB\/text mode/);
+				assert.match(content, /terminal Pi.*agent configuration/);
+			}
+		} finally {
+			runtime.dispose();
+			for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+			resetPiWebDaemonDetection();
+		}
+	}));
+});
+
 describe("slash command custom message delivery", { skip: !available ? "slash-commands.ts not importable" : undefined }, () => {
 	beforeEach(() => {
 		clearSlashSnapshots?.();
