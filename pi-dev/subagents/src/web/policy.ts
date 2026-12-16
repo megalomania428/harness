@@ -49,6 +49,55 @@ export interface WebChildDetachedSinks {
 	watchdogStatus(event: unknown): void;
 }
 
+/**
+ * What the companion of an asynchronous child needs to write its report:
+ * the output file, the effective acceptance and the staged index baseline of
+ * the launch. A value that data cannot carry is left out and named in
+ * `unserializable`. `timeoutMs` and `deadlineAt` (epoch milliseconds) are the
+ * run timeout of the launch and the absolute time it ends the request that
+ * carries the task, which `launchRequestId` names before the task is sent.
+ */
+export interface WebChildAsyncReport {
+	outputPath?: string;
+	acceptance?: unknown;
+	stagedIndexBaseline?: unknown;
+	timeoutMs?: number;
+	deadlineAt?: number;
+	launchRequestId?: string;
+	unserializable?: string[];
+}
+
+function isLosslessJson(value: unknown): boolean {
+	if (value === null) return true;
+	if (typeof value === "string" || typeof value === "boolean") return true;
+	if (typeof value === "number") return Number.isFinite(value);
+	if (Array.isArray(value)) return value.every(isLosslessJson);
+	if (typeof value !== "object") return false;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return false;
+	return Object.values(value).every((item) => item === undefined || isLosslessJson(item));
+}
+
+/** The report description for a launch; values that do not survive JSON are named, not stored. */
+export function createWebChildAsyncReport(input: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number; launchRequestId?: string }): WebChildAsyncReport {
+	const unserializable: string[] = [];
+	const report: WebChildAsyncReport = {};
+	if (input.outputPath !== undefined) report.outputPath = input.outputPath;
+	if (input.launchRequestId !== undefined) report.launchRequestId = input.launchRequestId;
+	if (input.timeoutMs !== undefined && input.deadlineAt !== undefined) {
+		report.timeoutMs = input.timeoutMs;
+		report.deadlineAt = input.deadlineAt;
+	}
+	for (const key of ["acceptance", "stagedIndexBaseline"] as const) {
+		const value = input[key];
+		if (value === undefined) continue;
+		if (isLosslessJson(value)) report[key] = JSON.parse(JSON.stringify(value));
+		else unserializable.push(key);
+	}
+	if (unserializable.length > 0) report.unserializable = unserializable;
+	return report;
+}
+
 export interface WebChildPolicyBody {
 	schemaVersion: 1;
 	piVersion: string;
@@ -66,6 +115,8 @@ export interface WebChildPolicyBody {
 	noSkills: boolean;
 	noContextFiles: boolean;
 	runtime: SerializedChildRuntimeConfig;
+	/** Set only by an asynchronous launch: the companion then writes the report of the child's work. */
+	asyncReport?: WebChildAsyncReport;
 }
 
 export interface WebChildPolicy extends WebChildPolicyBody {
@@ -128,6 +179,15 @@ export function deserializeChildRuntimeConfig(serialized: SerializedChildRuntime
 	}
 	if (serialized.bindings.includes("watchdogStatus")) config.watchdogStatus = (event) => sinks.watchdogStatus(event);
 	return config;
+}
+
+const WEB_CHILD_LABEL_MAX_LENGTH = 200;
+
+/** The label an asynchronous child carries in its parent's session tree and completion notice. */
+export function webChildLabel(agent: string, runId: string): string {
+	const text = `${agent}, pi-subagents run ${runId}`.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, " ").trim();
+	const characters = Array.from(text);
+	return characters.length <= WEB_CHILD_LABEL_MAX_LENGTH ? text : characters.slice(0, WEB_CHILD_LABEL_MAX_LENGTH).join("").trim();
 }
 
 export function createWebChildPolicy(body: Omit<WebChildPolicyBody, "schemaVersion" | "piVersion">): WebChildPolicy {
@@ -227,6 +287,8 @@ export interface WebChildLedger {
 	runId: string;
 	agent: string;
 	digest: string;
+	/** `async` children are tracked by their parent's pi-web session; absent in old records means `sync`. */
+	mode?: "async" | "sync";
 	state: WebChildLedgerState;
 	updatedAt: string;
 	error?: string;

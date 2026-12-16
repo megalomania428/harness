@@ -1405,7 +1405,9 @@ export interface AgentCapabilityRow {
 }
 
 export interface Details {
-	mode: SubagentResultMode | "management";
+	mode: SubagentResultMode | "management" | "web-async";
+	/** The PI WEB child an asynchronous launch started; it works on as a session of the daemon. */
+	webAsync?: { sessionId: string; sessionFile: string; cwd: string; runId: string; agent: string; model?: string };
 	workflowReceiptPath?: string;
 	runId?: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -2406,6 +2408,10 @@ export interface RunSyncOptions {
 	unknownAgentDiagnosticContext?: import("../agents/agents.ts").UnknownAgentDiagnosticContext;
 	/** Session factory for the in-process child; defaults to the process-wide factory. */
 	childSessionFactory?: import("../runs/shared/child-session.ts").ChildSessionFactory;
+	/** PI WEB only: start the child as a tracked session of the daemon and return once it accepted the task. */
+	webAsync?: boolean;
+	/** Set by the run itself for `webAsync`: what the child's companion needs for its report. */
+	webAsyncReport?: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number };
 	/** Invoking parent registry inherited only by its local foreground launch. */
 	parentProviderRegistry?: import("../runs/shared/child-session.ts").ParentProviderRegistry;
 	/** The launching executor's own child runtime when it is itself an in-process child. */

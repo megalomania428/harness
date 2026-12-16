@@ -57,11 +57,11 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 	const factory = createDefaultChildSessionFactory();
 	const auditLines = () => fs.existsSync(audit) ? fs.readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 	const runtime = { runId: "native-web", agent: "web-worker", childIndex: 0, depth: 1, fanoutChild: false, fast: false, waitTool: { enabled: false, defaultTimeoutMs: 1000 } };
-	const prepare = (mode: "append" | "replace", options: { tamper?: boolean; ledger?: boolean; tools?: string[]; toolBudget?: { hard: number; block: string[] } } = {}) => {
+	const prepare = (mode: "append" | "replace", options: { tamper?: boolean; ledger?: boolean; tools?: string[]; toolBudget?: { hard: number; block: string[] }; structured?: boolean } = {}) => {
 		const policy = createWebChildPolicy({
 			runId: "native-web", agent: "web-worker", childIndex: 0, cwd: root, parentSessionFile: path.join(sessionDir, "parent.jsonl"),
 			model: "web-fixture/worker", tools: options.tools ?? ["read"], systemPromptMode: mode, agentPrompt: AGENT_PROMPT,
-			noSkills: true, noContextFiles: false, runtime: serializeChildRuntimeConfig({ ...runtime, ...(options.toolBudget ? { toolBudget: options.toolBudget } : {}) } as never),
+			noSkills: true, noContextFiles: false, runtime: serializeChildRuntimeConfig({ ...runtime, ...(options.toolBudget ? { toolBudget: options.toolBudget } : {}), ...(options.structured ? { structuredOutput: { schema: { type: "object" }, acceptanceReport: "optional", capture: () => {} } } : {}) } as never),
 		});
 		const allocation = allocateWebChildSessionFile(sessionDir);
 		if (options.ledger !== false) {
@@ -80,6 +80,11 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			for (const id of event.requestIds as string[]) outcomes.set(id, String(event.outcome));
 		});
 		return outcomes;
+	};
+	/** A completed turn is reported once the session is idle, a macrotask after the prompt returns. */
+	const outcomeOf = async (outcomes: Map<string, string>, id: string): Promise<string | undefined> => {
+		for (let attempt = 0; attempt < 200 && !outcomes.has(id); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
+		return outcomes.get(id);
 	};
 	const open = (sessionFile: string, hooks: Array<{ name: string; factory: (pi: ExtensionAPI) => void }> = []) => factory.create({
 		cwd: root, storage: { kind: "file", sessionFile }, extensionPaths: [provider], ambientExtensions: false,
@@ -168,7 +173,7 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			const outcomes = settledRequests(slow.allocation.sessionId);
 			addWebChildPendingRequest(slow.allocation.sessionId, { id: "slow-hook", text: webChildRequestText("slow-hook", "slow preflight task") });
 			await delayed.prompt(webChildRequestText("slow-hook", "slow preflight task"));
-			assert.equal(outcomes.get("slow-hook"), "completed");
+			assert.equal(await outcomeOf(outcomes, "slow-hook"), "completed");
 		} finally { await delayed.dispose(); }
 		for (const delayedInput of [false, true]) {
 			const cancelled = prepare("append");
@@ -214,9 +219,34 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			const outcomes = settledRequests(append.allocation.sessionId);
 			addWebChildPendingRequest(append.allocation.sessionId, { id: "request-1", text: webChildRequestText("request-1", "Task: correlated") });
 			await child.prompt(webChildRequestText("request-1", "Task: correlated"));
-			assert.equal(outcomes.get("request-1"), "completed");
+			assert.equal(await outcomeOf(outcomes, "request-1"), "completed");
 			assert.deepEqual(readWebChildLedger(append.allocation.sessionId)?.lastTurn?.requestIds, ["request-1"]);
 
+			// A run Pi starts without before_agent_start (a triggered message) runs under
+			// the agent policy while Pi still holds the agent prompt of the last turn, and
+			// claims no request.
+			const claimsBefore = [...outcomes.keys()];
+			const settled = new Promise<void>((resolve) => {
+				const unsubscribe = child.subscribe((event: ChildSessionEvent) => {
+					if (event.type === "agent_settled") { unsubscribe(); resolve(); }
+				});
+			});
+			const before = child.messages.length;
+			const promptsBefore = auditLines().length;
+			probe!.sendMessage({ customType: "probe", content: "CALL_READ under the agent prompt", display: false }, { triggerTurn: true });
+			await settled;
+			const toolResults = child.messages.slice(before).filter((message) => message.role === "toolResult");
+			assert.ok(toolResults.length > 0 && toolResults.every((message) => (message as { isError?: boolean }).isError !== true), "the triggered run uses its tools under the agent policy");
+			// Pi of the `pi` recipe (p003 or newer) holds the first prompt of a run in every request of it;
+			// upstream Pi 0.85.1 keeps the agent prompt of a run without before_agent_start only in its first request.
+			const triggered = auditLines().slice(promptsBefore);
+			assert.ok(triggered.length >= 2, `the triggered run asks the model before and after its tool call: ${triggered.length} requests`);
+			for (const line of triggered) assert.ok(line.systemPrompt.includes(AGENT_PROMPT), "every request of the triggered run carries the agent prompt");
+			assert.deepEqual([...outcomes.keys()], claimsBefore, "the triggered run closes no request");
+			// Two turns of one agent carry the very same system prompt.
+			const prompts = auditLines().slice(0, promptsBefore + triggered.length).map((line) => line.systemPrompt);
+			assert.ok(prompts.length >= 3, `${prompts.length} requests carry the agent prompt`);
+			assert.equal(new Set(prompts).size, 1, "the system prompt is the same on every turn");
 			// Two prompts racing into the idle child: no model request goes out without the agent prompt.
 			const raceCalls = auditLines().length;
 			addWebChildPendingRequest(append.allocation.sessionId, { id: "race-1", text: webChildRequestText("race-1", "CALL_READ race one") });
@@ -226,20 +256,73 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			for (const line of auditLines().slice(raceCalls)) assert.ok(line.systemPrompt.includes(AGENT_PROMPT), "every model request of the race carries the agent prompt");
 			assert.ok(outcomes.has("race-1") && outcomes.has("race-2"), `both racing requests settle: ${JSON.stringify([...outcomes])}`);
 
-			// A run started without before_agent_start never gets to use tools.
-			const settled = new Promise<void>((resolve) => {
-				const unsubscribe = child.subscribe((event: ChildSessionEvent) => {
-					if (event.type === "agent_settled") { unsubscribe(); resolve(); }
-				});
-			});
-			const before = child.messages.length;
-			probe!.sendMessage({ customType: "probe", content: "CALL_READ without the agent prompt", display: false }, { triggerTurn: true });
-			await settled;
-			const toolResults = child.messages.slice(before).filter((message) => message.role === "toolResult");
-			assert.ok(toolResults.every((message) => (message as { isError?: boolean }).isError === true), "no tool may succeed in an unprepared run");
 		} finally {
 			await child.dispose();
 			webChildChannel(append.allocation.sessionId).live = undefined;
+		}
+
+		// Right after a reopen Pi holds no agent prompt: a triggered run is aborted and its tools stay blocked.
+		const reopened = prepare("append");
+		let reopenedProbe: ExtensionAPI | undefined;
+		const fresh = await open(reopened.allocation.sessionFile, [{ name: "probe", factory: (pi) => { reopenedProbe = pi; } }]);
+		try {
+			const settled = new Promise<void>((resolve) => {
+				const unsubscribe = fresh.subscribe((event: ChildSessionEvent) => {
+					if (event.type === "agent_settled") { unsubscribe(); resolve(); }
+				});
+			});
+			const before = fresh.messages.length;
+			reopenedProbe!.sendMessage({ customType: "probe", content: "CALL_READ right after the reopen", display: false }, { triggerTurn: true });
+			await settled;
+			const toolResults = fresh.messages.slice(before).filter((message) => message.role === "toolResult");
+			assert.ok(toolResults.every((message) => (message as { isError?: boolean }).isError === true), "no tool may succeed in a run without the agent prompt");
+		} finally {
+			await fresh.dispose();
+		}
+
+		// A synchronous child that answers only through structured_output: its launching
+		// run takes the value, and the ledger keeps it for `/subagents-web result`.
+		const structured = prepare("append", { tools: ["read", "structured_output"], structured: true });
+		const taken: Array<{ value: unknown; acceptanceReport: unknown }> = [];
+		webChildChannel(structured.allocation.sessionId).live = {
+			runId: "native-web",
+			digest: structured.policy.digest,
+			runtime: runtime as never,
+			hooks: createChildHooks(deserializeChildRuntimeConfig(structured.policy.runtime, {
+				structuredOutput: (value, acceptanceReport) => { taken.push({ value, acceptanceReport }); },
+				watchdogStatus: () => {},
+			})),
+		};
+		const answered = await open(structured.allocation.sessionFile);
+		try {
+			assert.equal(readWebChildLedger(structured.allocation.sessionId)?.structuredOutput, undefined);
+			await answered.prompt("STRUCTURED the child answers with a value only");
+			assert.equal(taken.length, 1, "the launching run takes the value once");
+			assert.deepEqual(taken[0]!.value, { answer: 42 });
+			const recorded = readWebChildLedger(structured.allocation.sessionId)?.structuredOutput;
+			assert.deepEqual(recorded?.value, { answer: 42 }, "the ledger holds the structured output of a child the launching run observes");
+			assert.ok(recorded?.acceptanceReport !== undefined);
+			assert.ok(!answered.messages.some((message) => message.role === "assistant" && JSON.stringify(message.content).includes("WORKER_DONE")), "the structured output is the whole answer");
+			// A value the schema rejects is no structured output of the child.
+			const rejected = prepare("append", { tools: ["read", "structured_output"], structured: true });
+			webChildChannel(rejected.allocation.sessionId).live = {
+				runId: "native-web",
+				digest: rejected.policy.digest,
+				runtime: runtime as never,
+				hooks: createChildHooks(deserializeChildRuntimeConfig(rejected.policy.runtime, { structuredOutput: () => {}, watchdogStatus: () => {} })),
+			};
+			const refused = await open(rejected.allocation.sessionFile);
+			try {
+				await refused.prompt("STRUCTUREDBAD the value does not fit the schema");
+				assert.ok(refused.messages.some((message) => message.role === "toolResult" && (message as { isError?: boolean }).isError === true), "the tool refused the value");
+				assert.equal(readWebChildLedger(rejected.allocation.sessionId)?.structuredOutput, undefined);
+			} finally {
+				await refused.dispose();
+				webChildChannel(rejected.allocation.sessionId).live = undefined;
+			}
+		} finally {
+			await answered.dispose();
+			webChildChannel(structured.allocation.sessionId).live = undefined;
 		}
 
 		// Replace mode: the agent prompt replaces Pi's default prompt.
@@ -368,6 +451,19 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 				await (closing ?? stoppedChild.dispose());
 				webChildChannel(id).live = undefined;
 			}
+		}
+
+		// The tools of the orchestrator and of PI WEB delegation never reach a child, not even through its
+		// own tool list, and listing them does not lock it.
+		const listed = prepare("append", { tools: ["read", "subagent", "bg_wait", "subagent_supervisor", "spawn_session", "spawn_subsession", "list_subsessions", "check_subsession", "read_subsession", "yield_to_subsessions"] });
+		const unlisted = await open(listed.allocation.sessionFile);
+		try {
+			assert.equal(webChildChannel(listed.allocation.sessionId).companion?.state.kind, "ready");
+			const calls = auditLines().length;
+			await unlisted.prompt("Task: Do the fixture task");
+			assert.deepEqual(auditLines()[calls]!.tools, ["read"]);
+		} finally {
+			await unlisted.dispose();
 		}
 
 		// A tampered policy, a missing ledger or a missing required tool locks the

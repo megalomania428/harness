@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { after, describe, it } from "node:test";
 import { parseWebChildModel } from "../../src/web/companion.ts";
 import {
-	PI_WEB_SUPPORTED_RUNTIME_VERSIONS,
+	PI_WEB_SESSION_FILE_CAPABILITY,
 	createPiWebDaemonForTest,
 	detectPiWebDaemon,
 	isPiWebSessiondEntrypoint,
@@ -301,28 +301,56 @@ describe("PI WEB daemon detection", () => {
 		assert.deepEqual(piWebEndpoint({ PI_WEB_SESSIOND_PORT: "8505" }).endpoint, { kind: "tcp", host: "127.0.0.1", port: 8505 });
 	});
 
-	it("accepts only the pi-web builds and Pi version the adapter implements", async () => {
+	it("accepts a daemon by the capability it announces and by the Pi version the adapter implements", async () => {
 		const dir = tempDir();
 		const socketPath = path.join(dir, "d.sock");
-		let health = { runtimeVersion: PI_WEB_SUPPORTED_RUNTIME_VERSIONS[0], piVersion: "0.85.1" };
+		let health = { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" };
+		let capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, "x"];
 		const server = http.createServer((request, response) => {
 			response.setHeader("content-type", "application/json");
 			if (request.url === "/health") response.end(JSON.stringify({ ok: true, version: health }));
-			else response.end(JSON.stringify({ capabilities: ["x"] }));
+			else response.end(JSON.stringify({ capabilities }));
 		});
 		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 		try {
-			assert.deepEqual(await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), { ...health, capabilities: ["x"] });
-			health = { runtimeVersion: "1.202609.0-p8.dev.100.1", piVersion: "0.85.1" };
-			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p8.dev.100.1");
-			health = { runtimeVersion: "1.202609.0-p9", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /not supported/);
-			health = { runtimeVersion: "9.9.9", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /not supported/);
-			health = { runtimeVersion: PI_WEB_SUPPORTED_RUNTIME_VERSIONS[0]!, piVersion: "0.86.0" };
+			assert.deepEqual(await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), { ...health, capabilities });
+			health = { runtimeVersion: "1.202609.0-p020.dev.100.1", piVersion: "0.85.1" };
+			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p020.dev.100.1");
+			capabilities = ["x"];
+			health = { runtimeVersion: "1.202609.0-p019", piVersion: "0.85.1" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p020 or later/);
+			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
+			health = { runtimeVersion: "2.0.0", piVersion: "0.86.0" };
 			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /requires Pi 0\.85\.1/);
 		} finally {
 			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+
+	it("inside PI WEB lets single launches run asynchronously and refuses only asynchronous workflow steps and the unsupported shapes", () => {
+		const dir = tempDir();
+		const previous = { session: process.env.PI_WEB_SESSION, dataDir: process.env.PI_WEB_DATA_DIR, socket: process.env.PI_WEB_SESSIOND_SOCKET, port: process.env.PI_WEB_SESSIOND_PORT };
+		const endpoint = path.join(dir, "d.sock");
+		process.env.PI_WEB_SESSION = "1";
+		process.env.PI_WEB_DATA_DIR = dir;
+		process.env.PI_WEB_SESSIOND_SOCKET = endpoint;
+		delete process.env.PI_WEB_SESSIOND_PORT;
+		fs.writeFileSync(path.join(dir, "sessiond-owner.json"), JSON.stringify({ pid: process.pid, processStartTime: readProcessStartTime(process.pid), endpoint }));
+		resetPiWebDaemonDetection();
+		try {
+			const ctx = { cwd: "/work", sessionManager: { getEntries: () => [], getSessionId: () => "parent", getSessionFile: () => undefined } } as never;
+			const shape = { async: false, fork: false, chain: false, tasks: false, worktree: false, cwd: "/work" };
+			assert.equal(webLaunchRefusal(ctx, { ...shape, async: true }), undefined, "a single asynchronous launch is hosted");
+			assert.equal(webLaunchRefusal(ctx, { ...shape, async: true, workflowStep: false }), undefined);
+			assert.equal(webLaunchRefusal(ctx, { ...shape, async: false, workflowStep: true }), undefined);
+			assert.match(webLaunchRefusal(ctx, { ...shape, async: true, workflowStep: true }) ?? "", /not supported here: async workflow steps \(pass async:false\)/);
+			assert.match(webLaunchRefusal(ctx, { ...shape, async: true, chain: true, cwd: "/elsewhere" }) ?? "", /^PI WEB hosting runs children as sessions of the PI WEB daemon in the parent's cwd; not supported here: chain, a cwd other than the parent's \(\/work\)\.$/);
+		} finally {
+			for (const [key, value] of Object.entries({ PI_WEB_SESSION: previous.session, PI_WEB_DATA_DIR: previous.dataDir, PI_WEB_SESSIOND_SOCKET: previous.socket, PI_WEB_SESSIOND_PORT: previous.port })) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			resetPiWebDaemonDetection();
 		}
 	});
 

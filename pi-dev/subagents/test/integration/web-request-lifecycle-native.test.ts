@@ -92,9 +92,83 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 	const provider = fileURLToPath(new URL("../fixtures/web-hosting-provider.ts", import.meta.url));
 	const runtime = { runId: "native-lifecycle", agent: "worker", childIndex: 0, depth: 1, fanoutChild: false, fast: false, waitTool: { enabled: false, defaultTimeoutMs: 1000 } };
 	const calls = () => fs.existsSync(audit) ? fs.readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+	const holdSeen = (hold: string) => calls().some((line: { event?: string; hold?: string }) => line.event === "hold" && line.hold === hold);
 	const waitFor = async (check: () => boolean) => {
 		for (let i = 0; i < 300 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.ok(check(), "the observed SDK operation completed");
+	};
+	const openSession = async (id: string) => {
+		if (sessions.has(id)) return;
+		const file = fs.readdirSync(root).find((name) => name.endsWith(`_${id}.jsonl`));
+		assert.ok(file);
+		webChildChannel(id).listeners.add((event) => {
+			events.push(event);
+			if (event.type === "pi_subagents_turn_claimed") {
+				const requestId = (event.requestIds as string[])[0]!;
+				claims.set(id, requestId);
+				deliveryOrder.get(id)?.push("claim");
+			}
+		});
+		const session = await nativeFactory.create({
+			cwd: root, storage: { kind: "file", sessionFile: path.join(root, file) },
+			extensionPaths: [provider], ambientExtensions: false,
+			noSkills: true, noContextFiles: true, runtime: runtime as never,
+			hooks: [{ name: "earlier-input", factory: (pi: ExtensionAPI) => {
+				senders.set(id, (text, mode) => pi.sendUserMessage(text, { deliverAs: mode }));
+				pi.registerTool({
+					name: "abort_fixture", label: "Held tool", description: "Hold until aborted or released",
+					parameters: Type.Object({ key: Type.String(), terminate: Type.Boolean() }),
+					async execute(_id, params, signal, _update, ctx) {
+						await new Promise<void>((resolve) => {
+							heldTools.set(params.key, { release: resolve, abort: () => ctx.abort() });
+							if (signal?.aborted) resolve();
+							else signal?.addEventListener("abort", () => resolve(), { once: true });
+						});
+						return { content: [{ type: "text", text: "tool finished" }],
+							details: {}, terminate: params.terminate };
+					},
+				});
+				pi.on("session_start", (_event, ctx) => { ctx.ui.notify = (message) => { notifications.push(message); }; });
+				pi.on("input", async (event) => {
+					const text = inputText(event.text);
+					const gate = gates.get(text);
+					if (gate?.phase === "early" && !gate.entered) { gate.entered = true; await gate.wait; }
+					if (text.startsWith("slow")) await new Promise((resolve) => setTimeout(resolve, 350));
+					if (text.startsWith("handled")) {
+						inputs.add(text);
+						return { action: "handled" as const };
+					}
+					if (transformInput) return { action: "transform" as const, text: `profile prefix ${event.text}\nprofile suffix` };
+					return undefined;
+				});
+			} }, { name: "companion", factory: registerWebChildCompanion }, {
+				name: "later-input", factory: (pi: ExtensionAPI) => {
+					pi.on("agent_end", async () => {
+						if (endGate) { endGate.entered = true; await endGate.wait; }
+					});
+					pi.on("agent_settled", async () => {
+						if (settledGate) { settledGate.entered = true; await settledGate.wait; }
+					});
+					pi.on("before_agent_start", async (event) => {
+						const gate = gates.get(inputText(event.prompt));
+						if (gate?.phase === "before" && !gate.entered) { gate.entered = true; await gate.wait; }
+					});
+					pi.on("input", async (event) => {
+						const text = inputText(event.text);
+						const token = /<!-- pi-subagents-request:([a-zA-Z0-9-]+) -->/.exec(event.text)?.[1];
+						if (token) inputTokens.set(text, token);
+						const gate = gates.get(text);
+						if (gate?.phase === "later" && !gate.entered) { gate.entered = true; await gate.wait; }
+						inputs.add(text);
+						if (text.startsWith("discard")) return { action: "handled" as const };
+						if (transformAfterCompanion) return { action: "transform" as const,
+							text: `profile prefix ${event.text}\nprofile suffix` };
+						return undefined;
+					});
+				},
+			}],
+		});
+		sessions.set(id, session);
 	};
 	const server = http.createServer((request, response) => {
 		void (async () => {
@@ -106,84 +180,19 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				response.setHeader("content-type", "application/json");
 				response.end(JSON.stringify(value));
 			};
-			if (request.url === "/health") return reply({ ok: true, version: { runtimeVersion: "1.202609.0-p8", piVersion: "0.85.1" } });
-			if (request.url === "/runtime") return reply({ capabilities: [] });
+			if (request.url === "/health") return reply({ ok: true, version: { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" } });
+			if (request.url === "/runtime") return reply({ capabilities: ["sessions.create.from-file"] });
+			if (request.url === "/sessions" && request.method === "POST") {
+				const id = /_([0-9a-f-]{36})\.jsonl$/.exec(String(body.sessionFile))?.[1];
+				assert.ok(id);
+				await openSession(id);
+				return reply({ id, path: body.sessionFile });
+			}
 			const match = /^\/sessions\/([^/]+)\/([a-z]+)/.exec(request.url!);
 			assert.ok(match);
 			const id = match[1]!;
 			const action = match[2]!;
-			if (action === "status" && !sessions.has(id)) {
-				const file = fs.readdirSync(root).find((name) => name.endsWith(`_${id}.jsonl`));
-				assert.ok(file);
-				webChildChannel(id).listeners.add((event) => {
-					events.push(event);
-					if (event.type === "pi_subagents_turn_claimed") {
-						const requestId = (event.requestIds as string[])[0]!;
-						claims.set(id, requestId);
-						deliveryOrder.get(id)?.push("claim");
-					}
-				});
-				const session = await nativeFactory.create({
-					cwd: root, storage: { kind: "file", sessionFile: path.join(root, file) },
-					extensionPaths: [provider], ambientExtensions: false,
-					noSkills: true, noContextFiles: true, runtime: runtime as never,
-					hooks: [{ name: "earlier-input", factory: (pi: ExtensionAPI) => {
-						senders.set(id, (text, mode) => pi.sendUserMessage(text, { deliverAs: mode }));
-						pi.registerTool({
-							name: "abort_fixture", label: "Held tool", description: "Hold until aborted or released",
-							parameters: Type.Object({ key: Type.String(), terminate: Type.Boolean() }),
-							async execute(_id, params, signal, _update, ctx) {
-								await new Promise<void>((resolve) => {
-									heldTools.set(params.key, { release: resolve, abort: () => ctx.abort() });
-									if (signal?.aborted) resolve();
-									else signal?.addEventListener("abort", () => resolve(), { once: true });
-								});
-								return { content: [{ type: "text", text: "tool finished" }],
-									details: {}, terminate: params.terminate };
-							},
-						});
-						pi.on("session_start", (_event, ctx) => { ctx.ui.notify = (message) => { notifications.push(message); }; });
-						pi.on("input", async (event) => {
-							const text = inputText(event.text);
-							const gate = gates.get(text);
-							if (gate?.phase === "early" && !gate.entered) { gate.entered = true; await gate.wait; }
-							if (text.startsWith("slow")) await new Promise((resolve) => setTimeout(resolve, 350));
-							if (text.startsWith("handled")) {
-								inputs.add(text);
-								return { action: "handled" as const };
-							}
-							if (transformInput) return { action: "transform" as const, text: `profile prefix ${event.text}\nprofile suffix` };
-							return undefined;
-						});
-					} }, { name: "companion", factory: registerWebChildCompanion }, {
-						name: "later-input", factory: (pi: ExtensionAPI) => {
-							pi.on("agent_end", async () => {
-								if (endGate) { endGate.entered = true; await endGate.wait; }
-							});
-							pi.on("agent_settled", async () => {
-								if (settledGate) { settledGate.entered = true; await settledGate.wait; }
-							});
-							pi.on("before_agent_start", async (event) => {
-								const gate = gates.get(inputText(event.prompt));
-								if (gate?.phase === "before" && !gate.entered) { gate.entered = true; await gate.wait; }
-							});
-							pi.on("input", async (event) => {
-								const text = inputText(event.text);
-								const token = /<!-- pi-subagents-request:([a-zA-Z0-9-]+) -->/.exec(event.text)?.[1];
-								if (token) inputTokens.set(text, token);
-								const gate = gates.get(text);
-								if (gate?.phase === "later" && !gate.entered) { gate.entered = true; await gate.wait; }
-								inputs.add(text);
-								if (text.startsWith("discard")) return { action: "handled" as const };
-								if (transformAfterCompanion) return { action: "transform" as const,
-									text: `profile prefix ${event.text}\nprofile suffix` };
-								return undefined;
-							});
-						},
-					}],
-				});
-				sessions.set(id, session);
-			}
+			if (action === "status") await openSession(id);
 			const session = sessions.get(id)!;
 			if (action === "prompt") {
 				if (promptFailureOrder) {
@@ -265,7 +274,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				for (const queue of route === "natural" ? ["none"] : ["none", "steer", "followUp", "late"]) {
 					await t.test(`tool abort witness terminate=${terminate} ${route} queue=${queue}`, async () => {
 						const child = await hosted.create({ ...launch(), tools: ["read", "abort_fixture"] });
-						const id = [...hosted.children.keys()].at(-1)!;
+						const id = [...sessions.keys()].at(-1)!;
 						const key = `tool${terminate}${route}${queue}`;
 						const start = events.length;
 						const text = `reconnect B ${key} CALL_READ`;
@@ -350,7 +359,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 			await t.test(`queue reconnect reconciles ${mode} ${scenario} without borrowing another turn`, async () => {
 				reconnectMode = mode;
 				const child = await hosted.create(launch());
-				const id = [...hosted.children.keys()].at(-1)!;
+				const id = [...sessions.keys()].at(-1)!;
 				const hold = `reconnect${mode}${scenario.replaceAll("-", "")}`;
 				const first = sessions.get(id)!.prompt(`HOLD#${hold}`);
 				await waitFor(() => calls().some((call) => call.hold === hold));
@@ -445,7 +454,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 			for (const phase of ["early", "later", "delivered-success", "delivered-failure"]) {
 				await t.test(`${source} cancellation waits for durable result at ${phase}`, async () => {
 					const child = await hosted.create(launch());
-					const id = [...hosted.children.keys()].at(-1)!;
+					const id = [...sessions.keys()].at(-1)!;
 					const running = source !== "idle-continuation";
 					const holdA = `cancelA${source.replaceAll("-", "")}${phase.replaceAll("-", "")}`;
 					const holdB = `${holdA}B`;
@@ -885,7 +894,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 								sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
 							});
 							assert.equal(result.timedOut, true);
-							id = [...hosted.children.keys()].at(-1)!;
+							id = [...sessions.keys()].at(-1)!;
 						} else {
 							const child = await hosted.create(launch());
 							id = child.sessionId!;
@@ -1132,6 +1141,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 						if (source === "continuation") assert.equal((result as { outcome: string }).outcome, "completed");
 						await waitFor(() => calls().some((call) => call.lastUser?.includes(text)) && webChildChannel(id).companion!.isIdle());
 						assert.ok(calls().some((call) => call.lastUser?.includes(text) && call.content?.some((part: { name?: string }) => part.name === "read")), "accepted input reaches the tool");
+						await waitFor(() => readWebChildLedger(id)?.lastTurn?.outcome === "completed");
 						assert.equal(readWebChildLedger(id)?.lastTurn?.outcome, "completed");
 						assert.equal(webChildChannel(id).pending.length, 0);
 						assert.deepEqual(deliveryOrder.get(id), order === "before-claim" ? ["error", "claim"] : ["claim", "error"]);
@@ -1188,7 +1198,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 							sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
 						});
 						assert.equal(result.timedOut, true);
-						id = [...hosted.children.keys()].at(-1)!;
+						id = [...sessions.keys()].at(-1)!;
 					} else {
 						const child = await hosted.create(launch());
 						id = child.sessionId!;
@@ -1345,7 +1355,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 					runId: "late-abort", waitToolEnabled: false, timeoutMs: 500,
 					sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
 				});
-				id = [...hosted.children.keys()].at(-1)!;
+				id = [...sessions.keys()].at(-1)!;
 				assert.equal(result.timedOut, true);
 				assert.match(result.error!, /cancellation is not confirmed/);
 				assert.match(result.finalOutput!, /child may still be running/);
@@ -1361,6 +1371,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				fs.writeFileSync(`${audit}.release-lateabort`, "");
 				await waitFor(() => dropped.has("HOLD#lateabort"));
 			}
+			await waitFor(() => readWebChildLedger(id!)?.lastTurn?.outcome === "completed");
 			assert.equal(readWebChildLedger(id!)?.lastTurn?.outcome, "completed");
 		});
 		await t.test("failed HTTP abort is an error, not an aborted claim", async () => {
@@ -1379,7 +1390,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				fs.writeFileSync(`${audit}.release-failedabort`, "");
 			}
 			await waitFor(() => dropped.has("HOLD#failedabort"));
-			assert.equal(readWebChildLedger(child.sessionId!)?.lastTurn?.outcome, "completed");
+			await waitFor(() => readWebChildLedger(child.sessionId!)?.lastTurn?.outcome === "completed");
 		});
 		await t.test("continuation reports HTTP abort failure and preserves the real outcome", async () => {
 			const child = await hosted.create(launch());
@@ -1397,7 +1408,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				fs.writeFileSync(`${audit}.release-continuationabort`, "");
 			}
 			await waitFor(() => dropped.has("HOLD#continuationabort"));
-			assert.equal(readWebChildLedger(child.sessionId!)?.lastTurn?.outcome, "completed");
+			await waitFor(() => readWebChildLedger(child.sessionId!)?.lastTurn?.outcome === "completed");
 		});
 		await t.test("runSync timeout reports a failed cancellation, not an aborted ledger", async () => {
 			const input = launch();
@@ -1409,7 +1420,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				});
 				assert.equal(result.timedOut, true);
 				assert.match(result.error!, /cancellation failed/);
-				const id = [...hosted.children.keys()].at(-1)!;
+				const id = [...sessions.keys()].at(-1)!;
 				assert.notEqual(readWebChildLedger(id)?.lastTurn?.outcome, "aborted");
 			} finally {
 				abortFailure = false;
@@ -1430,7 +1441,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 						});
 						assert.equal(result.timedOut, true);
 						assert.match(result.error!, /timed out/);
-						id = [...hosted.children.keys()].at(-1)!;
+						id = [...sessions.keys()].at(-1)!;
 					} else {
 						const child = await hosted.create(launch());
 						id = child.sessionId!;
@@ -1465,6 +1476,47 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				});
 			}
 		}
+		await t.test("an asynchronous child finishes the request it accepted after the parent let go of it", async () => {
+			const started = await hosted.startAsync({ ...launch(), tools: ["read"] }, { task: "HOLD#detached asynchronous task", report: {} });
+			const id = started.sessionId;
+			assert.ok(!hosted.children.has(id), "the factory holds no child of an asynchronous run");
+			await waitFor(() => holdSeen("detached"));
+			assert.equal(nativeSessions.get(id)!.isStreaming, true);
+			await waitFor(() => sockets.get(id)?.size === 1);
+			abortSeen = false;
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			assert.equal(abortSeen, false, "letting go aborts nothing");
+			assert.equal(nativeSessions.get(id)!.isStreaming, true);
+			fs.writeFileSync(`${audit}.release-detached`, "");
+			await waitFor(() => readWebChildLedger(id)?.lastTurn?.outcome === "completed");
+			assert.equal(readWebChildLedger(id)?.mode, "async");
+		});
+		await t.test("a foreground child with an output file and acceptance is finished by its parent alone", async () => {
+			const output = path.join(root, "sync-output.md");
+			const counter = path.join(root, "sync-gate.txt");
+			const writes: unknown[] = [];
+			const original = fsDefault.writeFileSync;
+			fsDefault.writeFileSync = ((target: unknown, ...args: unknown[]) => {
+				if (String(target) === output) writes.push(target);
+				return Reflect.apply(original, fsDefault, [target, ...args]);
+			}) as typeof original;
+			syncBuiltinESMExports();
+			try {
+				const result = await runSync(root, makeAgentConfigs(["worker"]), "worker", "Task: foreground output ACCEPTREPORT", {
+					runId: "sync-output", waitToolEnabled: false, sessionFile: launch().storage.sessionFile, childSessionFactory: hosted,
+					outputPath: output, acceptance: { level: "verified", verify: [{ id: "gate", command: `echo run >> ${counter}` }], evidence: ["manual-notes"] },
+				});
+				assert.equal(result.exitCode, 0, result.error);
+				assert.equal(fs.readFileSync(output, "utf8").includes("foreground output ACCEPTREPORT"), true);
+				assert.equal(writes.length, 1, "the output file is written once, by the parent");
+				assert.equal(fs.readFileSync(counter, "utf8").trim().split("\n").length, 1, "acceptance ran once, in the parent");
+				const entries = fs.readFileSync(result.sessionFile!, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { customType?: string });
+				assert.equal(entries.filter((entry) => entry.customType === "pi-web.subsession.report").length, 0, "a foreground child writes no report");
+			} finally {
+				fsDefault.writeFileSync = original;
+				syncBuiltinESMExports();
+			}
+		});
 	} finally {
 		await hosted.dispose();
 		await nativeFactory.dispose();

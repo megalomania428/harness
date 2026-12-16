@@ -4,6 +4,7 @@ import type { Details, SubagentState } from "../../shared/types.ts";
 import { resolveWaitToolConfig, waitForSubagents } from "./subagent-wait.ts";
 import type { WaitSubscriptionManager } from "./wait-subscriptions.ts";
 import { finalizeToolResult } from "../../extension/tool-result.ts";
+import { webChildOwnedByParent, webForegroundByDefault } from "../../web/host-integration.ts";
 
 export function registerWaitTool(
 	pi: ExtensionAPI,
@@ -32,6 +33,7 @@ Non-blocking subscriptions are visible in subagent status and differ from disabl
 		enabled,
 		...(defaultTimeoutMs !== undefined ? { defaultTimeoutMs } : {}),
 		onUpdate,
+		...(ctx && webForegroundByDefault(ctx) ? { webChildren: { owns: (id: string) => webChildOwnedByParent(ctx, id) } } : {}),
 		...(subscriptions && ctx?.hasUI ? { subscribe: (input) => subscriptions.arm(input) } : {}),
 	}));
 	const primaryTool: ToolDefinition<typeof SubagentWaitParams, Details> = {

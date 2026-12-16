@@ -89,7 +89,7 @@ function toolResultIsError(result: AgentToolResult<Details>): boolean {
 }
 
 function missionRunModeForResult(mode: Details["mode"]): MissionRunMode {
-	return mode === "management" ? "external" : mode;
+	return mode === "management" || mode === "web-async" ? "external" : mode;
 }
 
 function runStatusForResult(result: AgentToolResult<Details>): string {

@@ -24,7 +24,7 @@ import { handleRefinementAction } from "../../agents/agent-refinements.ts";
 import { buildDoctorReport } from "../../extension/doctor.ts";
 import { readSubagentGuide } from "../../extension/subagent-guide.ts";
 import { normalizePublicSubagentExecution, validateWorkflowCapacityOverrides } from "../../extension/public-execution.ts";
-import { runSync } from "./execution.ts";
+import { runSync, webAsyncStartOf } from "./execution.ts";
 import { handleWatchdogToolAction, WATCHDOG_TOOL_ACTIONS } from "../../watchdog/tool-actions.ts";
 import type { MainWatchdogRuntime } from "../../watchdog/runtime.ts";
 import { applyWatchdogLaunchRules } from "../../watchdog/rules.ts";
@@ -67,7 +67,7 @@ import { claimRunFanoutBatch, claimRunFanoutBatchWithCommit, createRunFanoutBudg
 import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
 import { hasWebChildCompanionForRun } from "../../web/registry.ts";
 import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
-import { continueWebChild } from "../../web/slash.ts";
+import { abortWebChildTurn, continueWebChild, webChildrenStatusLines, webChildStatusText } from "../../web/slash.ts";
 import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
 import { usageBudgetExceededMessage, usageBudgetState, validateUsageBudgetConfig } from "../shared/usage-budget.ts";
@@ -537,6 +537,8 @@ interface ExecutionContextData {
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	runFanoutBudget: RunFanoutBudgetDescriptor;
 	topLevelAsyncCapacityEligible: boolean;
+	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
+	webAsync?: boolean;
 	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
 	workflowChildPermitLaunch?: WorkflowChildPermitContext;
 }
@@ -4020,6 +4022,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			machine: foregroundMachine,
 			parentProviderRegistry: ctx.modelRegistry,
 			childSessionFactory: data.webChildSessionFactory,
+			...(data.webAsync ? { webAsync: true } : {}),
 			remoteReads: foregroundMachine ? readsOverride : undefined,
 			permissions: deps.config.permissions,
 			runtimeSnapshotHost: deps.pi,
@@ -4137,9 +4140,10 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		// authoritative completion remains live.
 		if (!r?.detached) {
 			if (!artifactConfig.enabled) cleanupStructuredOutputRuntime(structuredRuntime);
-			if (foregroundControl) finishForegroundChild(foregroundControl, 0);
+			if (foregroundControl && !(r && data.webAsync && webAsyncStartOf(r))) finishForegroundChild(foregroundControl, 0);
 		}
 	}
+	if (data.webAsync) return webAsyncToolResult(r, runId);
 	if (!r.detached) {
 		recordRun(params.agent!, cleanTask, r.exitCode, r.progressSummary?.durationMs ?? 0, r);
 	}
@@ -4315,6 +4319,32 @@ export async function runMissionWorkflowChild(
 		});
 		throw error;
 	}
+}
+
+/** The tool result of an asynchronous PI WEB launch: the started child, or why it did not start. */
+function webAsyncToolResult(result: SingleResult, runId: string): AgentToolResult<Details> {
+	const started = webAsyncStartOf(result);
+	if (!started) {
+		return {
+			content: [{ type: "text", text: result.error ?? "The PI WEB child did not start." }],
+			isError: true,
+			details: { mode: "single", runId, results: [result] },
+		};
+	}
+	const model = started.model ? ` with model ${started.model}` : "";
+	return {
+		content: [{
+			type: "text",
+			text: `Started asynchronous PI WEB child ${started.sessionId} (agent ${started.agent}, run ${runId}) in ${started.cwd}${model}. Continue other work, then join with yield_to_subsessions; do not poll. Its completion notice wakes you with the pi-subagents report.`,
+		}],
+		details: { mode: "web-async", runId, results: [], webAsync: started },
+	};
+}
+
+/** A workflowScript call or one of its steps without an explicit `async`. */
+function isWebForegroundWorkflowCall(params: SubagentParamsLike): boolean {
+	if (params.action || params.async !== undefined) return false;
+	return params.workflowScript !== undefined || params.workflowScriptPath !== undefined || Boolean(params.workflowParentRunId);
 }
 
 export function bindMissionWorkflowChildAsyncLaunch(
@@ -5044,9 +5074,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const normalizedGate = normalizeGateParams(params);
 		if (!normalizedGate.ok) return buildRequestedModeError(params, normalizedGate.error);
 		let requestParams = normalizedGate.params;
-		// PI WEB hosts only foreground children: a launch without async runs in the
-		// foreground there, and only an explicit async request is refused.
-		if (!requestParams.action && requestParams.async === undefined && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
+		// PI WEB runs a workflowScript and its steps in the foreground only; a single
+		// launch follows asyncByDefault as upstream does.
+		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
 		const capacityOverrideError = validateWorkflowCapacityOverrides(requestParams);
 		if (capacityOverrideError) return buildRequestedModeError(requestParams, capacityOverrideError);
 		let workflowPreflight: import("../../shared/types.ts").WorkflowPreflight | undefined;
@@ -5147,13 +5177,16 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			let webWorkflowRefusal: string | undefined;
 			try {
 				webWorkflowRefusal = webLaunchRefusal(ctx, {
-					async: requestParams.async !== false,
+					async: false,
 					fork: requestParams.context === "fork",
 					chain: (requestParams.chain?.length ?? 0) > 0,
 					tasks: (requestParams.tasks?.length ?? 0) > 0,
 					worktree: (requestParams.worktree ?? deps.config.worktree) === true,
 					cwd: workflowCwd,
 				});
+				if (!webWorkflowRefusal && requestParams.async !== false && webForegroundByDefault(ctx)) {
+					webWorkflowRefusal = "PI WEB hosting runs workflowScript in the foreground only; not supported here: async workflowScript (pass async:false).";
+				}
 			} catch (error) {
 				webWorkflowRefusal = error instanceof Error ? error.message : String(error);
 			}
@@ -5822,7 +5855,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 									const childRequest = bindMissionWorkflowChildAsyncLaunch(
 										{ ...prepareWorkflowChildLaunchParams({ workflowDefaults: workflowChildDefaults, childParams, parentWorkflowRunId: workflowRunId, workflowKey: key, ctxCwd: parentCwd, workflowCwd, artifactsDir: workflowArtifactsDir, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, outputOverride: childOutputOverrides.get(key), outputClaimPath: childOutputClaimPaths.get(key), options: { missionDetached: detachWorkflowChildMissions, awaitDetachedChild: true, runFanoutBudget: workflowFanoutBudget, parentDeadlineAt: workflowDeadlineAt, capabilityCeiling: workflowCapabilityCeiling } }), runFanoutAdmitted: admission.admitted },
 										missionBinding,
-										deps.asyncByDefault,
+										deps.asyncByDefault && !webForegroundByDefault(ctx),
 									);
 									preparedChildParams = childRequest;
 									if (workflowUsageBudget.budget) workflowOwnedUsageBudgets.set(childRequest, workflowUsageBudget.budget);
@@ -6091,7 +6124,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 							const childRequest = bindMissionWorkflowChildAsyncLaunch(
 								{ ...prepareWorkflowChildLaunchParams({ workflowDefaults: workflowChildDefaults, childParams: delegatedWorkflowPermit ? { ...childParams, async: false } : childParams, parentWorkflowRunId: foregroundWorkflowRunId, workflowKey: key, ctxCwd: ctx.cwd, workflowCwd, artifactsDir: workflowArtifactsDir, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, outputOverride: childOutputOverrides.get(key), outputClaimPath: childOutputClaimPaths.get(key), options: { missionDetached: detachWorkflowChildMissions, suppressRoutineResultIntercom: chatProgress.mode === "live-card", runFanoutBudget: workflowFanoutBudget, parentDeadlineAt: workflowDeadlineAt, capabilityCeiling: workflowCapabilityCeiling } }), runFanoutAdmitted: admission.admitted },
 								missionBinding,
-								deps.asyncByDefault,
+								deps.asyncByDefault && !webForegroundByDefault(ctx),
 							);
 							preparedChildParams = childRequest;
 							if (workflowUsageBudget.budget) workflowOwnedUsageBudgets.set(childRequest, workflowUsageBudget.budget);
@@ -6573,6 +6606,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (paramsWithResolvedCwd.view === "fleet" || paramsWithResolvedCwd.view === "transcript") {
 					return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
 				}
+				const inPiWebParent = webForegroundByDefault(ctx);
 				if (targetRunId) {
 					try {
 						const resolved = resolveSubagentRunId(targetRunId, omitUndefinedProperties({ state: deps.state, nested: nestedScope }));
@@ -6586,11 +6620,31 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						const message = error instanceof Error ? error.message : String(error);
 						return withBudget({ content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } });
 					}
+					if (inPiWebParent) {
+						try {
+							const childStatus = await webChildStatusText(ctx, targetRunId);
+							if (childStatus !== undefined) return withBudget({ content: [{ type: "text", text: childStatus }], details: { mode: "management", results: [] } });
+						} catch (error) {
+							return withBudget({ content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } });
+						}
+					}
 				} else if (!hasDirectoryTarget) {
 					const foreground = getForegroundControl(deps.state, undefined);
 					if (foreground) return withBudget(foregroundStatusResult(foreground));
 				}
-				return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
+				const inspected = inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) }));
+				if (inPiWebParent && !targetRunId && !hasDirectoryTarget) {
+					const childLines = await webChildrenStatusLines(ctx).catch(() => []);
+					if (childLines.length > 0) {
+						return withBudget({
+							...inspected,
+							content: inspected.content.map((item, index) => index === 0 && item.type === "text"
+								? { ...item, text: `${item.text}\n\nPI WEB children:\n${childLines.map((line) => `- ${line}`).join("\n")}` }
+								: item),
+						});
+					}
+				}
+				return withBudget(inspected);
 			}
 			if (action === "resume") {
 				const webRefusal = webLaunchRefusal(ctx, { action, async: false, fork: false, chain: false, tasks: false, worktree: false, cwd: ctx.cwd });
@@ -6664,7 +6718,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						}
 						const continued = await continueWebChild(ctx, resolved?.id ?? targetRunId, message, signal, paramsWithResolvedCwd.steeringRecovery !== false);
 						const label = `${continued.ledger.agent} (${continued.ledger.sessionId})`;
-						const text = continued.queued ? `Queued steer for child ${label}.`
+						const text = continued.started ? `Started a new turn of asynchronous PI WEB child ${continued.ledger.sessionId}; its completion notice wakes you.`
+							: continued.queued ? `Queued steer for child ${label}.`
 							: continued.outcome === "completed"
 							? `Continued child ${label}:\n\n${continued.text ?? "(no assistant text)"}`
 							: `The continuation turn of child ${label} ${continued.outcome === "aborted" ? "was aborted" : `failed: ${continued.error ?? "unknown error"}`}.`;
@@ -6904,6 +6959,14 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					resolved?.kind === "async" ? resolved.location : undefined,
 				);
 				if (asyncInterruptResult) return asyncInterruptResult;
+				if (targetRunId && webForegroundByDefault(ctx)) {
+					try {
+						const aborted = await abortWebChildTurn(ctx, targetRunId);
+						if (aborted !== undefined) return { content: [{ type: "text", text: aborted }], details: { mode: "management", results: [] } };
+					} catch (error) {
+						return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
+					}
+				}
 				return {
 					content: [{ type: "text", text: "No interrupt-capable run found in this session." }],
 					isError: true,
@@ -7074,7 +7137,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const backgroundRequestedWhileClarifying = (hasChain || hasTasks) && requestedAsync && effectiveParams.clarify === true;
 		const effectiveAsync = requestedAsync && effectiveParams.clarify !== true;
 		if (externalAgent && webForegroundByDefault(ctx)) {
-			return buildRequestedModeError(effectiveParams, `Agent '${externalAgent.name}' uses runner.type='${externalAgent.runner?.type}', which supports async/background execution only; PI WEB hosted children run in the foreground, so this agent cannot run inside PI WEB.`);
+			return buildRequestedModeError(effectiveParams, `Agent '${externalAgent.name}' uses runner.type='${externalAgent.runner?.type}', which supports async/background execution only; PI WEB hosted children are sessions of the PI WEB daemon, so this agent cannot run inside PI WEB.`);
 		}
 		if (externalAgent && (!effectiveAsync || effectiveParams.foregroundOnly === true)) {
 			return buildRequestedModeError(effectiveParams, `Agent '${externalAgent.name}' uses runner.type='${externalAgent.runner?.type}', which currently supports async/background execution only. Omit async or pass async:true; clarify and foregroundOnly are unsupported.`);
@@ -7083,7 +7146,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		try {
 			const webRefusal = webLaunchRefusal(ctx, {
 				async: effectiveAsync,
-				forceTopLevelAsync: depth === 0 && deps.config.forceTopLevelAsync === true,
+				workflowStep: Boolean(effectiveParams.workflowParentRunId),
 				fork: contextPolicy.usesFork,
 				chain: hasChain,
 				tasks: hasTasks,
@@ -7107,7 +7170,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			? requestedWorkflowChildAsyncId
 			: randomUUID();
 		const topLevelAsyncCapacityEligible = depth === 0 && !inheritedNestedRouteValue && !effectiveParams.workflowParentRunId;
-		const topLevelAsync = effectiveAsync && topLevelAsyncCapacityEligible;
+		const webAsync = effectiveAsync && webChildSessionFactory !== undefined && hasSingle;
+		const topLevelAsync = effectiveAsync && !webAsync && topLevelAsyncCapacityEligible;
 		let activeAsyncCapacity: ActiveAsyncCapacityHandle | undefined;
 		if (topLevelAsync) {
 			try {
@@ -7293,7 +7357,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			artifactConfig,
 			artifactsDir,
 			backgroundRequestedWhileClarifying,
-			effectiveAsync,
+			effectiveAsync: effectiveAsync && !webAsync,
+			...(webAsync ? { webAsync } : {}),
 			asyncRunId,
 			controlConfig,
 			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),
@@ -7470,7 +7535,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		let nestedForegroundStarted = false;
 		let asyncLaunchFailed = false;
 		try {
-			if (effectiveAsync) {
+			if (effectiveAsync && !webAsync) {
 				deps.state.liveAsyncSessionRoots ??= new Map();
 				deps.state.liveAsyncSessionRoots.set(asyncRunId, sessionRoot);
 			}
@@ -7503,6 +7568,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			const runFanoutAnnotateContent = !delegatedExecution;
 			if (hasSingle) {
 				const result = await runSinglePath(execData, deps);
+				if (webAsync) return withResolvedContext(result, contextPolicy.contextSummary);
 				writeNestedForegroundEvent("subagent.nested.completed", result);
 				return attachMission(withRunFanoutBudget(withResolvedContext(result, contextPolicy.contextSummary), runFanoutBudget, { annotateContent: runFanoutAnnotateContent }));
 			}
@@ -7512,7 +7578,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (nestedForegroundStarted) writeNestedForegroundEvent("subagent.nested.completed", errorResult);
 			return attachMission(errorResult);
 		} finally {
-			if (effectiveAsync && (asyncLaunchFailed || (activeAsyncCapacity && !activeAsyncCapacity.owner.runnerStartedAt))) deps.state.liveAsyncSessionRoots?.delete(asyncRunId);
+			if (effectiveAsync && !webAsync && (asyncLaunchFailed || (activeAsyncCapacity && !activeAsyncCapacity.owner.runnerStartedAt))) deps.state.liveAsyncSessionRoots?.delete(asyncRunId);
 			if (activeAsyncCapacity && !activeAsyncCapacity.owner.runnerStartedAt) activeAsyncCapacity.rollback();
 			if (foregroundControl) {
 				settleForegroundSchedulingOwner(foregroundControl);
@@ -7538,7 +7604,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
 		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
 		// Same PI WEB default as in execute, decided before the foreground guard.
-		if (requestParams.async === undefined && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
+		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
 		const { depth } = checkSubagentDepth(deps.config.maxSubagentDepth, deps.childRuntime);
 		const dispatchParams = applyForceTopLevelAsyncOverride(requestParams, depth, deps.config.forceTopLevelAsync === true);
 		const runsForeground = dispatchParams.clarify === true || (dispatchParams.async ?? deps.asyncByDefault) !== true;

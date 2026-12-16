@@ -7,9 +7,9 @@
  * process a session spawns inherits it. A process started from pi-web's
  * daemon entry point without a valid marker is a broken daemon, not "outside
  * PI WEB": launches fail there instead of falling back to in-process
- * children nobody can see. The HTTP API is versioned by the
- * installed pi-web build, so only builds this adapter was written against are
- * accepted.
+ * children nobody can see. The HTTP API is versioned by the capabilities the
+ * daemon announces in `/runtime`, so a daemon without the ones this adapter
+ * needs is refused.
  */
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -19,16 +19,11 @@ import { Agent, WebSocket } from "undici";
 
 export const PI_WEB_SESSION_ENV = "PI_WEB_SESSION";
 export const PI_WEB_OWNER_MARKER = "sessiond-owner.json";
-/** pi-web release whose session daemon HTTP API this adapter implements; its draft builds share the API. */
-export const PI_WEB_SUPPORTED_RUNTIME_VERSIONS: readonly string[] = ["1.202609.0-p8"];
-const SUPPORTED_RUNTIME_VERSION = /^1\.202609\.0-p8(?:\.dev\.\d+\.\d+)?$/;
-
-export function isSupportedPiWebRuntimeVersion(version: string): boolean {
-	return SUPPORTED_RUNTIME_VERSION.test(version);
-}
 export const PI_WEB_SUPPORTED_PI_VERSION = "0.85.1";
-/** Capability a future pi-web announces in `/runtime` when it creates parented child sessions itself. */
-export const PI_WEB_CHILD_PARENT_CAPABILITY = "pi-subagents.child-session.parent.v1";
+/** Capability of the PI WEB session daemon that accepts ready session files, tracked children, labels and child reports. */
+export const PI_WEB_SESSION_FILE_CAPABILITY = "sessions.create.from-file";
+/** The first @raven428/pi-web release whose session daemon announces it. */
+export const PI_WEB_MINIMUM_RELEASE = "1.202609.0-p020";
 const REQUEST_TIMEOUT_MS = 30_000;
 
 export type PiWebEndpoint = { kind: "socket"; socketPath: string } | { kind: "tcp"; host: string; port: number };
@@ -49,7 +44,9 @@ export interface PiWebDaemon {
 	readonly endpoint: PiWebEndpoint;
 	request(method: "GET" | "POST", route: string, body?: unknown, timeoutMs?: number): Promise<PiWebResponse>;
 	/** Observe transport availability; uncorrelated session errors never reject a turn. */
-	observe(sessionId: string, onEvent?: (event: Record<string, unknown>) => void): Promise<() => void>;
+	observe(sessionId: string): Promise<() => void>;
+	/** Observe the child's events; every (re)connection also reports its queue snapshot, which the route scopes by `cwd`. */
+	observe(sessionId: string, onEvent: (event: Record<string, unknown>) => void, cwd: string): Promise<() => void>;
 	/** Health and runtime check, cached after the first success. */
 	runtime(): Promise<PiWebRuntimeInfo>;
 }
@@ -156,7 +153,7 @@ function createDaemon(dataDir: string, endpoint: PiWebEndpoint): PiWebDaemon {
 		dataDir,
 		endpoint,
 		request: (method, route, body, timeoutMs = REQUEST_TIMEOUT_MS) => httpRequest(endpoint, method, route, body, timeoutMs),
-		async observe(sessionId, onEvent) {
+		async observe(sessionId: string, onEvent?: (event: Record<string, unknown>) => void, cwd?: string) {
 			const dispatcher = new Agent(endpoint.kind === "socket"
 				? { connect: { socketPath: endpoint.socketPath } } : {});
 			const host = endpoint.kind === "socket" ? "localhost"
@@ -176,7 +173,7 @@ function createDaemon(dataDir: string, endpoint: PiWebEndpoint): PiWebDaemon {
 					resolve();
 					if (!onEvent) return;
 					// The endpoint only subscribes: it does not send a join snapshot.
-					void daemon.request("GET", `/sessions/${encodeURIComponent(sessionId)}/status`).then((response) => {
+					void daemon.request("GET", `/sessions/${encodeURIComponent(sessionId)}/status?cwd=${encodeURIComponent(cwd ?? "")}`).then((response) => {
 						if (closed || socket !== next) return;
 						if (response.status !== 200) throw new Error(piWebErrorText(response));
 						onEvent({ type: "status.update", status: response.body });
@@ -227,19 +224,16 @@ function createDaemon(dataDir: string, endpoint: PiWebEndpoint): PiWebDaemon {
 				}
 				const runtimeVersion = typeof version?.runtimeVersion === "string" ? version.runtimeVersion : "";
 				const piVersion = typeof version?.piVersion === "string" ? version.piVersion : "";
-				if (!isSupportedPiWebRuntimeVersion(runtimeVersion)) {
-					throw new Error(`PI WEB ${runtimeVersion || "(unknown version)"} is not supported by pi-subagents PI WEB hosting; supported: ${PI_WEB_SUPPORTED_RUNTIME_VERSIONS.join(", ")} and its draft builds.`);
-				}
 				if (piVersion !== PI_WEB_SUPPORTED_PI_VERSION) {
 					throw new Error(`PI WEB runs Pi ${piVersion || "(unknown)"}; pi-subagents PI WEB hosting requires Pi ${PI_WEB_SUPPORTED_PI_VERSION}.`);
 				}
 				const runtime = await daemon.request("GET", "/runtime");
 				const capabilities = (runtime.body as { capabilities?: unknown } | undefined)?.capabilities;
-				return {
-					runtimeVersion,
-					piVersion,
-					capabilities: Array.isArray(capabilities) ? capabilities.filter((value): value is string => typeof value === "string") : [],
-				};
+				const announced = Array.isArray(capabilities) ? capabilities.filter((value): value is string => typeof value === "string") : [];
+				if (!announced.includes(PI_WEB_SESSION_FILE_CAPABILITY)) {
+					throw new Error(`PI WEB ${runtimeVersion || "(unknown version)"} does not accept ready session files (${PI_WEB_SESSION_FILE_CAPABILITY}); pi-subagents PI WEB hosting requires @raven428/pi-web ${PI_WEB_MINIMUM_RELEASE} or later.`);
+				}
+				return { runtimeVersion, piVersion, capabilities: announced };
 			})();
 			runtimeInfo.catch(() => { runtimeInfo = undefined; });
 			return runtimeInfo;

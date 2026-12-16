@@ -32,7 +32,7 @@ export function piWebDaemonForLaunch(): PiWebDaemon | undefined {
 	return detectPiWebDaemon();
 }
 
-/** True in a PI WEB parent session, where a launch without `async` runs in the foreground. */
+/** True in a PI WEB parent session: children run as sessions of the daemon there. */
 export function webForegroundByDefault(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
 	if (isWebChildSession(ctx)) return false;
 	try {
@@ -50,7 +50,8 @@ export interface WebLaunchShape {
 	chain: boolean;
 	tasks: boolean;
 	worktree: boolean;
-	forceTopLevelAsync?: boolean;
+	/** A step of a workflowScript; PI WEB runs those in the foreground only. */
+	workflowStep?: boolean;
 	cwd: string;
 }
 
@@ -60,16 +61,14 @@ export function webLaunchRefusal(ctx: Pick<ExtensionContext, "cwd" | "sessionMan
 	if (!piWebDaemonForLaunch()) return undefined;
 	const unsupported: string[] = [];
 	if (shape.action === "resume") unsupported.push("resume");
-	if (shape.async) unsupported.push(shape.forceTopLevelAsync
-		? "async/background runs required by forceTopLevelAsync:true (disable that setting outside PI WEB)"
-		: "async/background runs (pass async:false)");
+	if (shape.async && shape.workflowStep) unsupported.push("async workflow steps (pass async:false)");
 	if (shape.fork) unsupported.push("context:'fork'");
 	if (shape.chain) unsupported.push("chain");
 	if (shape.tasks) unsupported.push("tasks");
 	if (shape.worktree) unsupported.push("worktree");
 	if (path.resolve(shape.cwd) !== path.resolve(ctx.cwd)) unsupported.push(`a cwd other than the parent's (${ctx.cwd})`);
 	if (unsupported.length === 0) return undefined;
-	return `PI WEB hosting runs foreground children as sessions of the PI WEB daemon in the parent's cwd; not supported here: ${unsupported.join(", ")}.`;
+	return `PI WEB hosting runs children as sessions of the PI WEB daemon in the parent's cwd; not supported here: ${unsupported.join(", ")}.`;
 }
 
 /** The adapter factory of the parent session in `ctx`, or undefined outside PI WEB. */
@@ -187,30 +186,28 @@ export function webChildLedgersForParent(ctx: Pick<ExtensionContext, "sessionMan
 	return parentSessionFile ? listWebChildLedgers(parentSessionFile) : [];
 }
 
+/** Whether `reference` names a child of this parent: its session id (or unique prefix) or its run id. */
+export function webChildOwnedByParent(ctx: Pick<ExtensionContext, "sessionManager">, reference: string): boolean {
+	const value = reference.trim();
+	if (!value) return false;
+	const ledgers = webChildLedgersForParent(ctx);
+	return ledgers.some((ledger) => ledger.sessionId === value || ledger.runId === value || ledger.sessionId.startsWith(value));
+}
+
 export function webChildLedger(sessionId: string): WebChildLedger | undefined {
 	return readWebChildLedger(sessionId);
 }
 
-/** The parent session closes or reloads: abort the children it launched (q5); their sessions remain. */
+/** The parent session closes or reloads: abort the children of its foreground runs still in progress; other children keep running as PI WEB sessions. */
 export async function disposeWebChildSessions(owner: object, ctx: Pick<ExtensionContext, "sessionManager"> & Partial<Pick<ExtensionContext, "ui">>): Promise<void> {
 	const state = hosts.get(owner);
 	const factories = [...(state?.factories.values() ?? [])];
-	const observed = new Set(factories.flatMap((factory) => [...factory.children.keys()]));
 	state?.factories.clear();
-	const daemon = piWebDaemonForLaunch();
 	const problems: string[] = [];
-	const recovered = daemon ? webChildStopAddresses(ctx, problems).filter((child) => !observed.has(child.sessionId)) : [];
-	const results = await Promise.allSettled([
-		...factories.map((factory) => factory.dispose()),
-		...recovered.map(async (child) => {
-			const response = await daemon!.request("POST", `/sessions/${encodeURIComponent(child.sessionId)}/abort`, { cwd: child.cwd });
-			if (response.status !== 200) throw new Error(`PI WEB child ${child.sessionId} could not be aborted on parent shutdown.`);
-			webChildChannel(child.sessionId).companion?.noteAbort();
-		}),
-	]);
+	const results = await Promise.allSettled(factories.map((factory) => factory.dispose()));
 	for (const result of results) if (result.status === "rejected") problems.push(String(result.reason));
 	if (problems.length) {
-		const message = `PI WEB child cleanup: ${problems.join("; ")}. Recovered children were aborted where possible; sessions were preserved. Check children by session id.`;
+		const message = `PI WEB child cleanup: ${problems.join("; ")}. Sessions were preserved. Check children by session id.`;
 		console.error("[pi-subagents]", message);
 		try { ctx.ui?.notify(message, "error"); } catch { /* diagnostics remain available */ }
 	}

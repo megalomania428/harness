@@ -10,7 +10,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { SLASH_TEXT_RESULT_TYPE } from "../shared/types.ts";
 import { isWebChildSession } from "./companion.ts";
 import { queueWebChildInput } from "./child-session-factory.ts";
-import { PI_WEB_CHILD_PARENT_CAPABILITY, detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
+import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { findWebChildren, stopWebChildByLedger, webChildLedger, webChildLedgersForParent, webChildStopAddresses } from "./host-integration.ts";
 import { webChildLedgerDir, type WebChildLedger } from "./policy.ts";
 import { addWebChildPendingRequest, cancelWebChildRequest, postWebChildRequest, releaseWebChildChannel, webChildChannel, webChildRequestText, type WebChildEvent, type WebChildPendingRequest, type WebChildTurnOutcome, type WebChildTurnSettledEvent } from "./registry.ts";
@@ -62,6 +62,8 @@ export interface WebChildContinuation {
 	ledger: WebChildLedger;
 	outcome: WebChildTurnOutcome;
 	queued?: boolean;
+	/** The new turn of an asynchronous child was accepted; its outcome reaches the parent as a completion notice. */
+	started?: boolean;
 	error?: string;
 	/** The child's last assistant answer after a completed turn. */
 	text?: string;
@@ -129,6 +131,12 @@ export async function continueWebChild(ctx: ExtensionContext, reference: string,
 			return { ledger, outcome: "completed", queued: true };
 		}
 		if (!allowIdle) throw new Error("The child is idle; steeringRecovery:false disables continuation.");
+		if ((webChildLedger(ledger.sessionId) ?? ledger).mode === "async") {
+			// The parent does not wait for an asynchronous child: PI WEB wakes it with the child's notice.
+			signal?.removeEventListener("abort", onAbort);
+			await queueWebChildInput(daemon, ledger.sessionId, ledger.cwd, message, "followUp", signal);
+			return { ledger, outcome: "completed", started: true };
+		}
 		const id = randomUUID();
 		const settled = new Promise<{ outcome: WebChildTurnOutcome; error?: string }>((resolve, reject) => {
 			listener = (event) => {
@@ -189,7 +197,51 @@ async function childStatus(daemon: PiWebDaemon, ledger: WebChildLedger): Promise
 	const body = response.body as { isStreaming?: boolean; isCompacting?: boolean; pendingMessageCount?: number; messageCount?: number };
 	const activity = body.isStreaming ? "running" : body.isCompacting ? "compacting" : "idle";
 	const lastTurn = ledger.lastTurn ? `; last turn ${ledger.lastTurn.outcome} at ${ledger.lastTurn.at}` : "";
-	return `${ledger.sessionId} ${ledger.agent} (run ${ledger.runId}): task ${ledger.state}${ledger.terminated ? ", stopped" : ""}${lastTurn}; session ${activity}, ${body.messageCount ?? 0} messages, ${body.pendingMessageCount ?? 0} queued; contract ${contract}${ledger.error ? `; last error: ${ledger.error}` : ""}`;
+	return `${ledger.sessionId} ${ledger.agent} (run ${ledger.runId}${ledger.mode === "async" ? ", asynchronous" : ""}): task ${ledger.state}${ledger.terminated ? ", stopped" : ""}${lastTurn}; session ${activity}, ${body.messageCount ?? 0} messages, ${body.pendingMessageCount ?? 0} queued; contract ${contract}${ledger.error ? `; last error: ${ledger.error}` : ""}`;
+}
+
+function matchingLedgers(ctx: ExtensionContext, reference: string): WebChildLedger[] {
+	const value = reference.trim();
+	const ledgers = webChildLedgersForParent(ctx);
+	const exact = ledgers.filter((ledger) => ledger.sessionId === value || ledger.runId === value);
+	return exact.length > 0 ? exact : ledgers.filter((ledger) => ledger.sessionId.startsWith(value));
+}
+
+/** The `/subagents-web status` text of the PI WEB child of this parent that `reference` names; undefined when it names none. */
+export async function webChildStatusText(ctx: ExtensionContext, reference: string): Promise<string | undefined> {
+	const daemon = detectPiWebDaemon();
+	if (!daemon || !reference.trim() || matchingLedgers(ctx, reference).length === 0) return undefined;
+	return childStatus(daemon, resolveLedger(ctx, reference));
+}
+
+/** One status line per PI WEB child of this parent; empty outside PI WEB or without children. */
+export async function webChildrenStatusLines(ctx: ExtensionContext): Promise<string[]> {
+	const daemon = detectPiWebDaemon();
+	if (!daemon) return [];
+	return Promise.all(webChildLedgersForParent(ctx).map((ledger) => childStatus(daemon, ledger)));
+}
+
+async function abortChildTurn(daemon: PiWebDaemon, ledger: WebChildLedger): Promise<void> {
+	const channel = webChildChannel(ledger.sessionId);
+	const companion = channel.companion;
+	const requestIds = [...new Set([
+		...(companion?.currentRequestIds() ?? []),
+		...channel.pending.map((request) => request.id),
+	])];
+	const response = await daemon.request("POST", `/sessions/${encodeURIComponent(ledger.sessionId)}/abort`, { cwd: ledger.cwd });
+	if (response.status !== 200) throw new Error(`PI WEB abort failed: ${piWebErrorText(response)}`);
+	for (const id of requestIds) {
+		if (!cancelWebChildRequest(ledger.sessionId, id)) companion?.noteAbort(id);
+	}
+}
+
+/** Abort the current turn of the PI WEB child `reference` names, as `/subagents-web abort` does; undefined when it names none. */
+export async function abortWebChildTurn(ctx: ExtensionContext, reference: string): Promise<string | undefined> {
+	const daemon = detectPiWebDaemon();
+	if (!daemon || !reference.trim() || matchingLedgers(ctx, reference).length === 0) return undefined;
+	const ledger = resolveLedger(ctx, reference);
+	await abortChildTurn(daemon, ledger);
+	return `Aborted the current turn of child ${ledger.sessionId}; the session stays usable.`;
 }
 
 export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: string, ctx: ExtensionContext): Promise<string> {
@@ -206,9 +258,7 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 		try {
 			const runtime = await daemon.runtime();
 			lines.push(`pi-web ${runtime.runtimeVersion}, Pi ${runtime.piVersion}: supported`);
-			lines.push(runtime.capabilities.includes(PI_WEB_CHILD_PARENT_CAPABILITY)
-				? "Child creation: by PI WEB (live nesting)"
-				: "Child creation: prepared session files; children appear under this session after the session list is refreshed");
+			lines.push("Children: ready session files that PI WEB opens as sessions of its daemon; they appear under this session at once.");
 		} catch (error) {
 			lines.push(`Unsupported: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -297,16 +347,7 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 			return `Started a new turn of child ${ledger.sessionId}; see /subagents-web status ${ledger.sessionId} and /subagents-web result ${ledger.sessionId}.`;
 		}
 		case "abort": {
-			const channel = webChildChannel(ledger.sessionId);
-			const companion = channel.companion;
-			const requestIds = [...new Set([
-				...(companion?.currentRequestIds() ?? []),
-				...channel.pending.map((request) => request.id),
-			])];
-			await post("abort", {});
-			for (const id of requestIds) {
-				if (!cancelWebChildRequest(ledger.sessionId, id)) companion?.noteAbort(id);
-			}
+			await abortChildTurn(daemon, ledger);
 			return `Aborted the current turn of child ${ledger.sessionId}; the session stays usable.`;
 		}
 		case "result": {

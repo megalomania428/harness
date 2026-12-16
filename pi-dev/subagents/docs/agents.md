@@ -192,13 +192,9 @@ Native `oracle` runs inside Pi and can use its configured read tools. The Claude
 
 ### Web research prerequisites
 
-The `researcher` and `evidence-auditor` builtins use `web_search`, `fetch_content`, `get_search_content`, and selective `source_check` validation. Those require [pi-web-access](https://github.com/nicobailon/pi-web-access):
+The `researcher` and `evidence-auditor` builtins need tools that search the web and fetch web pages in the child. Any provider works, for example a web search extension or an MCP proxy tool that reaches such a server. The agents look for these tools among the ones they have and stop when none is available.
 
-```bash
-pi install npm:pi-web-access
-```
-
-The provider must be loaded in the child and register all four tools, including `source_check`, before launch; a missing required tool prevents a successful run. Foreground children do not load ambient parent extensions: configure `extensions` or `subagentOnlyExtensions` explicitly, or use background extension discovery as described in [Tool and extension selection](#tool-and-extension-selection). For `researcher`, fetched-source inspection is a fallback for a registered `source_check` call failing, not for missing registration.
+Foreground children do not load ambient parent extensions: configure `extensions` or `subagentOnlyExtensions` explicitly, or use background extension discovery as described in [Tool and extension selection](#tool-and-extension-selection). Children hosted by PI WEB share the tools of the daemon's profile.
 
 ## Overriding builtins and custom agents
 

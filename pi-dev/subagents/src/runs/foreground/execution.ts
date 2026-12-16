@@ -107,6 +107,7 @@ import {
 } from "../../watchdog/child-status.ts";
 import { buildInProcessChildLaunch, createReportedChildSessionInput } from "../shared/child-launch.ts";
 import { childSessionFactory, childSessionHasQueuedMessages, projectChildSessionEventForJson, type ChildSession, type ChildSessionEvent } from "../shared/child-session.ts";
+import type { WebAsyncStarted, WebChildSessionFactory } from "../../web/child-session-factory.ts";
 
 const artifactOutputByResult = new WeakMap<SingleResult, string>();
 const acceptanceOutputByResult = new WeakMap<SingleResult, string>();
@@ -326,6 +327,13 @@ function structuredDelegationProgressChanged(
 	return false;
 }
 
+
+/** Results of `webAsync` runs that started their child: the child works on in PI WEB, nothing else of the run is known yet. */
+const webAsyncStartedByResult = new WeakMap<SingleResult, WebAsyncStarted>();
+
+export function webAsyncStartOf(result: SingleResult): WebAsyncStarted | undefined {
+	return webAsyncStartedByResult.get(result);
+}
 
 const STOPPED_BEFORE_COMPLETION_ERROR = "Subagent stopped before completion.";
 const AFTER_COMPACTION_SETTLEMENT = Symbol("afterCompactionSettlement");
@@ -576,6 +584,29 @@ async function runSingleAttempt(
 			progress.error = permitError;
 			return result;
 		}
+	}
+	if (options.webAsync) {
+		const webFactory = options.childSessionFactory as Partial<WebChildSessionFactory> | undefined;
+		try {
+			if (!webFactory?.startAsync) throw new Error("Asynchronous children need the PI WEB session factory.");
+			const started = await webFactory.startAsync(createReportedChildSessionInput(launch, shared.transcriptWriter), {
+				task: `Task: ${task}`,
+				report: options.webAsyncReport ?? {},
+				...(options.signal ? { signal: options.signal } : {}),
+			});
+			webAsyncStartedByResult.set(result, started);
+			result.finalOutput = "";
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			result.exitCode = 1;
+			result.error = message;
+			result.finalOutput = message;
+			progress.status = "failed";
+			progress.error = message;
+		}
+		progress.durationMs = Date.now() - startTime;
+		result.progressSummary = { toolCount: 0, tokens: 0, durationMs: progress.durationMs };
+		return result;
 	}
 	const childSessions = options.childSessionFactory ?? childSessionFactory();
 	let cancellationWarning: string | undefined;
@@ -1920,6 +1951,14 @@ async function runSyncCompletionInner(
 			}, options.context));
 		}
 	}
+	if (options.webAsync) {
+		attemptOptions.webAsyncReport = {
+			...(options.outputPath ? { outputPath: options.outputPath } : {}),
+			acceptance: effectiveAcceptance,
+			...(stagedIndexBaseline !== undefined ? { stagedIndexBaseline } : {}),
+			...(options.timeoutMs !== undefined && logicalDeadline !== undefined ? { timeoutMs: options.timeoutMs, deadlineAt: logicalDeadline } : {}),
+		};
+	}
 	for (let attemptIndex = 0; attemptIndex < 2; attemptIndex++) {
 		const outputSnapshot = captureSingleOutputSnapshot(options.outputPath);
 		const attemptResult = await runSingleAttempt(runtimeCwd, agent, recoveryPrompt, candidate, attemptOptions, {
@@ -1938,6 +1977,7 @@ async function runSyncCompletionInner(
 			launchWarnings,
 			verifyModel,
 		});
+		if (options.webAsync) return redactResultPrompt(attemptResult);
 		lastResult = attemptResult;
 		sumUsage(aggregateUsage, attemptResult.usage);
 		totalToolCount += attemptResult.progressSummary?.toolCount ?? 0;

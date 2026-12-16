@@ -11,9 +11,15 @@
  * idle child with a new turn, aborting the orchestrator's turn aborts its
  * running child and leaves the child usable, a browser that reconnects to a running child sees the same run
  * continue, a reopened child runs a browser prompt under the agent contract,
- * and a terminal stop locks the child.
+ * and a terminal stop locks the child. Asynchronous launches, the default,
+ * return before the child ends, list it under the parent at once, wake the
+ * parent with a notice that names the child and carries its report, are
+ * joined with `yield_to_subsessions` and survive a compaction of the child.
  *
  * Opt-in: PI_SUBAGENTS_PI_WEB_ROOT=<installed @raven428/pi-web package dir>.
+ * PI_SUBAGENTS_E2E_PACKAGE=<installed pi-subagents package dir> runs the built
+ * package instead of this source tree, and PI_SUBAGENTS_E2E_EXTENSIONS=<paths,...>
+ * adds extension files to the profile.
  * Both processes get a fully explicit environment; nothing of the hosting PI
  * WEB instance or the user's profile is inherited.
  */
@@ -88,13 +94,17 @@ interface AuditLine {
 }
 
 interface EventSocket {
-	frames: Array<{ type?: string; eventType?: string; seq?: number }>;
+	frames: Array<{ type?: string; eventType?: string; seq?: number; session?: { id?: string; parentSessionPath?: string } }>;
 	close(): Promise<void>;
 }
 
 /** A browser-like subscription to the session's event stream through the web process. */
 async function subscribe(port: number, sessionId: string): Promise<EventSocket> {
-	const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${sessionId}/events`);
+	return subscribePath(port, `/api/sessions/${sessionId}/events`);
+}
+
+async function subscribePath(port: number, route: string): Promise<EventSocket> {
+	const socket = new WebSocket(`ws://127.0.0.1:${port}${route}`);
 	const frames: EventSocket["frames"] = [];
 	socket.binaryType = "arraybuffer";
 	socket.addEventListener("message", (event) => {
@@ -142,10 +152,23 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 	fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({
 		defaultProvider: "web-fixture",
 		defaultModel: "parent",
-		compaction: { enabled: false },
+		compaction: { enabled: true, keepRecentTokens: 1 },
 		retry: { enabled: false },
-		extensions: [path.join(repoRoot, "index.ts"), path.join(repoRoot, "test", "fixtures", "web-hosting-provider.ts")],
+		...(process.env.PI_SUBAGENTS_E2E_PACKAGE ? { packages: [process.env.PI_SUBAGENTS_E2E_PACKAGE] } : {}),
+		extensions: [
+			...(process.env.PI_SUBAGENTS_E2E_PACKAGE ? [] : [path.join(repoRoot, "index.ts")]),
+			path.join(repoRoot, "test", "fixtures", "web-hosting-provider.ts"),
+			path.join(repoRoot, "test", "fixtures", "web-compact-continuation.ts"),
+			...(process.env.PI_SUBAGENTS_E2E_EXTENSIONS?.split(",").filter(Boolean) ?? []),
+		],
 	}));
+	// PI WEB accepts a tracked child only in a registered project.
+	fs.writeFileSync(path.join(dataDir, "projects.json"), JSON.stringify({ projects: [{ id: randomUUID(), name: "work", path: fs.realpathSync(work), createdAt: new Date().toISOString() }] }));
+	fs.writeFileSync(path.join(agentDir, "agents", "web-open.md"), [
+		"---", "name: web-open", "description: PI WEB hosting fixture worker without a tool list", "model: web-fixture/worker",
+		"inheritGlobalContext: false", "inheritProjectContext: false", "inheritSkills: false", "---",
+		"You are the open web worker. Answer with the fixture marker.",
+	].join("\n"));
 	fs.writeFileSync(path.join(agentDir, "agents", "web-worker.md"), [
 		"---", "name: web-worker", "description: PI WEB hosting fixture worker", "model: web-fixture/worker", "tools: read",
 		"inheritGlobalContext: false", "inheritProjectContext: false", "inheritSkills: false", "---",
@@ -362,6 +385,66 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		}));
 		assert.deepEqual(addedAfterStop, [],
 			`a stopped child never calls the model again: ${JSON.stringify(addedAfterStop)}`);
+
+		// The foreground children above never woke the parent: no completion notice exists yet.
+		assert.ok(!parentText().includes("subsession.completion"), "a foreground child sends no completion notice");
+
+		// An asynchronous launch (the default) returns before the child ends and lists the child at once.
+		const globalEvents = await subscribePath(port, "/api/sessions/events");
+		const withheld = ["subagent", "bg_wait", "subagent_supervisor", "spawn_session", "spawn_subsession", "list_subsessions", "check_subsession", "read_subsession", "yield_to_subsessions"];
+		const notices = () => answers("parent").filter((line) => JSON.stringify(line.content).includes("PARENT_NOTIFIED"));
+		const knownBefore = new Set((await childrenOfParent()).map((session) => session.id));
+		assert.equal((await prompt(parentId, "ASYNCSTART delegate")).status, 200);
+		const asyncStarted = await waitFor("the parent to report the asynchronous start", () => answers("parent").find((line) => JSON.stringify(line.content).includes("PARENT_ASYNC")));
+		assert.match(JSON.stringify(asyncStarted.content), /Started asynchronous PI WEB child/);
+		assert.ok(holds().some((line) => line.hold === "async1") || await waitFor("the asynchronous child to hold", () => holds().some((line) => line.hold === "async1") || undefined), "the child still works when the tool returned");
+		const asyncChild = await waitFor("the asynchronous child under the parent", async () => (await childrenOfParent()).find((session) => !knownBefore.has(session.id)));
+		assert.ok(globalEvents.frames.some((frame) => frame.type === "session.created" && frame.session?.id === asyncChild.id && frame.session.parentSessionPath === parentFile), "session.created named the child with its parent");
+		assert.equal((ledgerOf(asyncChild.id) as { mode?: string }).mode, "async");
+		const held = holds().find((line) => line.hold === "async1")!;
+		assert.ok(held.systemPrompt.includes("You are the open web worker."));
+		assert.equal(notices().length, 0, "the parent is not woken while the child works");
+		release("async1");
+		const notified = await waitFor("the completion notice to wake the parent", () => notices()[0], 90000);
+		const notice = JSON.stringify(notified.content);
+		assert.match(notice, /Subsession [0-9a-f-]+ \(web-open, pi-subagents run [0-9a-f-]+\) stopped working/);
+		assert.match(notice, /--- SUBSESSION REPORT: [0-9a-f-]+ ---/);
+		assert.match(notice, /Duration: [0-9.]+s, tool calls: \d+/);
+		assert.match(notice, /Acceptance: /);
+		assert.equal(parentText().split("\n").filter((line) => line.includes('"customType":"subsession.completion"')).length, 1);
+		const asyncWorker = answers("worker").find((line) => line.lastUser?.includes("asynchronous task") && !line.lastUser.includes("HOLD#async2"))!;
+		for (const name of withheld) assert.ok(!asyncWorker.tools?.includes(name), `${name} is withheld from a child`);
+		assert.ok(asyncWorker.tools?.includes("compact_fixture") && asyncWorker.tools.includes("contact_supervisor"), `a child without a tool list gets the tools of the profile: ${JSON.stringify(asyncWorker.tools)}`);
+
+		// yield_to_subsessions joins the asynchronous child: the run ends and the notice wakes the parent.
+		const parentCallsBeforeYield = answers("parent").length;
+		assert.equal((await prompt(parentId, "ASYNCYIELD delegate")).status, 200);
+		await waitFor("the asynchronous child to hold for the join", () => holds().some((line) => line.hold === "async2") || undefined, 90000);
+		await waitFor("the parent to end its run in the yield", () => parentText().includes("Ending this run; completion notices will wake you.") || undefined, 90000);
+		assert.equal(answers("parent").length, parentCallsBeforeYield + 2, "the parent launched and yielded, nothing else");
+		release("async2");
+		await waitFor("the second completion notice", () => notices().length >= 2 || undefined, 90000);
+
+		// compact_context-like compaction in the child: the request is carried into the continuation turn
+		// and the parent hears of the child once, after that turn.
+		const compactKnown = new Set((await childrenOfParent()).map((session) => session.id));
+		assert.equal((await prompt(parentId, "COMPACTASYNC delegate")).status, 200);
+		await waitFor("the notice of the compacting child", () => notices().length >= 3 || undefined, 90000);
+		await new Promise((resolve) => setTimeout(resolve, 2500));
+		assert.equal(notices().length, 3, "one notice for the whole work period of the compacting child");
+		const compacting = (await childrenOfParent()).find((session) => !compactKnown.has(session.id))!;
+		assert.ok(JSON.stringify(notices()[2]!.content).includes("WORKER_DONE for Compaction continuation"), "the notice carries the answer of the continuation turn");
+		const compactTurns = answers("worker").filter((line) => line.lastUser?.includes("COMPACT#c") || line.lastUser?.includes("Compaction continuation"));
+		assert.ok(compactTurns.length >= 2);
+		assert.equal(compactTurns[0]!.systemPrompt, compactTurns.at(-1)!.systemPrompt, "the agent prompt is the same before and after the compaction");
+		assert.match(compactTurns.at(-1)!.lastUser ?? "", /Compaction continuation: the context was compacted/, "the compaction really ran");
+		assert.equal(ledgerOf(compacting.id).lastTurn?.outcome, "completed");
+		const compactingEntries = fs.readFileSync(compacting.path, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type: string; customType?: string; data?: { text?: string } });
+		const reportIndexes = compactingEntries.flatMap((entry, index) => entry.customType === "pi-web.subsession.report" ? [index] : []);
+		const continuationIndex = compactingEntries.findIndex((entry) => entry.customType === "compact-fixture");
+		assert.ok(reportIndexes.length >= 2 && continuationIndex !== -1 && reportIndexes.at(-1)! > continuationIndex, "the turn after the compaction wrote the last report of the work period");
+		assert.ok(globalEvents.frames.some((frame) => frame.session?.id === compacting.id));
+		await globalEvents.close();
 	} finally {
 		for (const child of processes) {
 			if (child.exitCode === null) {

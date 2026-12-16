@@ -1161,6 +1161,31 @@ describe("slash command custom message delivery", { skip: !available ? "slash-co
 		});
 	});
 
+	it("/run --bg in a PI WEB parent starts one asynchronous call, without --bg it stays a foreground workflow", async () => {
+		await withTempProject("pi-slash-web-bg-", async (root) => {
+			const { readProcessStartTime, resetPiWebDaemonDetection } = await import("../../src/web/daemon.ts");
+			const keys = ["PI_WEB_SESSION", "PI_WEB_DATA_DIR", "PI_WEB_SESSIOND_SOCKET", "PI_WEB_SESSIOND_PORT"];
+			const saved = keys.map((key) => [key, process.env[key]] as const);
+			const socket = path.join(root, "unused.sock");
+			fs.writeFileSync(path.join(root, "sessiond-owner.json"), JSON.stringify({ pid: process.pid, processStartTime: readProcessStartTime(process.pid), endpoint: socket }));
+			process.env.PI_WEB_SESSION = "1"; process.env.PI_WEB_DATA_DIR = root;
+			process.env.PI_WEB_SESSIOND_SOCKET = socket; delete process.env.PI_WEB_SESSIOND_PORT;
+			resetPiWebDaemonDetection();
+			try {
+				const background = await captureSlashCommandParams("run", "scout[output=out.md] Inspect --bg", root);
+				assert.deepEqual(background.params, { agent: "scout", task: "Inspect", agentScope: "both", output: "out.md", async: true });
+				const foreground = await captureSlashCommandParams("run", "scout Inspect", root);
+				assert.deepEqual(foreground.params, {
+					workflowScript: "return runs.run(\"run\", {\"agent\":\"scout\",\"task\":\"Inspect\",\"agentScope\":\"both\"})",
+					async: false,
+				});
+			} finally {
+				for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+				resetPiWebDaemonDetection();
+			}
+		});
+	});
+
 	it("/run reports malformed packaged agent configuration by runtime name", async () => {
 		await withTempProject("pi-slash-invalid-packaged-agent-", async (root) => {
 			fs.writeFileSync(path.join(root, ".pi", "agents", "code-analysis.zeta-worker.md"), "---\nname: zeta-worker\npackage: code-analysis\ndescription: Broken packaged worker\nrunner:\n  type: unknown\n---\nBroken agent.\n");

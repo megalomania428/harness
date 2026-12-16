@@ -18,8 +18,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ChildSession, ChildSessionEvent, ChildSessionFactory, ChildSessionLaunch } from "../runs/shared/child-session.ts";
-import { PI_WEB_CHILD_PARENT_CAPABILITY, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
+import { piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import {
+	createWebChildAsyncReport,
 	createWebChildPolicy,
 	parseWebChildSessionFile,
 	prepareWebChildSessionFile,
@@ -27,8 +28,9 @@ import {
 	recordWebChildTombstone,
 	serializeChildRuntimeConfig,
 	updateWebChildLedger,
+	webChildLabel,
 	writeWebChildLedger,
-	WEB_CHILD_POLICY_TYPE,
+	type WebChildAsyncReport,
 	type WebChildLedgerState,
 	type WebChildPolicy,
 } from "./policy.ts";
@@ -61,10 +63,39 @@ export interface WebChildSession extends ChildSession {
 	readonly cwd: string;
 	/** Terminal stop: tombstone, abort, then close the runtime. */
 	stop(reason: string): Promise<void>;
+	/**
+	 * Stop observing without touching the child: the accepted request keeps
+	 * running in PI WEB and its companion finishes it. Unlike `dispose()` it
+	 * cancels nothing.
+	 */
+	detach(): void;
+}
+
+/** What an asynchronous launch needs besides the launch itself. */
+export interface WebAsyncStart {
+	/** The task message, sent as the child's first input. */
+	task: string;
+	/** What the companion needs to write the report of the finished work. */
+	report: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number };
+	signal?: AbortSignal;
+}
+
+export interface WebAsyncStarted {
+	sessionId: string;
+	sessionFile: string;
+	cwd: string;
+	runId: string;
+	agent: string;
+	model?: string;
 }
 
 export interface WebChildSessionFactory extends ChildSessionFactory {
 	readonly children: ReadonlyMap<string, WebChildRecord>;
+	/**
+	 * Create the child as a tracked session of PI WEB and hand it the task. Resolves
+	 * once the child accepted the task; the factory no longer observes it then.
+	 */
+	startAsync(launch: ChildSessionLaunch, start: WebAsyncStart): Promise<WebAsyncStarted>;
 }
 
 export interface WebChildSessionFactoryOptions {
@@ -93,7 +124,7 @@ export function webLaunchError(launch: ChildSessionLaunch, parentCwd: string): s
 	return undefined;
 }
 
-function webPolicyForLaunch(launch: ChildSessionLaunch, options: WebChildSessionFactoryOptions): WebChildPolicy {
+function webPolicyForLaunch(launch: ChildSessionLaunch, options: WebChildSessionFactoryOptions, asyncReport?: WebChildAsyncReport): WebChildPolicy {
 	const replace = launch.systemPrompt !== undefined;
 	return createWebChildPolicy({
 		runId: launch.runtime.runId ?? "",
@@ -110,6 +141,7 @@ function webPolicyForLaunch(launch: ChildSessionLaunch, options: WebChildSession
 		noSkills: launch.noSkills,
 		noContextFiles: launch.noContextFiles,
 		runtime: serializeChildRuntimeConfig(launch.runtime),
+		...(asyncReport ? { asyncReport } : {}),
 	});
 }
 
@@ -142,14 +174,14 @@ function waitForCompanion(sessionId: string, digest: string, timeoutMs: number):
 }
 
 /** Deliver correlated input; PI WEB atomically queues if busy or starts if idle. */
-export async function queueWebChildInput(daemon: PiWebDaemon, sessionId: string, cwd: string, text: string, streamingBehavior: "steer" | "followUp", signal?: AbortSignal): Promise<void> {
+export async function queueWebChildInput(daemon: PiWebDaemon, sessionId: string, cwd: string, text: string, streamingBehavior: "steer" | "followUp", signal?: AbortSignal, requestId?: string): Promise<void> {
 	if (signal?.aborted) throw new Error("The input was cancelled before it started.");
 	const channel = webChildChannel(sessionId);
 	// A locked child answers every input itself; the message would never reach
 	// the model while the POST still succeeds.
 	const companion = channel.companion?.state;
 	if (companion?.kind === "failed") throw new Error(`The child session is locked: ${companion.reason}`);
-	const id = randomUUID();
+	const id = requestId ?? randomUUID();
 	const pending = { id, text: webChildRequestText(id, text), cancelled: false };
 	const withdraw = addWebChildPendingRequest(sessionId, pending);
 	let listener!: (event: WebChildEvent) => void;
@@ -210,8 +242,10 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 	const openTimeoutMs = options.timeouts?.openMs ?? OPEN_TIMEOUT_MS;
 	const abortTimeoutMs = options.timeouts?.abortMs ?? ABORT_TIMEOUT_MS;
 	const children = new Map<string, WebChildRecord>();
+	// Asynchronous children whose task the child already claimed: closing the parent leaves them running.
+	const claimedAsync = new Set<string>();
 
-	const createChild = async (launch: ChildSessionLaunch): Promise<WebChildSession> => {
+	const createChild = async (launch: ChildSessionLaunch, asyncStart?: WebAsyncStart): Promise<WebChildSession> => {
 		const launchError = webLaunchError(launch, options.parentCwd);
 		if (launchError) throw new Error(`PI WEB hosting: ${launchError}.`);
 		if (!fs.existsSync(options.parentSessionFile)) {
@@ -224,7 +258,11 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		}
 		const { sessionId, sessionFile } = allocation;
 		const cwd = path.resolve(launch.cwd);
-		const policy = webPolicyForLaunch(launch, options);
+		const asyncLabel = asyncStart ? webChildLabel(launch.runtime.agent ?? "subagent", launch.runtime.runId ?? "") : undefined;
+		// The request that carries the task is named in the policy, so the companion
+		// recognizes it by id and not by what the ledger lacks after a restart.
+		const launchRequestId = asyncStart ? randomUUID() : undefined;
+		const policy = webPolicyForLaunch(launch, options, asyncStart ? createWebChildAsyncReport({ ...asyncStart.report, launchRequestId }) : undefined);
 		const name = launch.runtime.sessionName ?? policy.agent;
 		const loaded = loadWebChildLedger(sessionId);
 		if ("error" in loaded && !loaded.missing) {
@@ -243,6 +281,7 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			runId: policy.runId,
 			agent: policy.agent,
 			digest: policy.digest,
+			mode: asyncStart ? "async" : "sync",
 			state: "prepared",
 			...(existing?.digest === policy.digest ? {
 				toolBudgetUsed: existing.toolBudgetUsed,
@@ -251,26 +290,61 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			} : {}),
 			updatedAt: new Date().toISOString(),
 		});
-		if (!fs.existsSync(sessionFile)) {
-			if (runtime.capabilities.includes(PI_WEB_CHILD_PARENT_CAPABILITY)) {
-				const created = await daemon.request("POST", "/sessions", {
-					cwd,
-					sessionId,
-					sessionFile,
-					parentSession: options.parentSessionFile,
-					name,
-					entries: [{ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: policy }],
-				});
-				if (created.status !== 200 && created.status !== 201) throw new Error(`PI WEB could not create the child session: ${piWebErrorText(created)}`);
-				const body = created.body as { id?: unknown; path?: unknown } | undefined;
-				if (body?.id !== sessionId || body?.path !== sessionFile) throw new Error("PI WEB created the child session under a different id or file.");
-			} else {
+		const setLedgerState = (state: WebChildLedgerState, error?: string): void => {
+			try {
+				updateWebChildLedger(sessionId, { state, ...(error ? { error } : {}) });
+			} catch (ledgerError) {
+				console.error("[pi-subagents] Failed to update the PI WEB child ledger:", ledgerError);
+			}
+		};
+		const channel = webChildChannel(sessionId);
+		// PI WEB restores the child inside the request that accepts its file, so a
+		// synchronous run hands its hooks over before that request, not after it.
+		// An asynchronous child restores its runtime from the policy and the ledger:
+		// the launching run does not outlive the tool call that started it.
+		if (!asyncStart) channel.live = { runId: policy.runId, digest: policy.digest, hooks: launch.hooks, runtime: launch.runtime };
+		const createdFile = !fs.existsSync(sessionFile);
+		if (createdFile) {
+			try {
 				prepareWebChildSessionFile({ allocation, parentSessionFile: options.parentSessionFile, cwd, name, policy });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				setLedgerState("failed", message);
+				if (channel.live?.digest === policy.digest) channel.live = undefined;
+				releaseWebChildChannel(sessionId);
+				throw new Error(`PI WEB hosting: ${message}`);
+			}
+			// PI WEB opens the ready file as a session of the daemon, so the child is
+			// listed under its parent at once; the asynchronous one is also tracked.
+			let refused = false;
+			try {
+				const accepted = await daemon.request("POST", "/sessions", {
+					cwd,
+					sessionFile,
+					...(asyncLabel === undefined ? {} : { tracked: true, label: asyncLabel }),
+				});
+				if (accepted.status !== 200 && accepted.status !== 201) {
+					refused = accepted.status >= 400 && accepted.status < 500;
+					throw new Error(`PI WEB could not accept the child session: ${piWebErrorText(accepted)}`);
+				}
+				const body = accepted.body as { id?: unknown; path?: unknown } | undefined;
+				if (body?.id !== sessionId || body?.path !== sessionFile) {
+					throw new Error(`PI WEB could not accept the child session: it answered with another id or file (${piWebErrorText(accepted)})`);
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				setLedgerState("failed", message);
+				if (channel.live?.digest === policy.digest) channel.live = undefined;
+				releaseWebChildChannel(sessionId);
+				// Only an explicit refusal proves PI WEB did not open the file. Without
+				// one PI WEB may still be accepting it, with the link in the parent
+				// already written, so the child is stopped rather than left tracked.
+				if (refused) fs.rmSync(sessionFile, { force: true });
+				else await daemon.request("POST", sessionRoute(sessionId, "stop"), { cwd }).catch(() => undefined);
+				throw new Error(`PI WEB hosting: ${message}`);
 			}
 		}
 
-		const channel = webChildChannel(sessionId);
-		channel.live = { runId: policy.runId, digest: policy.digest, hooks: launch.hooks, runtime: launch.runtime };
 		const listeners = new Set<(event: ChildSessionEvent) => void>();
 		const messages: AgentMessage[] = [];
 		let currentRun: {
@@ -288,6 +362,7 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			const run = currentRun;
 			if (event.type === "pi_subagents_turn_claimed") {
 				const claimed = event as WebChildTurnClaimedEvent;
+				if (launchRequestId !== undefined && claimed.requestIds.includes(launchRequestId)) claimedAsync.add(sessionId);
 				if (run && claimed.requestIds.includes(run.id)) {
 					run.claimed = true;
 					run.queued = claimed.queued;
@@ -326,17 +401,13 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			if (channel.live?.digest === policy.digest) channel.live = undefined;
 			releaseWebChildChannel(sessionId);
 		};
-		const setState = (state: WebChildLedgerState, error?: string): void => {
-			try {
-				updateWebChildLedger(sessionId, { state, ...(error ? { error } : {}) });
-			} catch (ledgerError) {
-				console.error("[pi-subagents] Failed to update the PI WEB child ledger:", ledgerError);
-			}
-		};
+		const setState = setLedgerState;
 
 		try {
-			const opened = await daemon.request("GET", `${sessionRoute(sessionId, "status")}?cwd=${encodeURIComponent(cwd)}`);
-			if (opened.status !== 200) throw new Error(`PI WEB could not open the child session: ${piWebErrorText(opened)}`);
+			if (!createdFile) {
+				const opened = await daemon.request("GET", `${sessionRoute(sessionId, "status")}?cwd=${encodeURIComponent(cwd)}`);
+				if (opened.status !== 200) throw new Error(`PI WEB could not open the child session: ${piWebErrorText(opened)}`);
+			}
 			await waitForCompanion(sessionId, policy.digest, openTimeoutMs);
 		} catch (error) {
 			release();
@@ -387,6 +458,11 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 				unobserve?.();
 				currentRun = undefined;
 			}
+		};
+		let asyncUnobserve: (() => void) | undefined;
+		const forget = (): void => {
+			if (children.get(sessionId) === record) children.delete(sessionId);
+			claimedAsync.delete(sessionId);
 		};
 		const queueWhileStreaming = async (text: string, streamingBehavior: "steer" | "followUp"): Promise<void> => {
 			if (stopped) throw new Error(`The child session was stopped: ${stopped}`);
@@ -457,8 +533,19 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			async dispose() {
 				if (disposed) return;
 				disposed = true;
+				forget();
 				if (currentRun) cancelWebChildRequest(sessionId, currentRun.id);
 				currentRun?.reject(new Error("The parent released observation of this child request."));
+				release();
+			},
+			detach() {
+				if (disposed) return;
+				disposed = true;
+				forget();
+				asyncUnobserve?.();
+				asyncUnobserve = undefined;
+				listeners.clear();
+				currentRun = undefined;
 				release();
 			},
 			hasQueuedMessages: () => channel.companion?.hasPendingMessages() === true,
@@ -470,17 +557,47 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		const record: WebChildRecord = { sessionId, sessionFile, cwd, runId: policy.runId, agent: policy.agent, session };
 		children.set(sessionId, record);
 		options.onChild?.(record);
+		if (asyncStart) {
+			try {
+				asyncUnobserve = await daemon.observe(sessionId);
+				// The request is the child's own from here: only its claim is awaited and
+				// nothing releases it, so detaching cannot cancel the accepted work.
+				await queueWebChildInput(daemon, sessionId, cwd, asyncStart.task, "followUp", asyncStart.signal, launchRequestId);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				session.detach();
+				setState("failed", message);
+				await daemon.request("POST", sessionRoute(sessionId, "stop"), { cwd }).catch(() => undefined);
+				throw new Error(`PI WEB hosting: ${message}`);
+			}
+			session.detach();
+		}
 		return session;
 	};
 
 	return {
 		children,
-		create: createChild,
+		create: (launch) => createChild(launch),
+		async startAsync(launch, start) {
+			const session = await createChild(launch, start);
+			const policyAgent = launch.runtime.agent ?? "subagent";
+			return {
+				sessionId: session.sessionId,
+				sessionFile: session.sessionFile ?? "",
+				cwd: session.cwd,
+				runId: launch.runtime.runId ?? "",
+				agent: policyAgent,
+				...(session.modelId ? { model: session.modelId } : {}),
+			};
+		},
 		async dispose() {
-			// The parent closed or reloads: abort all its children, detached ones
-			// included, because nothing observes them any more (q5); the daemon
-			// keeps their sessions, which stay addressable from the browser.
-			const live = [...children.values()];
+			// The parent closed or reloads: abort the children of the runs still in
+			// progress, which nothing observes any more; the daemon keeps their
+			// sessions, which stay addressable from the browser. A child of a finished
+			// or asynchronous run is not held here and keeps running.
+			const held = [...children.values()].filter((record) => claimedAsync.has(record.sessionId));
+			for (const record of held) record.session.detach();
+			const live = [...children.values()].filter((record) => !held.includes(record));
 			for (const record of live) record.session.shutDown = true;
 			const results = await Promise.allSettled(live.map(async (record) => {
 				const channel = webChildChannel(record.sessionId);

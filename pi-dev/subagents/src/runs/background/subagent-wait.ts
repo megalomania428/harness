@@ -124,6 +124,8 @@ export interface SubagentWaitDeps {
 	failOnAttention?: boolean;
 	/** Durable owned supervisor-request barrier used by headless auto-drain. */
 	hasPendingSupervisorRequest?: () => boolean;
+	/** PI WEB parent: children are sessions of the daemon, joined by their completion notices, never by this tool. */
+	webChildren?: { owns(id: string): boolean };
 	/** Arm a durable exact-target wait subscription in a long-lived interactive runtime. */
 	subscribe?: (input: { targetKind: "async" | "foreground"; runId: string; requestedId: string; timeoutMs: number }) => { token: string; expiresAt: number };
 	/** Injectable provider protocol surfaces for deterministic tests. */
@@ -631,6 +633,8 @@ async function waitForSessionDetachedForegroundRuns(
 	return result(texts.filter(Boolean).join("\n") || `Waited ${formatDuration(now() - startedAt)} for remembered detached foreground run(s); done.`);
 }
 
+const WEB_CHILDREN_WAIT_TEXT = "bg_wait does not wait for PI WEB children. Call yield_to_subsessions alone and last at the join point; their completion notices wake you.";
+
 /**
  * Block until the targeted async or remembered detached foreground run finishes,
  * the timeout elapses, or the turn is aborted. Resolves with a short
@@ -662,6 +666,8 @@ export async function waitForSubagents(
 	if (params.nonBlocking && params.all) {
 		return result("nonBlocking cannot be combined with all; subscribe to one exact run id.", true);
 	}
+
+	if (deps.webChildren && params.id && deps.webChildren.owns(params.id)) return result(WEB_CHILDREN_WAIT_TEXT);
 
 	let active: AsyncRunSummary[];
 	let foreground: ForegroundResumeRun[];
@@ -737,6 +743,7 @@ export async function waitForSubagents(
 		if (waitForAll && !params.id && foreground.length > 0) {
 			return waitForSessionDetachedForegroundRuns(foreground, signal, deps, startedAt, now, pollIntervalMs, timeoutMs, supervisorYield);
 		}
+		if (deps.webChildren && !params.id && foreground.length === 0) return result(WEB_CHILDREN_WAIT_TEXT);
 		return result(params.id
 			? `No active run matched "${params.id}". Nothing to wait for.`
 			: "No active async runs or registered provider work in this session. Nothing to wait for.");

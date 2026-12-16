@@ -671,7 +671,7 @@ Do work
 		assert.deepEqual(oracle?.aliases, ["advisor"]);
 		assert.doesNotMatch(oracle?.tools?.join(",") ?? "", /contact_supervisor/);
 		for (const name of ["scout", "researcher", "oracle", "reviewer"]) {
-			assert.equal(agents.find((candidate) => candidate.name === name)?.tools?.includes("intercom"), false, `${name} should not require generic intercom`);
+			assert.notEqual(agents.find((candidate) => candidate.name === name)?.tools?.includes("intercom"), true, `${name} should not require generic intercom`);
 		}
 		assert.match(oracle?.systemPrompt ?? "", /asking or consulting the oracle/);
 		assert.match(oracle?.systemPrompt ?? "", /When runtime bridge instructions provide `contact_supervisor`/);
@@ -1864,7 +1864,7 @@ Do work
 		}
 	});
 
-	it("bundled agents all have explicit tool allowlists", () => {
+	it("bundled agents name no tool list and take the tools of the profile they run in", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-builtin-tools-"));
 		const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-builtin-tools-home-"));
 		tempDirs.push(dir);
@@ -1879,7 +1879,7 @@ Do work
 			assert.ok(builtins.length > 0);
 			for (const agent of builtins) {
 				if (agent.runner?.type === "external-cli" || agent.runner?.type === "external-job") continue;
-				assert.ok(agent.tools && agent.tools.length > 0, `${agent.name} should have explicit tools frontmatter`);
+				assert.equal(agent.tools, undefined, `${agent.name} should name no tools in its frontmatter`);
 			}
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
@@ -1901,18 +1901,11 @@ Do work
 			process.env.HOME = homeDir;
 			process.env.USERPROFILE = homeDir;
 			const agents = discoverAgentsAll(dir).builtin;
-			const expectedTools = {
-				worker: ["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"],
-				delegate: ["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"],
-				reviewer: ["read", "grep", "find", "ls", "contact_supervisor"],
-				scout: ["read", "grep", "find", "ls", "bash", "write", "contact_supervisor"],
-				researcher: ["read", "write", "web_search", "fetch_content", "get_search_content", "source_check"],
-				"evidence-auditor": ["read", "web_search", "fetch_content", "get_search_content", "source_check"],
-			};
-			for (const [name, tools] of Object.entries(expectedTools)) {
+			// Builtins name no tool list: a child gets the tools of the profile it runs in.
+			for (const name of ["worker", "delegate", "reviewer", "scout", "researcher", "evidence-auditor"]) {
 				const agent = agents.find((candidate) => candidate.name === name);
 				assert.ok(agent, `${name} builtin should be discovered`);
-				assert.deepEqual(agent?.tools, tools);
+				assert.equal(agent?.tools, undefined);
 			}
 
 			const auditor = agents.find((candidate) => candidate.name === "evidence-auditor");
@@ -1921,12 +1914,19 @@ Do work
 
 			const researcherPrompt = agents.find((candidate) => candidate.name === "researcher")?.systemPrompt ?? "";
 			assert.match(researcherPrompt, /search-result summaries as discovery aids, not final evidence/);
-			assert.match(researcherPrompt, /source_check.*decision-critical or disputed claims/);
+			assert.match(researcherPrompt, /classify each as supported, contradicted, unclear, or missing evidence/);
+			assert.match(researcherPrompt, /find among your available tools the ones that search the web and fetch web pages/);
 			assert.match(researcherPrompt, /direct evidence, source interpretation, and researcher inference distinctly/);
 			assert.match(researcherPrompt, /Record contradictions.*Record missing evidence/);
 			assert.match(researcherPrompt, /Never invent dates, quotations, citations, or unsupported precision/);
-			assert.match(researcherPrompt, /`source_check` must be registered by the loaded provider before launch/);
-			assert.match(researcherPrompt, /If a registered `source_check` call fails, continue/);
+			const auditorPrompt = auditor?.systemPrompt ?? "";
+			assert.match(auditorPrompt, /classify each claim against the fetched text as supported, contradicted, unclear, or missing evidence/);
+			assert.match(auditorPrompt, /find among your available tools the ones that fetch web pages and search the web/);
+			for (const prompt of [researcherPrompt, auditorPrompt]) {
+				for (const toolName of ["web_search", "fetch_content", "get_search_content", "source_check"]) {
+					assert.doesNotMatch(prompt, new RegExp(toolName), `${toolName} must not be named in a builtin prompt`);
+				}
+			}
 			assert.match(researcherPrompt, /\*\*Support:\*\* direct evidence \| interpretation\. \*\*Confidence:\*\* high \| medium \| low/);
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;

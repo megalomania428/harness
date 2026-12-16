@@ -31,6 +31,16 @@ const SUPERVISOR_REQUEST_CORRELATION_RETENTION_MS = 10 * 60 * 1000;
 
 export type SupervisorRequestState = "pending" | "resolved" | "unknown";
 
+/** Called after a child wrote a supervisor request that waits for a reply. */
+export type SupervisorRequestObserver = (request: { id: string; reason: SupervisorReason }) => void;
+
+let supervisorRequestObserver: SupervisorRequestObserver | undefined;
+
+/** The host of this child session wants to learn of its waiting requests; `undefined` removes the observer. */
+export function setSupervisorRequestObserver(observer: SupervisorRequestObserver | undefined): void {
+	supervisorRequestObserver = observer;
+}
+
 interface SupervisorRequest {
 	type: "subagent.supervisor.request";
 	id: string;
@@ -223,6 +233,12 @@ async function sendSupervisorRequest(params: ContactSupervisorParams, metadata: 
 			content: [{ type: "text", text: "Supervisor progress update queued." }],
 			details: { delivered: true, requestId, reason: params.reason },
 		};
+	}
+
+	try {
+		supervisorRequestObserver?.({ id: requestId, reason: params.reason });
+	} catch (error) {
+		console.error("[pi-subagents] Supervisor request observer failed:", error);
 	}
 
 	try {

@@ -32,6 +32,7 @@ import { SUBAGENT_GUIDE_TOPICS } from "../extension/subagent-guide.ts";
 import { openSubagentFleet } from "../tui/fleet.ts";
 import { createBuiltinInspectorPlugins } from "../inspectors/plugins.ts";
 import { detectPiWebDaemon } from "../web/daemon.ts";
+import { webForegroundByDefault } from "../web/host-integration.ts";
 import {
 	applySlashUpdate,
 	buildSlashInitialResult,
@@ -930,7 +931,9 @@ export function registerSlashCommands(
 			if (inline.skill !== undefined) child.skill = inline.skill;
 			if (inline.model) child.model = inline.model;
 			if (fork) child.context = "fork";
-			launchCommand(ctx, { workflowScript: slashRunWorkflowScript("run", child), async: bg ? true : false });
+			// A PI WEB parent starts a background run as a single asynchronous child of the daemon; a workflowScript runs in the foreground there.
+			if (bg && webForegroundByDefault(ctx)) launchCommand(ctx, { ...child, async: true } as SubagentParamsLike);
+			else launchCommand(ctx, { workflowScript: slashRunWorkflowScript("run", child), async: bg ? true : false });
 		},
 	});
 
