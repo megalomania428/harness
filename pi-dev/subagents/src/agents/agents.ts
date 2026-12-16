@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AcceptanceInput, AcceptanceRole, AgentRunnerConfig, JsonSchemaObject, OutputMode, ToolBudgetConfig } from "../shared/types.ts";
 import { CODE_OWNED_EXTERNAL_CLI_ADAPTER_LABEL, isCodeOwnedExternalCliAdapterId, parseExternalCliCapabilityNarrowing, validateCodeOwnedProfileRunner } from "../runs/shared/external-cli-contract.ts";
-import { getAgentDir, getProjectConfigDir } from "../shared/utils.ts";
+import { getAgentDir, getProjectConfigDir, RACY_FILE_WINDOW_MS } from "../shared/utils.ts";
 import { expandHomePath } from "../shared/settings.ts";
 import { KNOWN_FIELDS } from "./agent-serializer.ts";
 import { parseChain, parseJsonChain } from "./chain-serializer.ts";
@@ -2475,9 +2475,11 @@ interface AgentDiscoverySources {
 interface AgentDiscoveryCacheEntry {
 	sources: AgentDiscoverySources;
 	fingerprint: string;
+	scannedAt: number;
 }
 
 const agentDiscoveryCache = new Map<string, AgentDiscoveryCacheEntry>();
+let racySignatureSerial = 0;
 
 function isPathWithin(root: string, candidate: string): boolean {
 	const relative = path.relative(path.resolve(root), path.resolve(candidate));
@@ -2504,7 +2506,7 @@ function addDirectoryWatchPaths(paths: Set<string>, root: string, files: readonl
 	}
 }
 
-function watchPathSignature(filePath: string, isExcluded?: (filePath: string) => boolean): string {
+function watchPathSignature(filePath: string, scannedAt: number, isExcluded?: (filePath: string) => boolean): string {
 	try {
 		const stat = fs.statSync(filePath);
 		if (stat.isDirectory()) {
@@ -2515,13 +2517,16 @@ function watchPathSignature(filePath: string, isExcluded?: (filePath: string) =>
 				.join("|");
 			return `directory:${entries}`;
 		}
+		// A file modified this close to the scan may change again within the same timestamp
+		// tick, so a unique signature makes the next lookup scan the sources again.
+		if (scannedAt - stat.mtimeMs < RACY_FILE_WINDOW_MS) return `racy:${++racySignatureSerial}`;
 		return `file:${stat.size}:${stat.mtimeMs}`;
 	} catch {
 		return "missing";
 	}
 }
 
-function discoveryFingerprint(sources: AgentDiscoverySources): string {
+function discoveryFingerprint(sources: AgentDiscoverySources, scannedAt: number): string {
 	const exclusionIdentity = JSON.stringify(sources.exclusionRoots.map((root) => ({ resolved: root.resolved, real: canonicalAgentPath(root.resolved) })));
 	// A retargeted exclusion needs a fresh scan before fingerprinting old roots.
 	if (exclusionIdentity !== JSON.stringify(sources.exclusionRoots)) return exclusionIdentity;
@@ -2531,7 +2536,7 @@ function discoveryFingerprint(sources: AgentDiscoverySources): string {
 	return exclusionIdentity + "\n" + rootIdentities + "\n" + [...new Set([...sources.watchPaths, ...unfilteredPaths])]
 		.filter((filePath) => unfilteredPaths.has(filePath) || filePath === sources.userSettingsPath || filePath === sources.projectSettingsPath || !sources.isExcluded(filePath))
 		.sort((left, right) => left.localeCompare(right))
-		.map((filePath) => `${filePath}:${watchPathSignature(filePath, sources.exclusionRoots.length && !unfilteredPaths.has(filePath) ? sources.isExcluded : undefined)}`)
+		.map((filePath) => `${filePath}:${watchPathSignature(filePath, scannedAt, sources.exclusionRoots.length && !unfilteredPaths.has(filePath) ? sources.isExcluded : undefined)}`)
 		.join("\n");
 }
 
@@ -2665,19 +2670,22 @@ function ensureDiscoveryChains(sources: AgentDiscoverySources): void {
 function getAgentDiscoverySources(cwd: string, preferredModelProvider?: string, includeChains = false): AgentDiscoverySources {
 	const key = discoveryCacheKey(cwd, preferredModelProvider);
 	const cached = agentDiscoveryCache.get(key);
-	if (cached && cached.fingerprint === discoveryFingerprint(cached.sources)) {
+	if (cached && cached.fingerprint === discoveryFingerprint(cached.sources, cached.scannedAt)) {
 		if (includeChains) {
 			ensureDiscoveryChains(cached.sources);
-			cached.fingerprint = discoveryFingerprint(cached.sources);
+			// Chains read after the scan are checked against its moment, which only marks more
+			// of them racy and forces an earlier rescan.
+			cached.fingerprint = discoveryFingerprint(cached.sources, cached.scannedAt);
 		}
 		return cached.sources;
 	}
+	const scannedAt = Date.now();
 	const sources = buildAgentDiscoverySources(cwd, preferredModelProvider);
-	const entry = { sources, fingerprint: discoveryFingerprint(sources) };
+	const entry = { sources, fingerprint: discoveryFingerprint(sources, scannedAt), scannedAt };
 	agentDiscoveryCache.set(key, entry);
 	if (includeChains) {
 		ensureDiscoveryChains(sources);
-		entry.fingerprint = discoveryFingerprint(sources);
+		entry.fingerprint = discoveryFingerprint(sources, scannedAt);
 	}
 	return sources;
 }

@@ -95,8 +95,11 @@ export function getAgentDir(): string {
 	return configured || path.join(home, getConfigDirName(), "agent");
 }
 
-const statusCache = new Map<string, { mtime: number; ctime: number; size: number; ino: number; status: AsyncStatus }>();
+const statusCache = new Map<string, { mtime: number; ctime: number; size: number; ino: number; filledAt: number; status: AsyncStatus }>();
 const MAX_STATUS_CACHE_ENTRIES = 512;
+// A file modified this close to a cache fill may change again within the same timestamp
+// tick of a coarse file system, so its metadata cannot prove it unchanged.
+export const RACY_FILE_WINDOW_MS = 2_000;
 
 export function pruneStatusCacheForAsyncRoot(asyncDirRoot: string, runIds: Iterable<string>): number {
 	const root = path.resolve(asyncDirRoot);
@@ -139,6 +142,7 @@ export function readStatus(asyncDir: string): AsyncStatus | null {
 		return null;
 	}
 	const statusPath = path.join(asyncDir, "status.json");
+	const filledAt = Date.now();
 
 	let stat: fs.Stats;
 	try {
@@ -156,6 +160,7 @@ export function readStatus(asyncDir: string): AsyncStatus | null {
 	const cached = statusCache.get(statusPath);
 	if (
 		cached
+		&& cached.filledAt - cached.mtime >= RACY_FILE_WINDOW_MS
 		&& cached.mtime === stat.mtimeMs
 		&& cached.ctime === stat.ctimeMs
 		&& cached.size === stat.size
@@ -197,6 +202,7 @@ export function readStatus(asyncDir: string): AsyncStatus | null {
 
 	statusCache.set(statusPath, {
 		mtime: stat.mtimeMs,
+		filledAt,
 		ctime: stat.ctimeMs,
 		size: stat.size,
 		ino: stat.ino,

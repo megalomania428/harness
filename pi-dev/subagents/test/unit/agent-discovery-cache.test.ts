@@ -121,6 +121,44 @@ describe("agent discovery snapshots", () => {
 		assert.equal(changedFiles.agents.some((agent) => agent.name === "added"), true);
 	});
 
+	it("rereads a same-size agent rewrite that keeps the mtime of a racy file", (t) => {
+		const agentPath = path.join(project, ".pi", "agents", "racy.md");
+		// A fixed future whole-second mtime within 32-bit time survives utimes exactly and stays racy;
+		// the clock is fixed before it, so the case does not depend on the current date.
+		const racyMtime = new Date("2038-01-01T00:00:00Z");
+		t.mock.method(Date, "now", () => Date.UTC(2030, 0, 1));
+		try {
+			writeAgent(agentPath, "racy", "Initial agent");
+			fs.utimesSync(agentPath, racyMtime, racyMtime);
+			assert.equal(discoverAgents(project, "both").agents.find((agent) => agent.name === "racy")?.description, "Initial agent");
+			writeAgent(agentPath, "racy", "Updated agent");
+			fs.utimesSync(agentPath, racyMtime, racyMtime);
+			assert.equal(discoverAgents(project, "both").agents.find((agent) => agent.name === "racy")?.description, "Updated agent");
+		} finally {
+			t.mock.restoreAll();
+		}
+	});
+
+	it("rereads a same-size agent rewrite made less than 2 s before the scan", (t) => {
+		const agentPath = path.join(project, ".pi", "agents", "window.md");
+		// An even-second mtime in the past, exact on filesystems with 2 s timestamps. The cache is filled 1999 ms after it,
+		// the last millisecond inside the 2 s window; the clock is 3000 ms after it for the second read, outside the window.
+		const windowMtime = new Date(Math.floor(Date.now() / 2000) * 2000 - 60_000);
+		let clock = windowMtime.getTime() + 1999;
+		t.mock.method(Date, "now", () => clock);
+		try {
+			writeAgent(agentPath, "window", "Initial agent");
+			fs.utimesSync(agentPath, windowMtime, windowMtime);
+			assert.equal(discoverAgents(project, "both").agents.find((agent) => agent.name === "window")?.description, "Initial agent");
+			writeAgent(agentPath, "window", "Updated agent");
+			fs.utimesSync(agentPath, windowMtime, windowMtime);
+			clock = windowMtime.getTime() + 3000;
+			assert.equal(discoverAgents(project, "both").agents.find((agent) => agent.name === "window")?.description, "Updated agent");
+		} finally {
+			t.mock.restoreAll();
+		}
+	});
+
 	it("matches scoped discovery settings and precedence for user and project views", () => {
 		writeAgent(path.join(home, ".pi", "agent", "agents", "shared.md"), "shared", "User shared");
 		writeAgent(path.join(project, ".pi", "agents", "shared.md"), "shared", "Project shared");
