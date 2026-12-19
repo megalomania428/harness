@@ -4,10 +4,9 @@
  * The parent writes a never-executed top-level session file next to its own:
  * the header names the parent session and its cwd, a `session_info` entry
  * names the child, and a `custom` entry carries the policy the companion
- * restores on every open of the child before the model runs. Live state the
- * policy cannot carry (hook closures) travels through the process registry;
- * the policy records which closures the launch had, so an open without the
- * launching run binds each of them explicitly or refuses to run.
+ * restores on every open of the child before the model runs. The policy
+ * records which closures the launch had (hook closures), so every open binds
+ * each of them explicitly to the ledger or refuses to run.
  * The per-child ledger outside the session file records terminal stops and
  * outcomes, so they survive reconnects, reopens and daemon restarts; a child
  * without a readable ledger does not run.
@@ -37,8 +36,8 @@ export interface SerializedChildRuntimeConfig {
 
 /**
  * Closures of the launch config that only report to the observing parent run.
- * An open without that run binds the first two to the ledger and leaves the
- * others out, which the child hooks treat as "no observer".
+ * Every open binds the first two to the ledger and leaves the others out,
+ * which the child hooks treat as "no observer".
  */
 export const WEB_CHILD_DETACHED_BINDINGS: readonly string[] = [
 	"structuredOutput.capture", "watchdogStatus", "holdFinalDrain", "hasPendingSupervisorRequest", "toolDiagnostic", "runtimeAcknowledgements",
@@ -50,12 +49,17 @@ export interface WebChildDetachedSinks {
 }
 
 /**
- * What the companion of an asynchronous child needs to write its report:
- * the output file, the effective acceptance and the staged index baseline of
- * the launch. A value that data cannot carry is left out and named in
+ * What the companion of a child needs: the output file, the effective acceptance
+ * and the staged index baseline of the launch, to write its report and the result
+ * of its request. A value that data cannot carry is left out and named in
  * `unserializable`. `timeoutMs` and `deadlineAt` (epoch milliseconds) are the
  * run timeout of the launch and the absolute time it ends the request that
  * carries the task, which `launchRequestId` names before the task is sent.
+ * `toolTimeoutMs` is the resolved limit of one tool call, `checkpointBeforeDeadlineMs`
+ * how long before the deadline the child is asked for a handoff, `outputClaimPath`
+ * the claim of the output path of a `workflowScript` step, `outputMode` and
+ * `acceptanceReportOptional` the output and acceptance modes of the launch and
+ * `artifactsDir` where acceptance writes its evidence.
  */
 export interface WebChildAsyncReport {
 	outputPath?: string;
@@ -63,7 +67,13 @@ export interface WebChildAsyncReport {
 	stagedIndexBaseline?: unknown;
 	timeoutMs?: number;
 	deadlineAt?: number;
+	toolTimeoutMs?: number;
+	checkpointBeforeDeadlineMs?: number;
 	launchRequestId?: string;
+	outputClaimPath?: string;
+	outputMode?: "inline" | "file-only";
+	acceptanceReportOptional?: boolean;
+	artifactsDir?: string;
 	unserializable?: string[];
 }
 
@@ -79,14 +89,20 @@ function isLosslessJson(value: unknown): boolean {
 }
 
 /** The report description for a launch; values that do not survive JSON are named, not stored. */
-export function createWebChildAsyncReport(input: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number; launchRequestId?: string }): WebChildAsyncReport {
+export function createWebChildAsyncReport(input: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number; toolTimeoutMs?: number; checkpointBeforeDeadlineMs?: number; launchRequestId?: string; outputClaimPath?: string; outputMode?: "inline" | "file-only"; acceptanceReportOptional?: boolean; artifactsDir?: string }): WebChildAsyncReport {
 	const unserializable: string[] = [];
 	const report: WebChildAsyncReport = {};
 	if (input.outputPath !== undefined) report.outputPath = input.outputPath;
 	if (input.launchRequestId !== undefined) report.launchRequestId = input.launchRequestId;
+	if (input.toolTimeoutMs !== undefined) report.toolTimeoutMs = input.toolTimeoutMs;
+	if (input.outputClaimPath !== undefined) report.outputClaimPath = input.outputClaimPath;
+	if (input.outputMode !== undefined) report.outputMode = input.outputMode;
+	if (input.acceptanceReportOptional !== undefined) report.acceptanceReportOptional = input.acceptanceReportOptional;
+	if (input.artifactsDir !== undefined) report.artifactsDir = input.artifactsDir;
 	if (input.timeoutMs !== undefined && input.deadlineAt !== undefined) {
 		report.timeoutMs = input.timeoutMs;
 		report.deadlineAt = input.deadlineAt;
+		if (input.checkpointBeforeDeadlineMs !== undefined) report.checkpointBeforeDeadlineMs = input.checkpointBeforeDeadlineMs;
 	}
 	for (const key of ["acceptance", "stagedIndexBaseline"] as const) {
 		const value = input[key];
@@ -97,6 +113,9 @@ export function createWebChildAsyncReport(input: { outputPath?: string; acceptan
 	if (unserializable.length > 0) report.unserializable = unserializable;
 	return report;
 }
+
+/** What a launch passes about itself; the factory adds the id of the request that carries the task. */
+export type WebChildReportInput = Omit<Parameters<typeof createWebChildAsyncReport>[0], "launchRequestId">;
 
 export interface WebChildPolicyBody {
 	schemaVersion: 1;
@@ -115,7 +134,7 @@ export interface WebChildPolicyBody {
 	noSkills: boolean;
 	noContextFiles: boolean;
 	runtime: SerializedChildRuntimeConfig;
-	/** Set only by an asynchronous launch: the companion then writes the report of the child's work. */
+	/** What the companion of the child needs to write its report and the result of its request (the name is kept for children of release p002). */
 	asyncReport?: WebChildAsyncReport;
 }
 
@@ -183,7 +202,7 @@ export function deserializeChildRuntimeConfig(serialized: SerializedChildRuntime
 
 const WEB_CHILD_LABEL_MAX_LENGTH = 200;
 
-/** The label an asynchronous child carries in its parent's session tree and completion notice. */
+/** The label a child carries in its parent's session tree and completion notice. */
 export function webChildLabel(agent: string, runId: string): string {
 	const text = `${agent}, pi-subagents run ${runId}`.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, " ").trim();
 	const characters = Array.from(text);
@@ -278,6 +297,21 @@ export type WebChildLedgerState = "prepared" | "running" | "settled" | "failed" 
 
 const WEB_CHILD_LEDGER_STATES: readonly WebChildLedgerState[] = ["prepared", "running", "settled", "failed", "aborted", "stopped", "unknown"];
 
+/** What the companion records about one request of a child when the request is settled. */
+export interface WebChildRequestResult {
+	requestId: string;
+	outcome: WebChildTurnOutcome;
+	error?: string;
+	finalOutput?: string;
+	savedOutputPath?: string;
+	outputSaveError?: string;
+	outputFatal?: boolean;
+	structuredOutput?: { value: unknown; acceptanceReport?: unknown };
+	structuredOutputError?: string;
+	structuredAcceptanceReportError?: string;
+	acceptance?: unknown;
+}
+
 export interface WebChildLedger {
 	schemaVersion: 1;
 	sessionId: string;
@@ -287,7 +321,7 @@ export interface WebChildLedger {
 	runId: string;
 	agent: string;
 	digest: string;
-	/** `async` children are tracked by their parent's pi-web session; absent in old records means `sync`. */
+	/** `async`: a tracked child of the parent's PI WEB session (every child since p003); absent in old records means an untracked `sync` child of p002. */
 	mode?: "async" | "sync";
 	state: WebChildLedgerState;
 	updatedAt: string;
@@ -295,9 +329,11 @@ export interface WebChildLedger {
 	terminated?: { at: string; reason: string };
 	/** Outcome of the last turn that carried a correlated request, written by the companion. */
 	lastTurn?: { requestIds: string[]; outcome: WebChildTurnOutcome; at: string; error?: string };
-	/** Structured output captured while no launching run observed the child. */
+	/** Result of the request that carried the task, frozen when that request closed; later requests never change it. */
+	launchResult?: WebChildRequestResult;
+	/** The latest structured output the child captured. */
 	structuredOutput?: { value: unknown; acceptanceReport?: unknown; at: string };
-	/** Last watchdog status reported while no launching run observed the child. */
+	/** The latest watchdog status the child reported. */
 	watchdog?: { event: unknown; at: string };
 	/** Tool calls counted against the agent's tool budget over every open of the child. */
 	toolBudgetUsed?: number;

@@ -11,7 +11,7 @@ import { SLASH_TEXT_RESULT_TYPE } from "../shared/types.ts";
 import { isWebChildSession } from "./companion.ts";
 import { queueWebChildInput } from "./child-session-factory.ts";
 import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
-import { findWebChildren, stopWebChildByLedger, webChildLedger, webChildLedgersForParent, webChildStopAddresses } from "./host-integration.ts";
+import { findWebChildren, releaseWebChildClaim, stopWebChildByLedger, webChildLedger, webChildLedgersForParent, webChildStopAddresses } from "./host-integration.ts";
 import { webChildLedgerDir, type WebChildLedger } from "./policy.ts";
 import { addWebChildPendingRequest, cancelWebChildRequest, postWebChildRequest, releaseWebChildChannel, webChildChannel, webChildRequestText, type WebChildEvent, type WebChildPendingRequest, type WebChildTurnOutcome, type WebChildTurnSettledEvent } from "./registry.ts";
 
@@ -75,7 +75,7 @@ export interface WebChildContinuation {
  * and stays refused in PI WEB; this is the explicit continuation of a hosted
  * child the orchestrator reaches through `subagent({ action: "steer" })`.
  */
-export async function continueWebChild(ctx: ExtensionContext, reference: string, message: string, signal?: AbortSignal, allowIdle = true): Promise<WebChildContinuation> {
+export async function continueWebChild(ctx: ExtensionContext, reference: string, message: string, signal?: AbortSignal, allowIdle = true, releaseClaim?: (childSessionId: string) => void): Promise<WebChildContinuation> {
 	if (signal?.aborted) throw new Error("The continuation was cancelled before it started.");
 	const daemon = detectPiWebDaemon();
 	if (!daemon) throw new Error("Not running inside a PI WEB session daemon.");
@@ -127,6 +127,7 @@ export async function continueWebChild(ctx: ExtensionContext, reference: string,
 			if (signal?.aborted) throw new Error("The continuation was cancelled.");
 			// From here the correlated sender alone owns cancellation and its result.
 			signal?.removeEventListener("abort", onAbort);
+			releaseClaim?.(ledger.sessionId);
 			await queueWebChildInput(daemon, ledger.sessionId, ledger.cwd, message, "steer", signal);
 			return { ledger, outcome: "completed", queued: true };
 		}
@@ -134,6 +135,7 @@ export async function continueWebChild(ctx: ExtensionContext, reference: string,
 		if ((webChildLedger(ledger.sessionId) ?? ledger).mode === "async") {
 			// The parent does not wait for an asynchronous child: PI WEB wakes it with the child's notice.
 			signal?.removeEventListener("abort", onAbort);
+			releaseClaim?.(ledger.sessionId);
 			await queueWebChildInput(daemon, ledger.sessionId, ledger.cwd, message, "followUp", signal);
 			return { ledger, outcome: "completed", started: true };
 		}
@@ -197,7 +199,7 @@ async function childStatus(daemon: PiWebDaemon, ledger: WebChildLedger): Promise
 	const body = response.body as { isStreaming?: boolean; isCompacting?: boolean; pendingMessageCount?: number; messageCount?: number };
 	const activity = body.isStreaming ? "running" : body.isCompacting ? "compacting" : "idle";
 	const lastTurn = ledger.lastTurn ? `; last turn ${ledger.lastTurn.outcome} at ${ledger.lastTurn.at}` : "";
-	return `${ledger.sessionId} ${ledger.agent} (run ${ledger.runId}${ledger.mode === "async" ? ", asynchronous" : ""}): task ${ledger.state}${ledger.terminated ? ", stopped" : ""}${lastTurn}; session ${activity}, ${body.messageCount ?? 0} messages, ${body.pendingMessageCount ?? 0} queued; contract ${contract}${ledger.error ? `; last error: ${ledger.error}` : ""}`;
+	return `${ledger.sessionId} ${ledger.agent} (run ${ledger.runId}${ledger.mode === "async" ? ", tracked" : ""}): task ${ledger.state}${ledger.terminated ? ", stopped" : ""}${lastTurn}; session ${activity}, ${body.messageCount ?? 0} messages, ${body.pendingMessageCount ?? 0} queued; contract ${contract}${ledger.error ? `; last error: ${ledger.error}` : ""}`;
 }
 
 function matchingLedgers(ctx: ExtensionContext, reference: string): WebChildLedger[] {
@@ -333,6 +335,7 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 			});
 			claimed.catch(() => undefined);
 			channel.listeners.add(listener);
+			releaseWebChildClaim(owner, ctx, ledger.sessionId);
 			try {
 				await postWebChildRequest(ledger.sessionId, id, () => post("prompt", running ? { text: transportText, streamingBehavior: command === "steer" ? "steer" : "followUp" } : { text: transportText }));
 				await claimed;

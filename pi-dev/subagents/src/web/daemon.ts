@@ -22,8 +22,10 @@ export const PI_WEB_OWNER_MARKER = "sessiond-owner.json";
 export const PI_WEB_SUPPORTED_PI_VERSION = "0.85.1";
 /** Capability of the PI WEB session daemon that accepts ready session files, tracked children, labels and child reports. */
 export const PI_WEB_SESSION_FILE_CAPABILITY = "sessions.create.from-file";
-/** The first @raven428/pi-web release whose session daemon announces it. */
-export const PI_WEB_MINIMUM_RELEASE = "1.202609.0-p020";
+/** The first @raven428/pi-web release whose session daemon announces both capabilities. */
+export const PI_WEB_MINIMUM_RELEASE = "1.202609.0-p021";
+/** Capability of the PI WEB session daemon that records a claimed work period of a tracked child. */
+export const PI_WEB_SUBSESSION_CLAIM_CAPABILITY = "subsessions.claim";
 const REQUEST_TIMEOUT_MS = 30_000;
 
 export type PiWebEndpoint = { kind: "socket"; socketPath: string } | { kind: "tcp"; host: string; port: number };
@@ -232,6 +234,9 @@ function createDaemon(dataDir: string, endpoint: PiWebEndpoint): PiWebDaemon {
 				const announced = Array.isArray(capabilities) ? capabilities.filter((value): value is string => typeof value === "string") : [];
 				if (!announced.includes(PI_WEB_SESSION_FILE_CAPABILITY)) {
 					throw new Error(`PI WEB ${runtimeVersion || "(unknown version)"} does not accept ready session files (${PI_WEB_SESSION_FILE_CAPABILITY}); pi-subagents PI WEB hosting requires @raven428/pi-web ${PI_WEB_MINIMUM_RELEASE} or later.`);
+				}
+				if (!announced.includes(PI_WEB_SUBSESSION_CLAIM_CAPABILITY)) {
+					throw new Error(`PI WEB ${runtimeVersion || "(unknown version)"} cannot record a claimed work period of a child (${PI_WEB_SUBSESSION_CLAIM_CAPABILITY}); pi-subagents PI WEB hosting requires @raven428/pi-web ${PI_WEB_MINIMUM_RELEASE} or later.`);
 				}
 				return { runtimeVersion, piVersion, capabilities: announced };
 			})();

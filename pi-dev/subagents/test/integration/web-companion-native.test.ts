@@ -18,13 +18,11 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createChildHooks } from "../../src/runs/shared/child-hooks.ts";
 import { createDefaultChildSessionFactory, type ChildSessionEvent } from "../../src/runs/shared/child-session.ts";
 import { registerWebChildCompanion } from "../../src/web/companion.ts";
 import {
 	allocateWebChildSessionFile,
 	createWebChildPolicy,
-	deserializeChildRuntimeConfig,
 	prepareWebChildSessionFile,
 	readWebChildLedger,
 	recordWebChildTombstone,
@@ -188,22 +186,16 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			} finally { await child.dispose(); }
 		}
 		fs.rmSync(audit, { force: true });
-		// Append mode with a live launch: the hooks it hands over register late and still run.
+		// Append mode: the hooks come from the policy, an ambient probe sees the same session_start.
 		const append = prepare("append");
 		let sessionStarts = 0;
 		let probe: ExtensionAPI | undefined;
-		webChildChannel(append.allocation.sessionId).live = {
-			runId: "native-web",
-			digest: append.policy.digest,
-			runtime: runtime as never,
-			hooks: [...createChildHooks(deserializeChildRuntimeConfig(append.policy.runtime, { structuredOutput: () => {}, watchdogStatus: () => {} })), { name: "probe", factory: (pi) => {
-				probe = pi;
-				pi.on("session_start", () => { sessionStarts++; });
-			} }],
-		};
-		const child = await open(append.allocation.sessionFile);
+		const child = await open(append.allocation.sessionFile, [{ name: "probe", factory: (pi) => {
+			probe = pi;
+			pi.on("session_start", () => { sessionStarts++; });
+		} }]);
 		try {
-			assert.equal(sessionStarts, 1, "a hook registered during session_start runs in the same session_start");
+			assert.equal(sessionStarts, 1, "the probe runs in the session_start of the open");
 			const companion = webChildChannel(append.allocation.sessionId).companion;
 			assert.deepEqual(companion?.state, { kind: "ready", digest: append.policy.digest });
 			await child.prompt("Task: Do the fixture task");
@@ -258,7 +250,6 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 
 		} finally {
 			await child.dispose();
-			webChildChannel(append.allocation.sessionId).live = undefined;
 		}
 
 		// Right after a reopen Pi holds no agent prompt: a triggered run is aborted and its tools stay blocked.
@@ -280,37 +271,19 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			await fresh.dispose();
 		}
 
-		// A synchronous child that answers only through structured_output: its launching
-		// run takes the value, and the ledger keeps it for `/subagents-web result`.
+		// A child that answers only through structured_output: the ledger keeps the value for the
+		// result of its request and for `/subagents-web result`.
 		const structured = prepare("append", { tools: ["read", "structured_output"], structured: true });
-		const taken: Array<{ value: unknown; acceptanceReport: unknown }> = [];
-		webChildChannel(structured.allocation.sessionId).live = {
-			runId: "native-web",
-			digest: structured.policy.digest,
-			runtime: runtime as never,
-			hooks: createChildHooks(deserializeChildRuntimeConfig(structured.policy.runtime, {
-				structuredOutput: (value, acceptanceReport) => { taken.push({ value, acceptanceReport }); },
-				watchdogStatus: () => {},
-			})),
-		};
 		const answered = await open(structured.allocation.sessionFile);
 		try {
 			assert.equal(readWebChildLedger(structured.allocation.sessionId)?.structuredOutput, undefined);
 			await answered.prompt("STRUCTURED the child answers with a value only");
-			assert.equal(taken.length, 1, "the launching run takes the value once");
-			assert.deepEqual(taken[0]!.value, { answer: 42 });
 			const recorded = readWebChildLedger(structured.allocation.sessionId)?.structuredOutput;
-			assert.deepEqual(recorded?.value, { answer: 42 }, "the ledger holds the structured output of a child the launching run observes");
+			assert.deepEqual(recorded?.value, { answer: 42 }, "the ledger holds the structured output of the child");
 			assert.ok(recorded?.acceptanceReport !== undefined);
 			assert.ok(!answered.messages.some((message) => message.role === "assistant" && JSON.stringify(message.content).includes("WORKER_DONE")), "the structured output is the whole answer");
 			// A value the schema rejects is no structured output of the child.
 			const rejected = prepare("append", { tools: ["read", "structured_output"], structured: true });
-			webChildChannel(rejected.allocation.sessionId).live = {
-				runId: "native-web",
-				digest: rejected.policy.digest,
-				runtime: runtime as never,
-				hooks: createChildHooks(deserializeChildRuntimeConfig(rejected.policy.runtime, { structuredOutput: () => {}, watchdogStatus: () => {} })),
-			};
 			const refused = await open(rejected.allocation.sessionFile);
 			try {
 				await refused.prompt("STRUCTUREDBAD the value does not fit the schema");
@@ -318,11 +291,9 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 				assert.equal(readWebChildLedger(rejected.allocation.sessionId)?.structuredOutput, undefined);
 			} finally {
 				await refused.dispose();
-				webChildChannel(rejected.allocation.sessionId).live = undefined;
 			}
 		} finally {
 			await answered.dispose();
-			webChildChannel(structured.allocation.sessionId).live = undefined;
 		}
 
 		// Replace mode: the agent prompt replaces Pi's default prompt.
@@ -395,20 +366,13 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			let enteredShutdown: () => void = () => {};
 			const shutdownEntered = new Promise<void>((resolve) => { enteredShutdown = resolve; });
 			const shutdownGate = new Promise<void>((resolve) => { releaseShutdown = resolve; });
-			if (phase === "restoring") {
-				webChildChannel(id).live = {
-					runId: "native-web", digest: stopped.policy.digest, runtime: runtime as never,
-					hooks: [{ name: "stop-during-restore", factory: (pi) => {
-						pi.on("session_start", () => { recordWebChildTombstone(id, phase); });
-					} }],
-				};
-			}
 			const stoppedChild = await open(stopped.allocation.sessionFile, [{
 				name: "stop-race", factory: (pi) => {
 					if (phase === "closing") pi.on("session_shutdown", async () => {
 						enteredShutdown();
 						await shutdownGate;
 					});
+					if (phase === "restoring") pi.on("session_start", () => { recordWebChildTombstone(id, phase); });
 					if (phase === "starting") pi.on("before_agent_start", () => {
 						recordWebChildTombstone(id, phase);
 					});
@@ -449,7 +413,6 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 			} finally {
 				releaseShutdown();
 				await (closing ?? stoppedChild.dispose());
-				webChildChannel(id).live = undefined;
 			}
 		}
 

@@ -66,7 +66,7 @@ import { formatSpawnBudget, getSpawnBudgetSnapshot, grantSpawnBudget, preflightS
 import { claimRunFanoutBatch, claimRunFanoutBatchWithCommit, createRunFanoutBudget, formatRunFanoutBudget, getRunFanoutBudgetSnapshot, readRunFanoutBudgetDescriptor, RunFanoutLimitError, writeRunFanoutBudgetDescriptor } from "../shared/run-fanout-budget.ts";
 import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
 import { hasWebChildCompanionForRun } from "../../web/registry.ts";
-import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
+import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
 import { abortWebChildTurn, continueWebChild, webChildrenStatusLines, webChildStatusText } from "../../web/slash.ts";
 import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
@@ -539,6 +539,8 @@ interface ExecutionContextData {
 	topLevelAsyncCapacityEligible: boolean;
 	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
 	webAsync?: boolean;
+	/** The signal of the parent's tool call; a `workflowScript` step has its own `signal` as well. */
+	parentSignal?: AbortSignal;
 	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
 	workflowChildPermitLaunch?: WorkflowChildPermitContext;
 }
@@ -4023,6 +4025,8 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			parentProviderRegistry: ctx.modelRegistry,
 			childSessionFactory: data.webChildSessionFactory,
 			...(data.webAsync ? { webAsync: true } : {}),
+			parentSignal: data.parentSignal,
+			checkpointBeforeDeadlineMs: params.checkpointBeforeDeadlineMs ?? deps.config.checkpointBeforeDeadlineMs,
 			remoteReads: foregroundMachine ? readsOverride : undefined,
 			permissions: deps.config.permissions,
 			runtimeSnapshotHost: deps.pi,
@@ -4267,6 +4271,8 @@ function duplicateSubagentCallResult(params: SubagentParamsLike): AgentToolResul
 
 const workflowLaunchObservers = new WeakMap<object, (launch: { agent: string; sessionName?: string; sessionFile?: string; async: boolean; runId?: string }) => void>();
 const workflowOwnedUsageBudgets = new WeakMap<object, UsageBudgetConfig>();
+/** The signal of the tool call that runs a `workflowScript`, by the request of each of its steps. */
+const workflowParentSignals = new WeakMap<object, AbortSignal>();
 
 /**
  * Terminal-mission retention can remove a mission while its children still
@@ -5058,6 +5064,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		parentModelOverride?: ParentModel | null,
 	): Promise<AgentToolResult<Details>> => {
 		const workflowLaunchObserver = workflowLaunchObservers.get(params);
+		const workflowParentSignal = workflowParentSignals.get(params);
 		const inheritedUsageBudget = workflowOwnedUsageBudgets.get(params);
 		const delegatedThinkingOverride = delegatedThinkingOverrides.get(params);
 		const allowZeroToolBudget = delegatedZeroToolBudgets.has(params);
@@ -6142,6 +6149,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								agent: launch.agent,
 								...(launch.sessionFile ? { sessionPath: launch.sessionFile } : {}),
 							}));
+							workflowParentSignals.set(childRequest, signal);
 							return execute(randomUUID(), childRequest, workflowSignal, (update) => {
 								const progress = update.details.progress?.[0];
 								if (!progress) return;
@@ -6716,7 +6724,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 							if (signal?.aborted) throw new Error("The steering request was cancelled before the child was prepared.");
 							await new Promise((resolve) => setTimeout(resolve, 20));
 						}
-						const continued = await continueWebChild(ctx, resolved?.id ?? targetRunId, message, signal, paramsWithResolvedCwd.steeringRecovery !== false);
+						const continued = await continueWebChild(ctx, resolved?.id ?? targetRunId, message, signal, paramsWithResolvedCwd.steeringRecovery !== false, (childSessionId) => releaseWebChildClaim(deps.state, ctx, childSessionId));
 						const label = `${continued.ledger.agent} (${continued.ledger.sessionId})`;
 						const text = continued.started ? `Started a new turn of asynchronous PI WEB child ${continued.ledger.sessionId}; its completion notice wakes you.`
 							: continued.queued ? `Queued steer for child ${label}.`
@@ -7154,7 +7162,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				cwd: effectiveCwd,
 			});
 			if (webRefusal) return buildRequestedModeError(effectiveParams, webRefusal);
-			webChildSessionFactory = webChildSessionFactoryFor(deps.state, ctx);
+			webChildSessionFactory = webChildSessionFactoryFor(deps.state, ctx, deps.pi);
 		} catch (error) {
 			return buildRequestedModeError(effectiveParams, error instanceof Error ? error.message : String(error));
 		}
@@ -7359,6 +7367,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			backgroundRequestedWhileClarifying,
 			effectiveAsync: effectiveAsync && !webAsync,
 			...(webAsync ? { webAsync } : {}),
+			parentSignal: workflowParentSignal ?? signal,
 			asyncRunId,
 			controlConfig,
 			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),

@@ -21,14 +21,17 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { remainingSteeringRecoveryLimits } from "../runs/background/steering.ts";
-import { createChildHooks, type ChildHookExtension } from "../runs/shared/child-hooks.ts";
+import { createChildHooks } from "../runs/shared/child-hooks.ts";
 import { acceptanceFailureMessage, evaluateAcceptance, stripAcceptanceReport } from "../runs/shared/acceptance.ts";
-import { captureSingleOutputSnapshot, extractChildWrittenOutput, hasSingleOutputChangedSinceSnapshot, resolveSingleOutput, type SingleOutputSnapshot } from "../runs/shared/single-output.ts";
+import { captureSingleOutputSnapshot, extractChildWrittenOutput, hasSingleOutputChangedSinceSnapshot, resolveSingleOutput, resolveSingleOutputClaimPath, type SingleOutputSnapshot } from "../runs/shared/single-output.ts";
+import { MISSING_STRUCTURED_ACCEPTANCE_REPORT_ERROR, MISSING_STRUCTURED_OUTPUT_CALL_ERROR } from "../runs/shared/structured-output.ts";
+import { effectiveToolTimeoutMs, formatToolTimeoutMessage, toolTimeoutCallKey } from "../runs/shared/tool-timeout.ts";
 import { setSupervisorRequestObserver } from "../intercom/native-supervisor-channel.ts";
+import { acceptChildWatchdogEvent } from "../watchdog/child-status.ts";
 import { getFinalOutput } from "../shared/utils.ts";
 import type { AcceptanceLedger, ResolvedAcceptanceConfig, ResolvedToolBudget } from "../shared/types.ts";
 import { detectPiWebDaemon, PI_WEB_SUPPORTED_PI_VERSION, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
-import { deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, type WebChildLedger, type WebChildPolicy } from "./policy.ts";
+import { deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, type WebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "./policy.ts";
 import { renderWebChildSystemPrompt } from "./prompt.ts";
 import type { BuildSystemPromptOptions } from "./system-prompt.ts";
 import {
@@ -55,6 +58,9 @@ const WEB_CHILD_WITHHELD_TOOLS: ReadonlySet<string> = new Set([
 /** Recheck of a request that waits for a compaction, in case the session goes idle without an event this companion sees. */
 const SETTLE_RECHECK_MS = 1000;
 const STRUCTURED_REPORT_MAX_CHARS = 1000;
+/** How long a turn aborted for a timeout may keep running before its request is closed anyway. */
+const HARD_FINISH_MS = 4000;
+const DEADLINE_CHECKPOINT_MIN_LEAD_MS = 1000;
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const FORWARDED_EVENTS = [
 	"agent_start", "agent_end", "agent_settled", "turn_start", "turn_end",
@@ -75,6 +81,10 @@ export function parseWebChildModel(model: string): { provider: string; id: strin
 		return { provider, id, thinking };
 	}
 	return { provider, id };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function hasChildHeader(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
@@ -137,7 +147,7 @@ interface CompanionRun {
 	settleCheckScheduled: boolean;
 	settleRecheckTimer?: ReturnType<typeof setTimeout>;
 	/**
-	 * Work of the current asynchronous request: when it began, its tool calls, the
+	 * Work of the current request: when it began, its tool calls, the
 	 * output file as the child left it and the leaf of the session branch before the
 	 * request (`null` for an empty branch, absent when it could not be read). Every
 	 * source of the request's result is taken from what follows that leaf.
@@ -146,13 +156,18 @@ interface CompanionRun {
 	/** The leaf of the session branch when the last run began. */
 	runBoundary?: string | null;
 	/** The report the last run wrote before it settled, so a later outcome of that run can restate it. */
-	runReport?: { outcome: WebChildTurnOutcome; compose: (judged: { outcome: WebChildTurnOutcome; reason?: string }) => string };
-	/** The hooks are the launching run's: it takes the structured output, and the ledger is told by this companion. */
-	recordsStructured?: boolean;
-	/** The arguments of the `structured_output` calls in flight. */
-	structuredCalls?: Map<string, { value: unknown; acceptanceReport?: unknown }>;
+	runReport?: { outcome: WebChildTurnOutcome; reason?: string; compose: (judged: { outcome: WebChildTurnOutcome; reason?: string }) => string };
+	/** The result of the request that carries the task as computed by its latest report; the last report overrides the earlier. */
+	launchDraft?: Omit<WebChildRequestResult, "outcome" | "error">;
+	/** The tool calls in flight that have a time limit. */
+	toolTimeouts: Map<string, { toolName: string; timer: ReturnType<typeof setTimeout> }>;
+	toolTimeoutSequence: number;
+	/** Closes the requests of a turn that ignores its abort after a timeout. */
+	hardFinishTimer?: ReturnType<typeof setTimeout>;
 	/** The run timeout of the launch request, armed while that request is open. */
 	asyncTimeout?: ReturnType<typeof setTimeout>;
+	/** Asks the child for a handoff before the run timeout of the launch request. */
+	checkpointTimer?: ReturnType<typeof setTimeout>;
 	/** Whether the run timeout of the launch request was armed in this run of the companion. */
 	asyncTimeoutArmed?: boolean;
 	/** Set when the run timeout closed the launch request: no turn may continue it until a new input starts one through before_agent_start. */
@@ -292,15 +307,60 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 	function disarmAsyncTimeout(current: CompanionRun): void {
 		if (current.asyncTimeout !== undefined) clearTimeout(current.asyncTimeout);
 		current.asyncTimeout = undefined;
+		if (current.checkpointTimer !== undefined) clearTimeout(current.checkpointTimer);
+		current.checkpointTimer = undefined;
 	}
-	const settleClaims = (current: CompanionRun, claims: CompanionClaim[], outcome: WebChildTurnOutcome, error?: string): void => {
+	function clearHardFinish(current: CompanionRun): void {
+		if (current.hardFinishTimer !== undefined) clearTimeout(current.hardFinishTimer);
+		current.hardFinishTimer = undefined;
+	}
+	function removeToolTimeout(current: CompanionRun, key: string): void {
+		const active = current.toolTimeouts.get(key);
+		if (!active) return;
+		clearTimeout(active.timer);
+		current.toolTimeouts.delete(key);
+	}
+	function clearToolTimeout(current: CompanionRun, event: Record<string, unknown>): void {
+		const id = typeof event.toolCallId === "string" && event.toolCallId.length > 0 ? `id:${event.toolCallId}` : undefined;
+		if (id !== undefined) {
+			removeToolTimeout(current, id);
+			return;
+		}
+		const key = [...current.toolTimeouts].find(([, active]) => active.toolName === event.toolName)?.[0];
+		if (key !== undefined) removeToolTimeout(current, key);
+	}
+	function clearAllToolTimeouts(current: CompanionRun): void {
+		for (const key of [...current.toolTimeouts.keys()]) removeToolTimeout(current, key);
+	}
+	function disarmRunTimers(current: CompanionRun): void {
+		disarmAsyncTimeout(current);
+		clearHardFinish(current);
+		clearAllToolTimeouts(current);
+	}
+	const settleClaims = (current: CompanionRun, claims: CompanionClaim[], outcomeAsked: WebChildTurnOutcome, errorAsked?: string): void => {
 		if (claims.length === 0) return;
 		const requestIds = claims.map((claim) => claim.id);
+		let outcome = outcomeAsked;
+		let error = errorAsked;
+		// The result of the request that carries the task is frozen once, with the outcome
+		// the request closes with; an output or structured output failure fails it.
+		const launchId = current.policy?.asyncReport?.launchRequestId;
+		let launchResult: WebChildRequestResult | undefined;
+		if (launchId !== undefined && requestIds.includes(launchId) && readWebChildLedger(current.sessionId)?.launchResult?.requestId !== launchId) {
+			const draft = current.launchDraft?.requestId === launchId ? current.launchDraft : { requestId: launchId };
+			const computed = outcome === "completed" ? draft.structuredOutputError ?? (draft.outputFatal === true ? draft.outputSaveError : undefined) : undefined;
+			if (computed !== undefined) {
+				outcome = "failed";
+				error = computed;
+			}
+			launchResult = { ...draft, outcome, ...(error ? { error } : {}) };
+		}
 		const problem = recordLedger(current, {
 			state: current.runOpen && claims.every((claim) => !claim.started)
 				? "running" : outcome === "completed" ? "settled" : outcome,
 			...(error ? { error } : {}),
 			lastTurn: { requestIds, outcome, at: new Date().toISOString(), ...(error ? { error } : {}) },
+			...(launchResult ? { launchResult } : {}),
 		});
 		// An outcome nobody can read back after a reconnect is reported as a failure.
 		const reported = problem === undefined ? { outcome, error } : { outcome: "failed" as const, error: problem };
@@ -308,6 +368,7 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		if (!current.claims.some((claim) => claim.started) && !current.deferred) {
 			current.asyncStats = undefined;
 			disarmAsyncTimeout(current);
+			clearHardFinish(current);
 		} else if (claims.some((claim) => claim.id === current.policy?.asyncReport?.launchRequestId)) {
 			// A turn that follows the launch request must not meet its deadline.
 			disarmAsyncTimeout(current);
@@ -440,33 +501,24 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			if (!(await pi.setModel(model))) throw new Error(`model ${reference.provider}/${reference.id} has no configured auth in this PI WEB profile`);
 			if (reference.thinking) pi.setThinkingLevel(reference.thinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 		}
-		const live = webChildChannel(current.sessionId).live;
 		// The upstream tool budget counts calls per hook registration, so every open
 		// would start it from zero; an open continues the count of the ledger and
 		// gets what is left, as upstream gives a resumed run.
 		const budget = (policy.runtime.config as { toolBudget?: ResolvedToolBudget }).toolBudget;
 		const budgetUsed = ledger.toolBudgetUsed ?? 0;
-		let hooks: ChildHookExtension[];
-		if (live && live.digest === policy.digest) {
-			if (budget && budgetUsed > 0) throw new Error("the child was reopened during its launch after it used part of its tool budget; start a new run");
-			hooks = live.hooks;
-			current.recordsStructured = true;
-		} else {
-			const restored = deserializeChildRuntimeConfig(policy.runtime, {
-				structuredOutput: (value, acceptanceReport) => { recordLedger(current, { structuredOutput: { value, acceptanceReport, at: new Date().toISOString() } }); },
-				watchdogStatus: (event) => { recordLedger(current, { watchdog: { event, at: new Date().toISOString() } }); },
-			});
-			let toolBudget = budget;
-			if (budget && budgetUsed > 0) {
-				try {
-					toolBudget = remainingSteeringRecoveryLimits({ initialToolBudget: budget }, { toolCount: budgetUsed }).toolBudget;
-				} catch {
-					throw new Error(`the agent's tool budget is used up (${budgetUsed} of ${budget.hard} tool calls)`);
-				}
+		const restored = deserializeChildRuntimeConfig(policy.runtime, {
+			structuredOutput: (value, acceptanceReport) => { recordLedger(current, { structuredOutput: { value, acceptanceReport, at: new Date().toISOString() } }); },
+			watchdogStatus: (event) => { recordLedger(current, { watchdog: { event, at: new Date().toISOString() } }); },
+		});
+		let toolBudget = budget;
+		if (budget && budgetUsed > 0) {
+			try {
+				toolBudget = remainingSteeringRecoveryLimits({ initialToolBudget: budget }, { toolCount: budgetUsed }).toolBudget;
+			} catch {
+				throw new Error(`the agent's tool budget is used up (${budgetUsed} of ${budget.hard} tool calls)`);
 			}
-			hooks = createChildHooks({ ...restored, toolBudget });
 		}
-		for (const hook of hooks) hook.factory(pi);
+		for (const hook of createChildHooks({ ...restored, toolBudget })) hook.factory(pi);
 		// The trusted child hooks may prepend their own boundary instructions.
 		// Seal their final prompt, then detect rewrites by later ambient extensions.
 		on("before_agent_start", (event) => {
@@ -519,7 +571,7 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 
 	on("session_start", async (_event, ctx) => {
 		run?.unobserveAbort?.();
-		if (run) disarmAsyncTimeout(run);
+		if (run) disarmRunTimers(run);
 		run = undefined;
 		let data: unknown;
 		let sessionId: string;
@@ -527,7 +579,7 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		try { data = findWebChildPolicyEntry(ctx.sessionManager.getEntries()); }
 		catch { /* a child ledger still requires a policy when the entries are damaged */ }
 		if (data === undefined && !hasWebChildLedger(sessionId) && !hasChildHeader(ctx)) return;
-		const current: CompanionRun = { sessionId, generation: nextCompanionGeneration(), allowed: new Set(), armed: false, runOpen: false, claims: [], abortNoted: false, abortRequests: new Set(), acceptedInputs: new Map(), requestCompactionSeen: false, settleCheckScheduled: false, ctx };
+		const current: CompanionRun = { sessionId, generation: nextCompanionGeneration(), allowed: new Set(), armed: false, runOpen: false, claims: [], abortNoted: false, abortRequests: new Set(), acceptedInputs: new Map(), requestCompactionSeen: false, settleCheckScheduled: false, toolTimeouts: new Map(), toolTimeoutSequence: 0, ctx };
 		run = current;
 		try {
 			if (data === undefined) throw new Error("the child session has a ledger but its policy entry is missing or damaged");
@@ -553,7 +605,7 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		forward({ type: "session_shutdown", reason: event.reason });
 		const waiting = current.deferred?.claims ?? [];
 		clearDeferred(current);
-		disarmAsyncTimeout(current);
+		disarmRunTimers(current);
 		settleClaims(current, [...current.claims.splice(0), ...waiting], "failed", current.failure);
 		setSupervisorRequestObserver(undefined);
 		current.unobserveQueue?.();
@@ -593,6 +645,7 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			current.claims.push({ id: request.id, queued, started: false,
 				observationInterrupted: current.queueDisconnected });
 			publishWebChildEvent(current.sessionId, { type: "pi_subagents_turn_claimed", requestIds: [request.id], queued });
+			if (current.policy?.asyncReport !== undefined) armAsyncTimeout(current, current.policy.asyncReport);
 		}
 		// Exchange the accepted envelope for a fresh capability. Quoted request ids
 		// and capabilities from persisted inputs confer no ownership on this input.
@@ -763,20 +816,9 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 				}
 			}
 			if (name === "tool_execution_start" && current.asyncStats) current.asyncStats.toolCalls += 1;
-			if (current.recordsStructured === true && event.toolName === "structured_output" && typeof event.toolCallId === "string") {
-				// The launching run takes the output of a synchronous child; the ledger
-				// keeps it too, for `/subagents-web result` of a child that answered with it alone.
-				if (name === "tool_execution_start") {
-					const args = (event.args ?? {}) as { value?: unknown; acceptanceReport?: unknown };
-					(current.structuredCalls ??= new Map()).set(event.toolCallId, { value: args.value, acceptanceReport: args.acceptanceReport });
-				} else if (name === "tool_execution_end") {
-					const call = current.structuredCalls?.get(event.toolCallId);
-					current.structuredCalls?.delete(event.toolCallId);
-					if (call !== undefined && event.isError !== true) {
-						recordLedger(current, { structuredOutput: { value: call.value, acceptanceReport: call.acceptanceReport, at: new Date().toISOString() } });
-					}
-				}
-			}
+			if (name === "tool_execution_start") armToolTimeout(current, event);
+			if (name === "tool_execution_end") clearToolTimeout(current, event);
+			if (name === "agent_end") clearAllToolTimeouts(current);
 			const requestIds = current.claims.filter((claim) => claim.started).map((claim) => claim.id);
 			forward({ ...event, type: name, requestIds });
 			if (name === "message_end") {
@@ -792,16 +834,16 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 				current.runOpen = false;
 				current.armed = false;
 				current.renderedPrompt = undefined;
-				// The report the run wrote at agent_end names the outcome known then; an abort
+				// The report the run wrote at agent_end names the outcome and reason known then; an abort
 				// or the run timeout that landed since decides the outcome the ledger records.
 				const written = current.runReport;
 				current.runReport = undefined;
 				const judgedNow = judgeRun(current);
-				if (written !== undefined && judgedNow.outcome !== "completed" && written.outcome !== judgedNow.outcome) {
+				if (written !== undefined && judgedNow.outcome !== "completed" && (written.outcome !== judgedNow.outcome || written.reason !== judgedNow.reason)) {
 					try {
 						pi.appendEntry("pi-web.subsession.report", { version: 1, text: written.compose(judgedNow) });
 					} catch (error) {
-						logFailure("could not restate the report of an asynchronous request", error);
+						logFailure("could not restate the report of a request", error);
 					}
 				}
 				const claims = current.claims.filter((claim) => claim.started);
@@ -857,16 +899,19 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		armAsyncTimeout(current, report);
 	};
 	/**
-	 * The run timeout of an asynchronous launch bounds the request that carries
-	 * its task, as upstream bounds a background run; later requests (steer,
-	 * follow-up) are not limited. That request is known by the id the policy
-	 * names, never by what the ledger lacks.
+	 * The run timeout of a launch bounds the request that carries its task, as
+	 * upstream bounds a background run; later requests (steer, follow-up) are not
+	 * limited. That request is known by the id the policy names, never by what the
+	 * ledger lacks.
 	 */
 	const armAsyncTimeout = (current: CompanionRun, report: NonNullable<WebChildPolicy["asyncReport"]>): void => {
 		if (report.timeoutMs === undefined || report.deadlineAt === undefined || report.launchRequestId === undefined) return;
 		if (current.asyncTimeoutArmed === true) return;
-		if (!current.claims.some((claim) => claim.started && claim.id === report.launchRequestId)) return;
+		// Armed once the child accepted the task, started or not: a request that never reaches
+		// a turn (no model, an input handled elsewhere) must not keep a waiting call forever.
+		if (!current.claims.some((claim) => claim.id === report.launchRequestId)) return;
 		current.asyncTimeoutArmed = true;
+		const launchRequestId = report.launchRequestId;
 		const message = `Subagent timed out after ${report.timeoutMs}ms.`;
 		const expire = (): void => {
 			current.asyncTimeout = undefined;
@@ -874,7 +919,14 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			current.launchTimedOut = message;
 			if (current.runOpen) {
 				abortRun(current, current.ctx, message);
+				armHardFinish(current, message);
 				return;
+			}
+			const unstarted = current.claims.filter((claim) => claim.id === launchRequestId && !claim.started);
+			if (unstarted.length > 0) {
+				current.claims = current.claims.filter((claim) => !unstarted.includes(claim));
+				current.abortRequests.add(launchRequestId);
+				settleClaims(current, unstarted, "failed", message);
 			}
 			const deferred = current.deferred;
 			if (!deferred) return;
@@ -882,42 +934,116 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			// The request is closed whether or not its report could be written.
 			void (async () => {
 				try {
-					await writeAsyncReport(current, current.ctx, { reason: message });
+					await writeAsyncReport(current, current.ctx, { reason: message, launch: deferred.claims.some((claim) => claim.id === launchRequestId) });
 				} catch (error) {
-					logFailure("could not write the report of an asynchronous request that timed out", error);
+					logFailure("could not write the report of a request that timed out", error);
 				}
 				try {
 					settleClaims(current, deferred.claims, "failed", message);
 				} catch (error) {
-					logFailure("could not close an asynchronous request that timed out", error);
+					logFailure("could not close a request that timed out", error);
 				}
 			})();
 		};
 		const remaining = report.deadlineAt - Date.now();
 		if (remaining <= 0) {
-			try { expire(); } catch (error) { logFailure("the run timeout of an asynchronous request failed", error); }
+			try { expire(); } catch (error) { logFailure("the run timeout of a request failed", error); }
 			return;
 		}
+		const checkpointMs = report.checkpointBeforeDeadlineMs;
+		if (checkpointMs !== undefined && remaining - checkpointMs >= DEADLINE_CHECKPOINT_MIN_LEAD_MS) {
+			const checkpoint = setTimeout(() => {
+				current.checkpointTimer = undefined;
+				try {
+					if (run !== current || current.failure !== undefined || current.launchTimedOut !== undefined) return;
+					if (!current.claims.some((claim) => claim.started && claim.id === launchRequestId)) return;
+					let idle = true;
+					try { idle = current.ctx.isIdle(); } catch { /* the session is gone */ }
+					if (idle) return;
+					const seconds = Math.round(Math.max(0, (report.deadlineAt ?? 0) - Date.now()) / 1000);
+					pi.sendUserMessage(`Deadline checkpoint from the runner: this run is killed in about ${seconds} seconds. Finish the current tool call only, then stop and reply with a handoff: changed files, build/test state, remaining work, and commit/PR state. Do not start new work.`, { deliverAs: "steer" });
+				} catch (error) {
+					logFailure("could not send the deadline checkpoint", error);
+				}
+			}, remaining - checkpointMs);
+			checkpoint.unref?.();
+			current.checkpointTimer = checkpoint;
+		}
 		const timer = setTimeout(() => {
-			try { expire(); } catch (error) { logFailure("the run timeout of an asynchronous request failed", error); }
+			try { expire(); } catch (error) { logFailure("the run timeout of a request failed", error); }
 		}, remaining);
 		timer.unref?.();
 		current.asyncTimeout = timer;
 	};
 	/**
-	 * The report of an asynchronous child for its parent: written by every turn
-	 * that carries the request, before Pi lets the session go idle, so the parent
-	 * is never woken without it. The last report of a work period is the one it reads.
+	 * A turn aborted for a timeout that does not end within the grace period (a
+	 * tool ignores the abort) closes its requests anyway, as upstream stops waiting
+	 * for such a child. Pi still streams, so the work period of the child ends with
+	 * the turn, and the late `agent_settled` closes nothing a second time.
 	 */
-	const writeAsyncReport = async (current: CompanionRun, ctx: ExtensionContext, closed?: { reason: string }): Promise<void> => {
+	const armHardFinish = (current: CompanionRun, reason: string): void => {
+		if (current.hardFinishTimer !== undefined) return;
+		const timer = setTimeout(() => {
+			current.hardFinishTimer = undefined;
+			void hardFinish(current, reason).catch((error: unknown) => { logFailure("could not close a request that ignored its abort", error); });
+		}, HARD_FINISH_MS);
+		timer.unref?.();
+		current.hardFinishTimer = timer;
+	};
+	const hardFinish = async (current: CompanionRun, reason: string): Promise<void> => {
+		if (run !== current) return;
+		const claims = current.claims.filter((claim) => claim.started);
+		if (claims.length === 0) return;
+		current.claims = current.claims.filter((claim) => !claims.includes(claim));
+		const launchRequestId = current.policy?.asyncReport?.launchRequestId;
+		try {
+			await writeAsyncReport(current, current.ctx, { reason, launch: launchRequestId !== undefined && claims.some((claim) => claim.id === launchRequestId) });
+		} catch (error) {
+			logFailure("could not write the report of a request that ignored its abort", error);
+		}
+		settleClaims(current, claims, "failed", reason);
+	};
+	/** Limits one tool call of any turn of the child to the `toolTimeoutMs` of its launch. */
+	const armToolTimeout = (current: CompanionRun, event: Record<string, unknown>): void => {
+		const report = current.policy?.asyncReport;
+		if (!report || run !== current || current.failure !== undefined || typeof event.toolName !== "string") return;
+		const toolName = event.toolName;
+		const limit = effectiveToolTimeoutMs(toolName, report.toolTimeoutMs);
+		if (limit === undefined) return;
+		const launchOpen = report.launchRequestId !== undefined && current.claims.some((claim) => claim.started && claim.id === report.launchRequestId);
+		if (launchOpen && report.deadlineAt !== undefined && limit >= report.deadlineAt - Date.now()) return;
+		const key = toolTimeoutCallKey(event, ++current.toolTimeoutSequence);
+		const message = formatToolTimeoutMessage(toolName, limit);
+		const timer = setTimeout(() => {
+			removeToolTimeout(current, key);
+			if (run !== current || current.failure !== undefined || !current.runOpen) return;
+			abortRun(current, current.ctx, message);
+			armHardFinish(current, message);
+		}, limit);
+		timer.unref?.();
+		current.toolTimeouts.set(key, { toolName, timer });
+	};
+	/**
+	 * The report of a child for its parent, and the result of the request that
+	 * carries its task: written by every turn that carries a request, before Pi
+	 * lets the session go idle, so the parent is never woken, and the waiting call
+	 * never answered, without them. The last report of a work period is the one the
+	 * parent reads; the latest result of the launch request is frozen when it closes.
+	 */
+	const writeAsyncReport = async (current: CompanionRun, ctx: ExtensionContext, closed?: { reason: string; launch?: boolean }): Promise<void> => {
 		const report = current.policy?.asyncReport;
 		const policy = current.policy;
 		const stats = current.asyncStats;
 		if (!report || !policy || !stats || (!closed && !current.claims.some((claim) => claim.started))) return;
+		const launchId = report.launchRequestId;
+		const carriesLaunch = launchId !== undefined && (closed?.launch === true || current.claims.some((claim) => claim.started && claim.id === launchId));
 		const judged = judgeRun(current, closed);
 		const outcome = judged.outcome;
 		const lines: string[] = [];
 		let acceptanceLine = "Acceptance: skipped";
+		// A completed launch request that lacks its structured output or its output file fails, as settleClaims freezes it.
+		let launchFailure: string | undefined;
+		const draft: Omit<WebChildRequestResult, "outcome" | "error"> | undefined = carriesLaunch ? { requestId: launchId } : undefined;
 		try {
 			const entries = ctx.sessionManager.getBranch();
 			// Every source of the result is the request's own: what the branch holds
@@ -939,25 +1065,63 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			const messages = messagesFrom(requestFrom);
 			const answer = getFinalOutput(messagesFrom(runFrom));
 			const text = stripAcceptanceReport(answer);
+			const ledger = readWebChildLedger(current.sessionId);
+			const captured = ledger?.structuredOutput;
+			const structured = captured !== undefined && Date.parse(captured.at) >= stats.startedAt ? captured : undefined;
+			const structuredConfig = (policy.runtime.config as { structuredOutput?: { schema?: unknown; acceptanceReport?: "required" | "optional" } }).structuredOutput;
+			let structuredOutputError: string | undefined;
+			let structuredAcceptanceReportError: string | undefined;
+			if (structuredConfig?.schema !== undefined && outcome === "completed") {
+				if (structured === undefined) structuredOutputError = MISSING_STRUCTURED_OUTPUT_CALL_ERROR;
+				else if (structuredConfig.acceptanceReport === "required" && structured.acceptanceReport === undefined) structuredAcceptanceReportError = MISSING_STRUCTURED_ACCEPTANCE_REPORT_ERROR;
+			}
+			let fullOutput = text;
+			if (!fullOutput.trim() && structured !== undefined) fullOutput = JSON.stringify(structured.value, null, 2);
 			let saveError: string | undefined;
-			if (report.outputPath && outcome === "completed" && text.trim() !== "") {
-				// A file the child wrote itself stays its output; only an untouched one gets the answer.
-				const untouched = hasSingleOutputChangedSinceSnapshot(report.outputPath, stats.outputSnapshot) === false;
-				const saved = resolveSingleOutput(report.outputPath, text, stats.outputSnapshot);
-				saveError = saved.saveError;
-				if (untouched && saved.savedPath) stats.outputSnapshot = captureSingleOutputSnapshot(report.outputPath);
+			let savedPath: string | undefined;
+			let fatalError = false;
+			if (report.outputPath && outcome === "completed" && structuredOutputError === undefined) {
+				if (!carriesLaunch && fullOutput.trim() === "" && !(hasSingleOutputChangedSinceSnapshot(report.outputPath, stats.outputSnapshot) ?? false)) {
+					// An empty answer of a request without the task keeps the file; the claim of its path still holds.
+					if (report.outputClaimPath && resolveSingleOutputClaimPath(report.outputPath) !== report.outputClaimPath) {
+						saveError = "Output path changed after it was claimed.";
+						fatalError = true;
+					}
+				} else {
+					// A file the child wrote itself stays its output; only an untouched one gets the answer.
+					const untouched = hasSingleOutputChangedSinceSnapshot(report.outputPath, stats.outputSnapshot) === false;
+					const saved = resolveSingleOutput(report.outputPath, fullOutput, stats.outputSnapshot, report.outputClaimPath);
+					saveError = saved.saveError;
+					savedPath = saved.savedPath;
+					fatalError = saved.fatalError === true;
+					fullOutput = stripAcceptanceReport(saved.fullOutput);
+					if (untouched && saved.savedPath) stats.outputSnapshot = captureSingleOutputSnapshot(report.outputPath);
+				}
 			}
 			if (report.outputPath) lines.push(`Output: ${report.outputPath}${saveError ? ` (not saved: ${saveError})` : ""}`);
-			const captured = readWebChildLedger(current.sessionId)?.structuredOutput;
-			const structured = captured !== undefined && Date.parse(captured.at) >= stats.startedAt ? captured : undefined;
 			if (structured) {
 				const json = JSON.stringify(structured.value) ?? "null";
 				lines.push(`Structured output: ${json.length > STRUCTURED_REPORT_MAX_CHARS ? `${json.slice(0, STRUCTURED_REPORT_MAX_CHARS)}… (truncated)` : json}`);
 			}
-			acceptanceLine = await acceptanceReportLine(current, report, outcome, answer, messages, structured?.acceptanceReport);
+			const judgedAcceptance = await acceptanceResult(current, report, outcome, answer, messages, structured?.acceptanceReport, structuredAcceptanceReportError, savedPath !== undefined, ledger?.watchdog?.event);
+			acceptanceLine = judgedAcceptance.line;
+			if (draft) {
+				draft.finalOutput = fullOutput;
+				if (savedPath !== undefined) draft.savedOutputPath = savedPath;
+				if (saveError !== undefined) draft.outputSaveError = saveError;
+				if (fatalError) draft.outputFatal = true;
+				if (structured !== undefined && structuredConfig?.schema !== undefined) {
+					draft.structuredOutput = { value: structured.value, ...(structuredConfig.acceptanceReport !== undefined && structured.acceptanceReport !== undefined ? { acceptanceReport: structured.acceptanceReport } : {}) };
+				}
+				if (structuredOutputError !== undefined) draft.structuredOutputError = structuredOutputError;
+				if (structuredAcceptanceReportError !== undefined) draft.structuredAcceptanceReportError = structuredAcceptanceReportError;
+				if (judgedAcceptance.ledger !== undefined) draft.acceptance = JSON.parse(JSON.stringify(judgedAcceptance.ledger));
+				if (outcome === "completed") launchFailure = structuredOutputError ?? (fatalError ? saveError : undefined);
+			}
 		} catch (error) {
 			acceptanceLine = `Acceptance: not checked – ${error instanceof Error ? error.message : String(error)}`;
 		}
+		if (draft) current.launchDraft = draft;
 		// The run timeout or an abort may land while the acceptance was awaited; the
 		// ledger records the outcome the turn settles with, so the report names it too.
 		const duration = `Duration: ${((Date.now() - stats.startedAt) / 1000).toFixed(1)}s, tool calls: ${String(stats.toolCalls)}`;
@@ -968,36 +1132,47 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			acceptance,
 		].join("\n");
 		const skipped = (final: { outcome: WebChildTurnOutcome }): string => `Acceptance: skipped – the turn ${final.outcome === "aborted" ? "was aborted" : "failed"}`;
-		const final = judgeRun(current, closed);
+		const judgedFinal = judgeRun(current, closed);
+		const final: { outcome: WebChildTurnOutcome; reason?: string } = launchFailure !== undefined && judgedFinal.outcome === "completed"
+			? { outcome: "failed", reason: launchFailure }
+			: judgedFinal;
 		if (final.outcome !== outcome) acceptanceLine = skipped(final);
 		const written = compose(final, acceptanceLine);
 		if (closed === undefined) {
-			current.runReport = { outcome: final.outcome, compose: (restated) => compose(restated, skipped(restated)) };
+			current.runReport = { outcome: final.outcome, ...(final.reason !== undefined ? { reason: final.reason } : {}), compose: (restated) => compose(restated, skipped(restated)) };
 		}
 		pi.appendEntry("pi-web.subsession.report", { version: 1, text: written });
 	};
-	const acceptanceReportLine = async (current: CompanionRun, report: NonNullable<WebChildPolicy["asyncReport"]>, outcome: WebChildTurnOutcome, answer: string, messages: Message[], childReport: unknown): Promise<string> => {
+	/** The acceptance of a request: the line of its report and, when it was checked, the ledger the waiting call applies. */
+	const acceptanceResult = async (current: CompanionRun, report: NonNullable<WebChildPolicy["asyncReport"]>, outcome: WebChildTurnOutcome, answer: string, messages: Message[], childReport: unknown, reportError: string | undefined, outputDurable: boolean, watchdogEvent: unknown): Promise<{ line: string; ledger?: AcceptanceLedger }> => {
 		const policy = current.policy!;
 		const unserializable = report.unserializable ?? [];
 		const acceptance = report.acceptance as ResolvedAcceptanceConfig | undefined;
-		if (unserializable.includes("acceptance")) return "Acceptance: not checked (acceptance could not be stored for an asynchronous PI WEB run)";
-		if (acceptance === undefined || acceptance.level === "none") return "Acceptance: skipped";
+		if (unserializable.includes("acceptance")) return { line: "Acceptance: not checked (acceptance could not be stored for a PI WEB run)" };
+		if (acceptance === undefined || acceptance.level === "none") return { line: "Acceptance: skipped" };
 		if (unserializable.includes("stagedIndexBaseline") && acceptance.preserveStagedIndex) {
-			return "Acceptance: not checked (stagedIndexBaseline could not be stored for an asynchronous PI WEB run)";
+			return { line: "Acceptance: not checked (stagedIndexBaseline could not be stored for a PI WEB run)" };
 		}
-		if (outcome !== "completed") return `Acceptance: skipped – the turn ${outcome === "aborted" ? "was aborted" : "failed"}`;
+		if (outcome !== "completed") return { line: `Acceptance: skipped – the turn ${outcome === "aborted" ? "was aborted" : "failed"}` };
 		const written = report.outputPath ? extractChildWrittenOutput(messages, report.outputPath, policy.cwd) : undefined;
+		const watchdog = isRecord(watchdogEvent)
+			? acceptChildWatchdogEvent({ current: undefined, event: watchdogEvent as unknown as Parameters<typeof acceptChildWatchdogEvent>[0]["event"], runId: policy.runId, agent: policy.agent, childIndex: policy.childIndex })
+			: undefined;
 		const ledger: AcceptanceLedger = await evaluateAcceptance({
 			acceptance,
 			output: answer,
 			cwd: policy.cwd,
 			runId: policy.runId,
 			...(typeof report.stagedIndexBaseline === "string" ? { stagedIndexBaseline: report.stagedIndexBaseline } : {}),
-			...(written !== undefined && report.outputPath ? { fileOutput: { content: written, path: report.outputPath } } : {}),
+			...(written !== undefined && report.outputPath ? { fileOutput: { content: written, path: report.outputPath, authoritative: report.outputMode === "file-only", durable: outputDurable } } : {}),
 			...(childReport !== undefined ? { report: childReport as Parameters<typeof evaluateAcceptance>[0]["report"] } : {}),
+			...(reportError !== undefined ? { reportError } : {}),
+			...(report.acceptanceReportOptional === true ? { reportOptional: true } : {}),
+			...(report.artifactsDir !== undefined ? { artifactsDir: report.artifactsDir } : {}),
+			...(watchdog !== undefined ? { watchdog } : {}),
 		});
-		if (ledger.status === "rejected") return `Acceptance: failed – ${acceptanceFailureMessage(ledger) ?? "rejected"}`;
-		return ledger.status === "not-required" ? "Acceptance: skipped" : "Acceptance: passed";
+		if (ledger.status === "rejected") return { line: `Acceptance: failed – ${acceptanceFailureMessage(ledger) ?? "rejected"}`, ledger };
+		return { line: ledger.status === "not-required" ? "Acceptance: skipped" : "Acceptance: passed", ledger };
 	};
 	on("agent_end", async (_event, ctx) => {
 		const current = run;

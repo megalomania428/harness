@@ -15,7 +15,7 @@ import { createDefaultChildSessionFactory, type ChildSession } from "../../src/r
 import { createWebChildSessionFactory, queueWebChildInput } from "../../src/web/child-session-factory.ts";
 import { registerWebChildCompanion } from "../../src/web/companion.ts";
 import { createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection } from "../../src/web/daemon.ts";
-import { allocateWebChildSessionFile, readWebChildLedger } from "../../src/web/policy.ts";
+import { allocateWebChildSessionFile, readWebChildLedger, updateWebChildLedger } from "../../src/web/policy.ts";
 import { webChildChannel, webChildInputText, type WebChildEvent } from "../../src/web/registry.ts";
 import { continueWebChild, runWebSlashCommand } from "../../src/web/slash.ts";
 import { makeAgentConfigs } from "../support/helpers.ts";
@@ -180,8 +180,8 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				response.setHeader("content-type", "application/json");
 				response.end(JSON.stringify(value));
 			};
-			if (request.url === "/health") return reply({ ok: true, version: { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" } });
-			if (request.url === "/runtime") return reply({ capabilities: ["sessions.create.from-file"] });
+			if (request.url === "/health") return reply({ ok: true, version: { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" } });
+			if (request.url === "/runtime") return reply({ capabilities: ["sessions.create.from-file", "subsessions.claim"] });
 			if (request.url === "/sessions" && request.method === "POST") {
 				const id = /_([0-9a-f-]{36})\.jsonl$/.exec(String(body.sessionFile))?.[1];
 				assert.ok(id);
@@ -256,11 +256,19 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 		socket.on("error", () => set.delete(socket));
 	});
 	await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-	const hosted = createWebChildSessionFactory({
+	const hostedFactory = createWebChildSessionFactory({
 		daemon: createPiWebDaemonForTest(root, { kind: "socket", socketPath }),
 		parentSessionFile: parentFile, parentCwd: root,
 		timeouts: { openMs: 2000 },
+		claim: () => undefined,
 	});
+	// A child whose call waits for its result: its first prompt carries the task.
+	// The continuation helpers of these tests address the record of an untracked child of release p002, whose parent waits.
+	const hosted = { ...hostedFactory, create: async (input: Parameters<typeof hostedFactory.startAwaited>[0]) => {
+		const child = await hostedFactory.startAwaited(input, { report: {} });
+		updateWebChildLedger(child.sessionId, { mode: "sync" });
+		return child;
+	} };
 	const launch = () => ({
 		cwd: root, storage: { kind: "file" as const, sessionFile: allocateWebChildSessionFile(root).sessionFile },
 		model: "web-fixture/worker", tools: ["read"], extensionPaths: [],
@@ -551,14 +559,21 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 						assert.equal(response.status, 200);
 					} else if (ending === "slash") await runWebSlashCommand({} as never, {}, `abort ${id}`, ctx);
 					else if (ending === "interrupt") await child.abort();
-					else if (ending === "dispose") await hosted.dispose();
-					else fs.writeFileSync(`${audit}.release-${hold}`, "");
+					else if (ending === "dispose") {
+						// Closing the parent aborts nothing: the child works on and delivers what was queued.
+						abortSeen = false;
+						await hosted.dispose();
+						await assert.rejects(first, /parent session closed while waiting for the child/);
+						assert.equal(abortSeen, false, "closing the parent aborts nothing");
+						fs.writeFileSync(`${audit}.release-${hold}`, "");
+					} else fs.writeFileSync(`${audit}.release-${hold}`, "");
 					await waitFor(() => events.some((event) => event.type === "pi_subagents_turn_settled" && (event.requestIds as string[]).includes(requestId)));
 					const outcomes = events.filter((event) => event.type === "pi_subagents_turn_settled" && (event.requestIds as string[]).includes(requestId));
 					assert.equal(outcomes.length, 1);
-					assert.equal(outcomes[0]!.outcome, ending === "completed" ? "completed" : "aborted");
+					const delivered = ending === "completed" || ending === "dispose";
+					assert.equal(outcomes[0]!.outcome, delivered ? "completed" : "aborted");
 					assert.notEqual(readWebChildLedger(id)?.state, "running");
-					if (ending !== "completed") assert.ok(!calls().some((call) => call.lastUser?.includes(text)));
+					if (!delivered) assert.ok(!calls().some((call) => call.lastUser?.includes(text)));
 					else assert.ok(calls().some((call) => call.lastUser?.includes(text)));
 					await first.catch(() => undefined);
 					await child.dispose();
@@ -586,17 +601,20 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 					else if (ending === "slash") await runWebSlashCommand({} as never, {}, `abort ${id}`, ctx);
 					else if (ending === "dispose") await hosted.dispose();
 					else fs.writeFileSync(`${audit}.release-${hold}`, "");
-					if (ending === "dispose") await pending.catch((error) => assert.match(String(error), /released observation/));
-					else {
+					if (ending === "dispose") {
+						// The child works on: what the parent had queued is delivered once the browser turn ends.
+						await assert.rejects(pending, /parent session closed while waiting for the child/);
+						fs.writeFileSync(`${audit}.release-${hold}`, "");
+					} else {
 						await waitFor(() => finished);
 						await pending;
 					}
 					await waitFor(() => events.some((event) => event.type === "pi_subagents_turn_settled" && (event.requestIds as string[]).includes(requestId)));
 					const outcomes = events.filter((event) => event.type === "pi_subagents_turn_settled" && (event.requestIds as string[]).includes(requestId));
 					assert.equal(outcomes.length, 1);
-					assert.equal(outcomes[0]!.outcome, ending === "completed" ? "completed" : "aborted");
+					assert.equal(outcomes[0]!.outcome, ending === "completed" || ending === "dispose" ? "completed" : "aborted");
 					assert.notEqual(readWebChildLedger(id)?.state, "running");
-					assert.equal(calls().some((call) => call.lastUser?.includes(text)), ending === "completed");
+					assert.equal(calls().some((call) => call.lastUser?.includes(text)), ending === "completed" || ending === "dispose");
 				} finally {
 					fs.writeFileSync(`${audit}.release-${hold}`, "");
 					await browser.catch(() => undefined);
@@ -875,7 +893,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 			}
 		}
 		for (const transformed of ["none", "before", "after"]) {
-			for (const ending of ["timeout", "cancel", "dispose", "pending"]) {
+			for (const ending of ["cancel", "dispose", "pending"]) {
 				await t.test(`browser quotes ${ending} token before delivery finishes, transform=${transformed}`, async () => {
 					transformInput = transformed === "before";
 					transformAfterCompanion = transformed === "after";
@@ -887,15 +905,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 					let id!: string;
 					let waiting: Promise<unknown> | undefined;
 					try {
-						if (ending === "timeout") {
-							const input = launch();
-							const result = await runSync(root, makeAgentConfigs(["worker"]), "worker", text, {
-								runId: text, waitToolEnabled: false, timeoutMs: 400,
-								sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
-							});
-							assert.equal(result.timedOut, true);
-							id = [...sessions.keys()].at(-1)!;
-						} else {
+						{
 							const child = await hosted.create(launch());
 							id = child.sessionId!;
 							if (ending === "cancel") {
@@ -1144,6 +1154,8 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 						await waitFor(() => readWebChildLedger(id)?.lastTurn?.outcome === "completed");
 						assert.equal(readWebChildLedger(id)?.lastTurn?.outcome, "completed");
 						assert.equal(webChildChannel(id).pending.length, 0);
+						// A launch is done at the claim and does not wait for the answer of the daemon, so the error may come after it.
+						await waitFor(() => deliveryOrder.get(id)?.length === 2);
 						assert.deepEqual(deliveryOrder.get(id), order === "before-claim" ? ["error", "claim"] : ["claim", "error"]);
 						promptFailureOrder = undefined;
 						await child.prompt(`next after accepted ${source} ${order}`);
@@ -1184,20 +1196,23 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 			}
 		});
 		for (const phase of ["early", "later", "before", "transport"]) {
-			for (const ending of ["timeout", "cancel", "dispose"]) {
+			// Once the companion claimed the request (later, before) the call that stops waiting leaves it to the child.
+			for (const ending of phase === "early" || phase === "transport" ? ["signal", "cancel", "dispose"] : ["cancel", "dispose"]) {
 				await t.test(`${phase} delayed input remains cancelled after ${ending}`, async () => {
 					const text = `CALL_READ delayed ${phase} ${ending}`;
 					let release!: () => void;
 					const gate = { phase, entered: false, wait: new Promise<void>((resolve) => { release = resolve; }), release: () => release() };
 					gates.set(text, gate);
 					let id: string;
-					if (ending === "timeout") {
+					if (ending === "signal") {
+						// The call that waits is stopped before the child accepted the task: the launch is cancelled.
 						const input = launch();
+						const stop = AbortSignal.timeout(400);
 						const result = await runSync(root, makeAgentConfigs(["worker"]), "worker", text, {
-							runId: text, waitToolEnabled: false, timeoutMs: 400,
+							runId: text, waitToolEnabled: false, signal: stop, parentSignal: stop,
 							sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
 						});
-						assert.equal(result.timedOut, true);
+						assert.equal(result.exitCode, 1);
 						id = [...sessions.keys()].at(-1)!;
 					} else {
 						const child = await hosted.create(launch());
@@ -1344,36 +1359,6 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				});
 			}
 		}
-		await t.test("timeout hard finish warns about unconfirmed abort and persists late failure", async () => {
-			const input = launch();
-			let finishAbort!: () => void;
-			abortGate = new Promise<void>((resolve) => { finishAbort = resolve; });
-			abortFailure = true;
-			let id: string | undefined;
-			try {
-				const result = await runSync(root, makeAgentConfigs(["worker"]), "worker", "HOLD#lateabort", {
-					runId: "late-abort", waitToolEnabled: false, timeoutMs: 500,
-					sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
-				});
-				id = [...sessions.keys()].at(-1)!;
-				assert.equal(result.timedOut, true);
-				assert.match(result.error!, /cancellation is not confirmed/);
-				assert.match(result.finalOutput!, /child may still be running/);
-				assert.equal(readWebChildLedger(id)?.state, "running");
-				finishAbort();
-				await waitFor(() => /fixture abort failed/.test(readWebChildLedger(id!)?.error ?? ""));
-				const status = await runWebSlashCommand({} as never, {}, `status ${id}`, ctx);
-				assert.match(status, /cancellation failed.*fixture abort failed/);
-			} finally {
-				finishAbort();
-				abortGate = undefined;
-				abortFailure = false;
-				fs.writeFileSync(`${audit}.release-lateabort`, "");
-				await waitFor(() => dropped.has("HOLD#lateabort"));
-			}
-			await waitFor(() => readWebChildLedger(id!)?.lastTurn?.outcome === "completed");
-			assert.equal(readWebChildLedger(id!)?.lastTurn?.outcome, "completed");
-		});
 		await t.test("failed HTTP abort is an error, not an aborted claim", async () => {
 			const child = await hosted.create(launch());
 			const pending = child.prompt("HOLD#failedabort");
@@ -1410,15 +1395,15 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 			await waitFor(() => dropped.has("HOLD#continuationabort"));
 			await waitFor(() => readWebChildLedger(child.sessionId!)?.lastTurn?.outcome === "completed");
 		});
-		await t.test("runSync timeout reports a failed cancellation, not an aborted ledger", async () => {
+		await t.test("the timer of a workflowScript that aborts its step reports a failed cancellation, not an aborted ledger", async () => {
 			const input = launch();
 			abortFailure = true;
 			try {
 				const result = await runSync(root, makeAgentConfigs(["worker"]), "worker", "HOLD#timeoutabort", {
-					runId: "failed-timeout-abort", waitToolEnabled: false, timeoutMs: 500,
+					runId: "failed-timeout-abort", waitToolEnabled: false, signal: AbortSignal.timeout(500), parentSignal: new AbortController().signal,
 					sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
 				});
-				assert.equal(result.timedOut, true);
+				assert.equal(result.exitCode, 1);
 				assert.match(result.error!, /cancellation failed/);
 				const id = [...sessions.keys()].at(-1)!;
 				assert.notEqual(readWebChildLedger(id)?.lastTurn?.outcome, "aborted");
@@ -1429,20 +1414,11 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 			await waitFor(() => dropped.has("HOLD#timeoutabort"));
 		});
 		for (const source of ["discard", "handled", "undelivered"]) {
-			for (const end of ["timeout", "cancel", "dispose"]) {
+			for (const end of ["cancel", "dispose"]) {
 				await t.test(`${source} input releases its claim after ${end}`, async () => {
 					const text = `${source} ${end}`;
 					let id: string;
-					if (end === "timeout") {
-						const input = launch();
-						const result = await runSync(root, makeAgentConfigs(["worker"]), "worker", text, {
-							runId: text, waitToolEnabled: false, timeoutMs: 700,
-							sessionFile: input.storage.sessionFile, childSessionFactory: hosted,
-						});
-						assert.equal(result.timedOut, true);
-						assert.match(result.error!, /timed out/);
-						id = [...sessions.keys()].at(-1)!;
-					} else {
+					{
 						const child = await hosted.create(launch());
 						id = child.sessionId!;
 						if (end === "cancel") {
@@ -1491,7 +1467,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 			await waitFor(() => readWebChildLedger(id)?.lastTurn?.outcome === "completed");
 			assert.equal(readWebChildLedger(id)?.mode, "async");
 		});
-		await t.test("a foreground child with an output file and acceptance is finished by its parent alone", async () => {
+		await t.test("a waiting child with an output file and acceptance is finished by its companion alone", async () => {
 			const output = path.join(root, "sync-output.md");
 			const counter = path.join(root, "sync-gate.txt");
 			const writes: unknown[] = [];
@@ -1508,10 +1484,12 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				});
 				assert.equal(result.exitCode, 0, result.error);
 				assert.equal(fs.readFileSync(output, "utf8").includes("foreground output ACCEPTREPORT"), true);
-				assert.equal(writes.length, 1, "the output file is written once, by the parent");
-				assert.equal(fs.readFileSync(counter, "utf8").trim().split("\n").length, 1, "acceptance ran once, in the parent");
+				assert.equal(writes.length, 1, "the output file is written once, by the companion");
+				assert.equal(fs.readFileSync(counter, "utf8").trim().split("\n").length, 1, "acceptance ran once, in the companion");
+				assert.equal(result.savedOutputPath, output);
+				assert.equal(result.acceptance?.status, "verified", "the parent applies the acceptance the companion judged");
 				const entries = fs.readFileSync(result.sessionFile!, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { customType?: string });
-				assert.equal(entries.filter((entry) => entry.customType === "pi-web.subsession.report").length, 0, "a foreground child writes no report");
+				assert.equal(entries.filter((entry) => entry.customType === "pi-web.subsession.report").length, 1, "every child reports its work, a waiting one included");
 			} finally {
 				fsDefault.writeFileSync = original;
 				syncBuiltinESMExports();

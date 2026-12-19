@@ -15,9 +15,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { it } from "node:test";
+import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createDefaultChildSessionFactory } from "../../src/runs/shared/child-session.ts";
 import { resolveEffectiveAcceptance } from "../../src/runs/shared/acceptance.ts";
+import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR } from "../../src/runs/shared/structured-output.ts";
+import { resolveSingleOutputClaimPath } from "../../src/runs/shared/single-output.ts";
 import { registerWebChildCompanion } from "../../src/web/companion.ts";
 import {
 	allocateWebChildSessionFile,
@@ -239,7 +242,7 @@ it("carries a request through a compaction into its continuation turn and closes
 				await until("the request to close", () => outcomes.has("unstored"));
 				const entries = fs.readFileSync(allocation.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { customType?: string; data?: { text?: string } });
 				const last = entries.filter((entry) => entry.customType === "pi-web.subsession.report").at(-1)!;
-				assert.match(last.data?.text ?? "", /Acceptance: not checked \(acceptance could not be stored for an asynchronous PI WEB run\)$/);
+				assert.match(last.data?.text ?? "", /Acceptance: not checked \(acceptance could not be stored for a PI WEB run\)$/);
 			} finally { await child.dispose(); }
 		});
 		await t.test("a later request is judged by the answer of its own turn, not by an earlier turn's acceptance report", async () => {
@@ -490,6 +493,257 @@ it("carries a request through a compaction into its continuation turn and closes
 				assert.equal(outcomes.get("expired"), "failed");
 				assert.equal(readWebChildLedger(allocation.sessionId)?.lastTurn?.error, timeoutMessage(1000));
 			} finally { await child.dispose(); }
+		});
+		const heldTools = new Map<string, () => void>();
+		/** Tools that hold their call until the test releases it; one kind ends on abort, the other ignores it. */
+		const holdTools = (names: string[], ignoresAbort = false): Hook => ({ name: "hold-tools", factory: (pi) => {
+			for (const name of names) {
+				pi.registerTool({
+					name, label: name, description: "Hold until released",
+					parameters: Type.Object({ key: Type.String(), terminate: Type.Boolean() }),
+					async execute(_id, params, signal) {
+						await new Promise<void>((resolve) => {
+							heldTools.set(params.key, resolve);
+							if (!ignoresAbort) {
+								if (signal?.aborted) resolve();
+								else signal?.addEventListener("abort", () => resolve(), { once: true });
+							}
+						});
+						return { content: [{ type: "text", text: "tool finished" }], details: {}, terminate: false };
+					},
+				});
+			}
+		} });
+		const closeError = (events: WebChildEvent[], id: string) => events.find((event) => event.type === "pi_subagents_turn_settled" && (event.requestIds as string[]).includes(id))?.error;
+		await t.test("the result of the request that carries the task is frozen when it closes and later requests never change it", async () => {
+			const allocation = prepare({ launchRequestId: "launch" });
+			const child = await open(allocation.sessionFile);
+			try {
+				const first = await run(child, allocation.sessionId, "launch", "Task: the task");
+				await until("the launch request to close", () => first.outcomes.has("launch"));
+				const frozen = readWebChildLedger(allocation.sessionId)?.launchResult;
+				assert.equal(frozen?.requestId, "launch");
+				assert.equal(frozen?.outcome, "completed");
+				assert.match(String(frozen?.finalOutput), /WORKER_DONE for .*the task/);
+				const second = await run(child, allocation.sessionId, "follow-up", "Task: a follow-up");
+				await until("the follow-up to close", () => second.outcomes.has("follow-up"));
+				assert.deepEqual(readWebChildLedger(allocation.sessionId)?.launchResult, frozen, "the follow-up leaves the result of the launch alone");
+				assert.equal(readWebChildLedger(allocation.sessionId)?.lastTurn?.requestIds[0], "follow-up", "while lastTurn is that of the latest request");
+			} finally { await child.dispose(); }
+		});
+		await t.test("the result carries structured output of its request, fails a request without the call and keeps the acceptance report out of a mode that has none", async () => {
+			const allocation = prepare({ launchRequestId: "structured" }, { tools: ["structured_output"], structured: true });
+			const child = await open(allocation.sessionFile);
+			try {
+				const { outcomes } = await run(child, allocation.sessionId, "structured", "STRUCTURED Task: answer with the tool");
+				await until("the request to close", () => outcomes.has("structured"));
+				const result = readWebChildLedger(allocation.sessionId)?.launchResult;
+				assert.equal(result?.outcome, "completed");
+				assert.deepEqual(result?.structuredOutput?.value, { answer: 42 });
+				assert.equal(result?.structuredOutputError, undefined);
+			} finally { await child.dispose(); }
+			const missing = prepare({ launchRequestId: "no-call" }, { tools: ["structured_output"], structured: true });
+			const bare = await open(missing.sessionFile);
+			try {
+				const { events, outcomes } = await run(bare, missing.sessionId, "no-call", "Task: answer without the tool");
+				await until("the request to close", () => outcomes.has("no-call"));
+				assert.equal(outcomes.get("no-call"), "failed");
+				assert.equal(closeError(events, "no-call"), MISSING_STRUCTURED_OUTPUT_CALL_ERROR);
+				const result = readWebChildLedger(missing.sessionId)?.launchResult;
+				assert.equal(result?.outcome, "failed");
+				assert.equal(result?.structuredOutputError, MISSING_STRUCTURED_OUTPUT_CALL_ERROR);
+				const reported = reportTexts(missing.sessionFile).at(-1) ?? "";
+				assert.ok(reported.includes(`web-worker failed – ${MISSING_STRUCTURED_OUTPUT_CALL_ERROR}\n`), "the report names the outcome and the reason of the result");
+				assert.match(reported, /\nAcceptance: skipped – the turn failed$/);
+				assert.equal(readWebChildLedger(missing.sessionId)?.lastTurn?.outcome, "failed");
+			} finally { await bare.dispose(); }
+		});
+		await t.test("a run timeout that lands after the report of a missing structured output was written restates the report with the reason of the result", async () => {
+			const allocation = prepare({ launchRequestId: "no-call-late", timeoutMs: 1500, deadlineAt: Date.now() + 1500 }, { tools: ["structured_output"], structured: true });
+			const child = await open(allocation.sessionFile, { late: [{ name: "slow-agent-end", factory: (pi) => {
+				pi.on("agent_end", async () => { await new Promise((resolve) => setTimeout(resolve, 3000)); });
+			} }] });
+			try {
+				const { outcomes } = await run(child, allocation.sessionId, "no-call-late", "Task: answer without the tool");
+				await until("the request to close", () => outcomes.has("no-call-late"), 20000);
+				assert.equal(outcomes.get("no-call-late"), "failed");
+				const ledger = readWebChildLedger(allocation.sessionId);
+				assert.equal(ledger?.launchResult?.error, timeoutMessage(1500));
+				assert.equal(ledger?.lastTurn?.error, timeoutMessage(1500));
+				const reports = reportTexts(allocation.sessionFile);
+				assert.ok(reports[0]!.includes(`web-worker failed – ${MISSING_STRUCTURED_OUTPUT_CALL_ERROR}\n`), "the run reported the missing call before the deadline");
+				assert.ok(reports.at(-1)!.startsWith(`pi-subagents run native-compaction: web-worker failed – ${timeoutMessage(1500)}\n`), "the last report names the reason of the result");
+				assert.match(reports.at(-1)!, /Acceptance: skipped – the turn failed$/);
+			} finally { await child.dispose(); }
+		});
+		await t.test("the output path claim of a step reaches the companion and a changed path fails the request, an acceptance without a report included", async () => {
+			const outputPath = path.join(root, "claimed-output.md");
+			const allocation = prepare({ launchRequestId: "claimed", outputPath, outputClaimPath: path.join(root, "another-path.md") });
+			const child = await open(allocation.sessionFile);
+			try {
+				const { events, outcomes } = await run(child, allocation.sessionId, "claimed", "Task: write the output");
+				await until("the request to close", () => outcomes.has("claimed"));
+				assert.equal(outcomes.get("claimed"), "failed");
+				assert.equal(closeError(events, "claimed"), "Output path changed after it was claimed.");
+				assert.equal(readWebChildLedger(allocation.sessionId)?.launchResult?.outputFatal, true);
+				assert.equal(fs.existsSync(outputPath), false, "nothing is written to a path that is no longer the claimed one");
+				const reported = reportTexts(allocation.sessionFile).at(-1) ?? "";
+				assert.match(reported, /web-worker failed – Output path changed after it was claimed\.\n/, "the report names the outcome and the reason of the result");
+				assert.match(reported, /\nAcceptance: skipped – the turn failed$/);
+			} finally { await child.dispose(); }
+			const honest = prepare({ launchRequestId: "kept", outputPath, outputClaimPath: resolveSingleOutputClaimPath(outputPath) });
+			const keeper = await open(honest.sessionFile);
+			try {
+				const { outcomes } = await run(keeper, honest.sessionId, "kept", "Task: write the output");
+				await until("the request to close", () => outcomes.has("kept"));
+				assert.equal(outcomes.get("kept"), "completed");
+				assert.equal(readWebChildLedger(honest.sessionId)?.launchResult?.savedOutputPath, outputPath);
+				assert.match(fs.readFileSync(outputPath, "utf8"), /WORKER_DONE/);
+			} finally { await keeper.dispose(); }
+			for (const optionalReport of [false, true]) {
+				const contract = prepare({ launchRequestId: "optional", acceptance: resolveEffectiveAcceptance({ explicit: { level: "verified", verify: [{ id: "gate", command: "true" }] }, agentName: "web-worker", task: "task", ...(optionalReport ? { agentContract: { version: 1 } } : {}) }), acceptanceReportOptional: optionalReport });
+				const reporting = await open(contract.sessionFile);
+				try {
+					const { outcomes } = await run(reporting, contract.sessionId, "optional", "Task: no report");
+					await until("the request to close", () => outcomes.has("optional"));
+					const judged = readWebChildLedger(contract.sessionId)?.launchResult?.acceptance as { status?: string } | undefined;
+					assert.ok(judged, "the acceptance was judged by the companion");
+					assert.equal(judged?.status === "rejected", !optionalReport, optionalReport ? "an agent contract does not require the report" : "the report is required otherwise");
+				} finally { await reporting.dispose(); }
+			}
+		});
+		await t.test("an empty answer is saved for the launch request as runSync saves it, and a later empty answer never replaces the file; the claim of its path holds for both", async () => {
+			const launched = path.join(root, "empty-launch-output.md");
+			const launch = prepare({ launchRequestId: "empty-launch", outputPath: launched });
+			const launchChild = await open(launch.sessionFile);
+			try {
+				const { outcomes } = await run(launchChild, launch.sessionId, "empty-launch", "EMPTYANSWER Task: answer with nothing");
+				await until("the launch request to close", () => outcomes.has("empty-launch"));
+				assert.equal(outcomes.get("empty-launch"), "completed");
+				assert.ok(fs.existsSync(launched), "the empty answer of the launch is written to its output file");
+				assert.equal(fs.readFileSync(launched, "utf8"), "");
+				const saved = readWebChildLedger(launch.sessionId)?.launchResult;
+				assert.equal(saved?.savedOutputPath, launched);
+				assert.equal(saved?.finalOutput, "");
+				assert.equal(saved?.outputSaveError, undefined);
+			} finally { await launchChild.dispose(); }
+			const claimDir = path.join(root, "empty-claim-dir");
+			fs.mkdirSync(claimDir);
+			const kept = path.join(claimDir, "kept-output.md");
+			const keeper = prepare({ launchRequestId: "kept-launch", outputPath: kept, outputClaimPath: resolveSingleOutputClaimPath(kept) });
+			const keptChild = await open(keeper.sessionFile);
+			try {
+				const first = await run(keptChild, keeper.sessionId, "kept-launch", "Task: write the answer");
+				await until("the launch request to close", () => first.outcomes.has("kept-launch"));
+				const written = fs.readFileSync(kept, "utf8");
+				assert.match(written, /WORKER_DONE for Task: write the answer/);
+				const later = await run(keptChild, keeper.sessionId, "kept-follow-up", "EMPTYANSWER plain follow-up");
+				await until("the follow-up to close", () => later.outcomes.has("kept-follow-up"));
+				assert.equal(fs.readFileSync(kept, "utf8"), written, "an empty answer of a later request keeps the file");
+				const moved = path.join(root, "empty-claim-moved");
+				fs.renameSync(claimDir, moved);
+				fs.mkdirSync(path.join(root, "empty-claim-elsewhere"));
+				fs.symlinkSync(path.join(root, "empty-claim-elsewhere"), claimDir);
+				const retargeted = await run(keptChild, keeper.sessionId, "retargeted-follow-up", "EMPTYANSWER follow-up after the path moved");
+				await until("the retargeted follow-up to close", () => retargeted.outcomes.has("retargeted-follow-up"));
+				assert.match(reportTexts(keeper.sessionFile).at(-1) ?? "", /Output: .*kept-output\.md \(not saved: Output path changed after it was claimed\.\)/);
+				assert.equal(fs.existsSync(path.join(root, "empty-claim-elsewhere", "kept-output.md")), false, "nothing is written to a path that is no longer the claimed one");
+				assert.equal(fs.readFileSync(path.join(moved, "kept-output.md"), "utf8"), written);
+			} finally { await keptChild.dispose(); }
+			const unclaimed = path.join(root, "empty-unclaimed-output.md");
+			const claimless = prepare({ launchRequestId: "empty-unclaimed", outputPath: unclaimed, outputClaimPath: path.join(root, "another-empty-path.md") });
+			const claimlessChild = await open(claimless.sessionFile);
+			try {
+				const { events, outcomes } = await run(claimlessChild, claimless.sessionId, "empty-unclaimed", "EMPTYANSWER Task: answer with nothing");
+				await until("the request to close", () => outcomes.has("empty-unclaimed"));
+				assert.equal(outcomes.get("empty-unclaimed"), "failed");
+				assert.equal(closeError(events, "empty-unclaimed"), "Output path changed after it was claimed.");
+				assert.match(reportTexts(claimless.sessionFile).at(-1) ?? "", /web-worker failed – Output path changed after it was claimed\.\n/);
+				assert.equal(fs.existsSync(unclaimed), false, "nothing is written to a path that is no longer the claimed one");
+			} finally { await claimlessChild.dispose(); }
+		});
+		await t.test("toolTimeoutMs aborts a turn of the launch request and of a later request with the tool's own reason, and exempts contact_supervisor", async () => {
+			const allocation = prepare({ launchRequestId: "tool-launch", toolTimeoutMs: 300 }, { tools: ["abort_fixture", "contact_supervisor"] });
+			const child = await open(allocation.sessionFile, { early: [holdTools(["abort_fixture", "contact_supervisor"])] });
+			try {
+				const first = await run(child, allocation.sessionId, "tool-launch", "HELD_TOOL#t1 Task: hold a tool");
+				await until("the launch request to close", () => first.outcomes.has("tool-launch"));
+				assert.equal(first.outcomes.get("tool-launch"), "failed");
+				assert.equal(closeError(first.events, "tool-launch"), "Tool 'abort_fixture' exceeded its timeout of 300ms.");
+				assert.equal(readWebChildLedger(allocation.sessionId)?.launchResult?.error, "Tool 'abort_fixture' exceeded its timeout of 300ms.");
+				const second = await run(child, allocation.sessionId, "tool-later", "HELD_TOOL#t2 Task: hold a tool in a later request");
+				await until("the later request to close", () => second.outcomes.has("tool-later"));
+				assert.equal(closeError(second.events, "tool-later"), "Tool 'abort_fixture' exceeded its timeout of 300ms.", "a request of a later turn is limited as well");
+				const exempt = watch(allocation.sessionId);
+				addWebChildPendingRequest(allocation.sessionId, { id: "exempt", text: webChildRequestText("exempt", "HELD_TOOL#t3 HELD_AS#contact_supervisor Task: wait for a person") });
+				const waiting = child.prompt(webChildRequestText("exempt", "HELD_TOOL#t3 HELD_AS#contact_supervisor Task: wait for a person"));
+				await new Promise((resolve) => setTimeout(resolve, 1200));
+				assert.equal(exempt.outcomes.has("exempt"), false, "a tool that waits for a person is not limited");
+				heldTools.get("t3")?.();
+				await waiting;
+				await until("the exempt request to close", () => exempt.outcomes.has("exempt"));
+				assert.equal(exempt.outcomes.get("exempt"), "completed");
+			} finally { await child.dispose(); }
+		});
+		await t.test("a tool limit is not armed beyond what is left of the run timeout of the launch request", async () => {
+			const allocation = prepare({ launchRequestId: "bounded", timeoutMs: 700, deadlineAt: Date.now() + 700, toolTimeoutMs: 5000 }, { tools: ["abort_fixture"] });
+			const child = await open(allocation.sessionFile, { early: [holdTools(["abort_fixture"])] });
+			try {
+				const { events, outcomes } = await run(child, allocation.sessionId, "bounded", "HELD_TOOL#b1 Task: hold a tool");
+				await until("the request to close", () => outcomes.has("bounded"));
+				assert.equal(closeError(events, "bounded"), timeoutMessage(700), "the run timeout ends it, not a tool limit that is longer");
+			} finally { await child.dispose(); }
+		});
+		await t.test("a turn aborted for a timeout that ignores the abort is closed after 4 s and its late settlement closes nothing again", async () => {
+			const allocation = prepare({ launchRequestId: "stuck", toolTimeoutMs: 300 }, { tools: ["abort_fixture"] });
+			const child = await open(allocation.sessionFile, { early: [holdTools(["abort_fixture"], true)] });
+			try {
+				const started = Date.now();
+				const { events, outcomes } = watch(allocation.sessionId);
+				addWebChildPendingRequest(allocation.sessionId, { id: "stuck", text: webChildRequestText("stuck", "HELD_TOOL#s1 Task: hold a tool that ignores the abort") });
+				const running = child.prompt(webChildRequestText("stuck", "HELD_TOOL#s1 Task: hold a tool that ignores the abort"));
+				running.catch(() => undefined);
+				await until("the request to close", () => outcomes.has("stuck"), 20000);
+				assert.ok(Date.now() - started >= 4000, "the grace period of the abort was observed");
+				assert.equal(closeError(events, "stuck"), "Tool 'abort_fixture' exceeded its timeout of 300ms.");
+				assert.match(reportTexts(allocation.sessionFile).at(-1) ?? "", /web-worker failed – Tool 'abort_fixture' exceeded its timeout of 300ms\.\n/);
+				assert.equal(readWebChildLedger(allocation.sessionId)?.launchResult?.outcome, "failed");
+				heldTools.get("s1")?.();
+				await running;
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				assert.equal(events.filter((event) => event.type === "pi_subagents_turn_settled").length, 1, "the late settlement closes nothing a second time");
+			} finally { heldTools.get("s1")?.(); await child.dispose(); }
+		});
+		const handoffs = (events: WebChildEvent[]) => events.filter((event) => event.type === "message_start" && (event as { message?: { role?: string } }).message?.role === "user" && JSON.stringify((event as { message?: unknown }).message).includes("Deadline checkpoint from the runner"));
+		await t.test("the child is asked for a handoff before the deadline of its launch request, and not when less than a second is left by then", async () => {
+			const allocation = prepare({ launchRequestId: "checkpoint", timeoutMs: 4000, deadlineAt: Date.now() + 4000, checkpointBeforeDeadlineMs: 2500 }, { tools: ["abort_fixture"] });
+			const child = await open(allocation.sessionFile, { early: [holdTools(["abort_fixture"])] });
+			try {
+				const seen = watch(allocation.sessionId);
+				addWebChildPendingRequest(allocation.sessionId, { id: "checkpoint", text: webChildRequestText("checkpoint", "HELD_TOOL#c1 Task: hold a tool") });
+				const running = child.prompt(webChildRequestText("checkpoint", "HELD_TOOL#c1 Task: hold a tool"));
+				await until("the tool to start", () => seen.events.some((event) => event.type === "tool_execution_start"));
+				await new Promise((resolve) => setTimeout(resolve, 1800));
+				heldTools.get("c1")?.();
+				await running;
+				await until("the request to close", () => seen.outcomes.has("checkpoint"));
+				const delivered = handoffs(seen.events);
+				assert.equal(delivered.length, 1, JSON.stringify(delivered));
+				assert.match(JSON.stringify(delivered[0]), /this run is killed in about [23] seconds\. Finish the current tool call only, then stop and reply with a handoff: changed files, build\/test state, remaining work, and commit\/PR state\. Do not start new work\./);
+				assert.equal(seen.outcomes.get("checkpoint"), "completed", "the steer shares the outcome of the turn and claims nothing");
+			} finally { heldTools.get("c1")?.(); await child.dispose(); }
+			const soon = prepare({ launchRequestId: "late-checkpoint", timeoutMs: 3000, deadlineAt: Date.now() + 3000, checkpointBeforeDeadlineMs: 2500 }, { tools: ["abort_fixture"] });
+			const later = await open(soon.sessionFile, { early: [holdTools(["abort_fixture"])] });
+			try {
+				const seen = watch(soon.sessionId);
+				addWebChildPendingRequest(soon.sessionId, { id: "late-checkpoint", text: webChildRequestText("late-checkpoint", "HELD_TOOL#c2 Task: hold a tool") });
+				const running = later.prompt(webChildRequestText("late-checkpoint", "HELD_TOOL#c2 Task: hold a tool"));
+				await new Promise((resolve) => setTimeout(resolve, 1500));
+				heldTools.get("c2")?.();
+				await running;
+				await until("the request to close", () => seen.outcomes.has("late-checkpoint"));
+				assert.deepEqual(handoffs(seen.events), [], "500 ms of lead is not enough for a checkpoint");
+			} finally { heldTools.get("c2")?.(); await later.dispose(); }
 		});
 	} finally {
 		await factory.dispose();

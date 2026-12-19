@@ -107,9 +107,14 @@ import {
 } from "../../watchdog/child-status.ts";
 import { buildInProcessChildLaunch, createReportedChildSessionInput } from "../shared/child-launch.ts";
 import { childSessionFactory, childSessionHasQueuedMessages, projectChildSessionEventForJson, type ChildSession, type ChildSessionEvent } from "../shared/child-session.ts";
-import type { WebAsyncStarted, WebChildSessionFactory } from "../../web/child-session-factory.ts";
+import type { WebAsyncStarted, WebChildSession, WebChildSessionFactory } from "../../web/child-session-factory.ts";
+import type { WebChildRequestResult } from "../../web/policy.ts";
 
 const artifactOutputByResult = new WeakMap<SingleResult, string>();
+/** The acceptance a PI WEB child's companion judged for the request that carried the task. */
+const webAcceptanceByResult = new WeakMap<SingleResult, AcceptanceLedger>();
+/** Results of PI WEB children whose companion froze the result of the request that carried the task. */
+const webLaunchResults = new WeakSet<SingleResult>();
 const acceptanceOutputByResult = new WeakMap<SingleResult, string>();
 
 function emptyUsage(): Usage {
@@ -609,7 +614,14 @@ async function runSingleAttempt(
 		return result;
 	}
 	const childSessions = options.childSessionFactory ?? childSessionFactory();
-	let cancellationWarning: string | undefined;
+	// A PI WEB child works as a session of the daemon: its timeouts, output, structured
+	// output and acceptance belong to its companion, and this run only waits for the result.
+	const awaitedFactory = typeof (childSessions as Partial<WebChildSessionFactory>).startAwaited === "function"
+		? childSessions as WebChildSessionFactory
+		: undefined;
+	let awaitedSession: WebChildSession | undefined;
+	let awaitedLaunch: WebChildRequestResult | undefined;
+	let awaitedAnswered = false;
 	const exitCode = await new Promise<number>((resolve) => {
 		const jsonlWriter = createJsonlWriter(shared.jsonlPath, { pause() {}, resume() {} });
 		let session: ChildSession | undefined;
@@ -634,14 +646,9 @@ async function runSingleAttempt(
 				timeoutHardFinishTimer = undefined;
 			}
 		};
-		let cancellationPending = false;
 		const abortChild = (): void => {
 			if (!session || sessionSettled || lifecycleFinished) return;
-			cancellationPending = session.abortRequiresConfirmation === true;
-			void session.abort().then(() => {
-				cancellationPending = false;
-			}, (error) => {
-				cancellationPending = false;
+			void session.abort().catch((error) => {
 				const message = `Subagent cancellation failed: ${error instanceof Error ? error.message : String(error)}`;
 				result.error = result.error ? `${result.error}\n${message}` : message;
 			});
@@ -727,6 +734,8 @@ async function runSingleAttempt(
 			return queuedDrainHold;
 		};
 		const startFinalDrain = () => {
+			// The companion of a PI WEB child closes the request itself; the result comes with that close.
+			if (awaitedFactory) return;
 			if (childWatchdogIsActive(childWatchdogState)) {
 				armWatchdogTail();
 				return;
@@ -1233,7 +1242,7 @@ async function runSingleAttempt(
 			activityTimer.unref?.();
 		}
 
-		if (attemptTimeout) {
+		if (attemptTimeout && !awaitedFactory) {
 			timeoutTimer = setTimeout(() => {
 				if (sessionSettled || lifecycleFinished || interruptedByControl) return;
 				result.timedOut = true;
@@ -1247,10 +1256,6 @@ async function runSingleAttempt(
 				abortChild();
 				timeoutHardFinishTimer = setTimeout(() => {
 					if (sessionSettled || lifecycleFinished) return;
-					if (cancellationPending) {
-						cancellationWarning = "PI WEB child cancellation is not confirmed; the child may still be running. Check /subagents-web status for the eventual cancellation error.";
-						result.error = `${result.error}\n${cancellationWarning}`;
-					}
 					settle(undefined, true);
 				}, 4000);
 				timeoutHardFinishTimer.unref?.();
@@ -1305,6 +1310,7 @@ async function runSingleAttempt(
 			toolTimeoutHardFinishTimer.unref?.();
 		};
 		const armToolTimeout = (event: { toolCallId?: unknown; toolName: string }): void => {
+			if (awaitedFactory) return;
 			const timeoutForTool = effectiveToolTimeoutMs(event.toolName, options.toolTimeoutMs);
 			if (timeoutForTool === undefined) return;
 			const elapsed = Date.now() - startTime;
@@ -1321,6 +1327,32 @@ async function runSingleAttempt(
 			const keys = activeToolTimeoutKeysByName.get(toolName) ?? [];
 			keys.push(key);
 			activeToolTimeoutKeysByName.set(toolName, keys);
+		};
+
+		/** The outcome the child's companion recorded for the request that carried the task. */
+		const applyAwaitedOutcome = (): void => {
+			const launched = awaitedLaunch;
+			if (launched === undefined) {
+				result.error ??= "The child did not record the result of its request.";
+				return;
+			}
+			if (launched.outcome === "aborted") {
+				result.error ??= STOPPED_BEFORE_COMPLETION_ERROR;
+				return;
+			}
+			if (launched.outcome !== "failed") return;
+			const reason = launched.error ?? "The child turn failed.";
+			const timedOut = reason === attemptTimeout?.message || /^Tool '.*' exceeded its timeout of \d+ms\.$/.test(reason);
+			// Output and structured output failures are reported by their own checks below, unless a timeout closed the request.
+			if (!timedOut && (launched.structuredOutputError !== undefined || launched.outputFatal === true)) return;
+			if (timedOut) {
+				result.timedOut = true;
+				result.finalOutput = reason;
+				progress.status = "failed";
+				progress.durationMs = Date.now() - startTime;
+			}
+			result.error = reason;
+			progress.error = reason;
 		};
 
 		/** The child run ended (or was forced to end); fold in the captures and finish. */
@@ -1367,6 +1399,21 @@ async function runSingleAttempt(
 			const kill = () => {
 				if (sessionSettled || lifecycleFinished) return;
 				abortedBySignal = true;
+				if (awaitedFactory) {
+					// Stop in the parent's chat reaches the child through PI WEB and closing the parent
+					// leaves it running; only a timer of the script that owns this step aborts it here.
+					if (options.parentSignal !== undefined && options.parentSignal.aborted !== true && session) {
+						session.abort().then(() => undefined, (error) => {
+							const message = `Subagent cancellation failed: ${error instanceof Error ? error.message : String(error)}`;
+							result.error = result.error ? `${result.error}\n${message}` : message;
+						}).finally(() => {
+							settle(undefined);
+						});
+						return;
+					}
+					settle(undefined);
+					return;
+				}
 				abortChild();
 				const hardTimer = setTimeout(() => {
 					if (sessionSettled || lifecycleFinished) return;
@@ -1420,8 +1467,12 @@ async function runSingleAttempt(
 
 		void (async () => {
 			try {
+				if (awaitedFactory && lifecycleFinished) return;
 				const input = createReportedChildSessionInput(launch, shared.transcriptWriter);
-				const created = await childSessions.create(input);
+				const created = awaitedFactory
+					? await awaitedFactory.startAwaited(input, { report: options.webAsyncReport ?? {}, ...(options.signal ? { signal: options.signal } : {}) })
+					: await childSessions.create(input);
+				if (awaitedFactory) awaitedSession = created as WebChildSession;
 				if (lifecycleFinished) {
 					void created.dispose();
 					return;
@@ -1444,13 +1495,48 @@ async function runSingleAttempt(
 				}
 				options.onChildSession?.({ steer: (text) => created.steer(text), followUp: (text) => created.followUp(text) });
 				await created.prompt(`Task: ${task}`);
+				if (awaitedFactory) {
+					awaitedAnswered = true;
+					awaitedLaunch = awaitedSession?.awaited?.launchResult();
+					applyAwaitedOutcome();
+				}
 				settle(undefined);
 			} catch (error) {
+				// The end of the wait by the signal is settled by the handler of that signal.
+				if (awaitedFactory && abortedBySignal) return;
+				// A request that closed as failed rejects its prompt, and the companion froze its result first.
+				const closed = awaitedSession?.awaited?.launchResult();
+				if (closed !== undefined && !lifecycleFinished) {
+					awaitedAnswered = true;
+					awaitedLaunch = closed;
+					applyAwaitedOutcome();
+					settle(undefined);
+					return;
+				}
+				// The run limit ended the launch before the child accepted its task.
+				const endedByLimit = awaitedFactory && attemptTimeout && error instanceof Error && error.message === attemptTimeout.message;
+				if (endedByLimit) {
+					result.timedOut = true;
+					result.finalOutput = attemptTimeout.message;
+					progress.status = "failed";
+					progress.durationMs = Date.now() - startTime;
+				}
+				// A wait that failed with the request still open leaves the child to wake the parent; the limit
+				// already returned its result to this call, and the factory marked it so.
+				if (awaitedSession && !abortedBySignal && !lifecycleFinished && !endedByLimit) awaitedSession.awaited?.released();
 				settle(error ?? new Error("Child session failed."));
 			}
 		})();
 	});
 	result.exitCode = exitCode;
+	if (awaitedLaunch !== undefined) webLaunchResults.add(result);
+	if (awaitedLaunch?.acceptance !== undefined) webAcceptanceByResult.set(result, awaitedLaunch.acceptance as AcceptanceLedger);
+	// A result that reached this call: PI WEB then tells the parent about the child's period without waking it.
+	// Without a recorded result the call returned an error only, so the notice must wake the parent.
+	if (awaitedSession && awaitedAnswered && !abortedBySignal) {
+		if (awaitedLaunch === undefined) awaitedSession.awaited?.released();
+		else awaitedSession.awaited?.returned();
+	}
 	if (afterCompactionSettlement) {
 		(result as AbortRecoverySingleResult)[AFTER_COMPACTION_SETTLEMENT] = true;
 	}
@@ -1485,8 +1571,15 @@ async function runSingleAttempt(
 	if (options.structuredOutput && result.exitCode === 0 && !result.error) {
 		result.structuredOutputSchemaPath = options.structuredOutput.schemaPath;
 		result.structuredOutputPath = options.structuredOutput.outputPath;
-		const structured = capture.structuredOutput();
-		if (!structuredOutputToolInvoked || !structured.called) {
+		const structured = awaitedFactory
+			? {
+				called: awaitedLaunch?.structuredOutput !== undefined,
+				value: awaitedLaunch?.structuredOutput?.value,
+				acceptanceReportProvided: awaitedLaunch?.structuredOutput?.acceptanceReport !== undefined,
+				acceptanceReport: awaitedLaunch?.structuredOutput?.acceptanceReport,
+			}
+			: capture.structuredOutput();
+		if ((!awaitedFactory && !structuredOutputToolInvoked) || !structured.called) {
 			result.exitCode = 1;
 			result.error = MISSING_STRUCTURED_OUTPUT_CALL_ERROR;
 			result.structuredOutputFailed = true;
@@ -1495,9 +1588,11 @@ async function runSingleAttempt(
 			const acceptanceMode = options.structuredOutput.acceptanceReportPath
 				? options.structuredOutput.acceptanceReportRequired ? "required" : "optional"
 				: undefined;
-			const acceptanceReportError = acceptanceMode === "required" && !structured.acceptanceReportProvided
-				? MISSING_STRUCTURED_ACCEPTANCE_REPORT_ERROR
-				: undefined;
+			const acceptanceReportError = awaitedFactory
+				? awaitedLaunch?.structuredAcceptanceReportError
+				: acceptanceMode === "required" && !structured.acceptanceReportProvided
+					? MISSING_STRUCTURED_ACCEPTANCE_REPORT_ERROR
+					: undefined;
 			(result as SingleResult & { structuredAcceptanceReport?: unknown; structuredAcceptanceReportError?: string }).structuredAcceptanceReport = acceptanceMode ? structured.acceptanceReport : undefined;
 			(result as SingleResult & { structuredAcceptanceReport?: unknown; structuredAcceptanceReportError?: string }).structuredAcceptanceReportError = acceptanceReportError;
 			writeStructuredOutputArtifacts(options.structuredOutput, structured.value, acceptanceMode ? structured.acceptanceReport : undefined);
@@ -1555,7 +1650,7 @@ async function runSingleAttempt(
 			const outputChanged = hasSingleOutputChangedSinceSnapshot(options.outputPath, shared.outputSnapshot);
 			requiredOutputMissing = outputChanged === undefined ? undefined : !outputChanged;
 		} else if (options.structuredOutput) {
-			requiredOutputMissing = !capture.structuredOutput().called;
+			requiredOutputMissing = awaitedFactory ? awaitedLaunch?.structuredOutput === undefined : !capture.structuredOutput().called;
 		}
 		result.timeoutRecovery = buildTimeoutRecoverySummary({
 			termination: "timed-out",
@@ -1572,7 +1667,6 @@ async function runSingleAttempt(
 			? `${timeoutMessage}\n\n${result.timeoutRecovery.message}\n\nPartial output before timeout:\n${fullOutput}`
 			: `${timeoutMessage}\n\n${result.timeoutRecovery.message}`;
 	}
-	if (cancellationWarning) fullOutput = `${fullOutput}\n\n${cancellationWarning}`;
 	const completionGuardEnabled = isAgentContract(options.agentContract) ? agent.completionGuard === true : agent.completionGuard !== false;
 	const completionGuard = ((result.exitCode === 0 && !result.error) || toolAvailabilityError) && completionGuardEnabled
 		? evaluateCompletionMutationGuard({
@@ -1637,8 +1731,14 @@ async function runSingleAttempt(
 			reason: "completion_guard",
 		}));
 	}
+		if (awaitedFactory && options.outputPath && result.exitCode !== 0 && awaitedLaunch?.outputFatal === true && awaitedLaunch.outputSaveError) {
+			result.outputSaveError = awaitedLaunch.outputSaveError;
+			if (!result.error?.includes(awaitedLaunch.outputSaveError)) result.error = result.error ? `${result.error}\n${awaitedLaunch.outputSaveError}` : awaitedLaunch.outputSaveError;
+		}
 		if (options.outputPath && result.exitCode === 0) {
-			const resolvedOutput = resolveSingleOutput(options.outputPath, fullOutput, shared.outputSnapshot, options.outputClaimPath);
+			const resolvedOutput = awaitedFactory
+				? { fullOutput: awaitedLaunch?.finalOutput ?? fullOutput, savedPath: awaitedLaunch?.savedOutputPath, saveError: awaitedLaunch?.outputSaveError, fatalError: awaitedLaunch?.outputFatal === true }
+				: resolveSingleOutput(options.outputPath, fullOutput, shared.outputSnapshot, options.outputClaimPath);
 			fullOutput = stripAcceptanceReport(resolvedOutput.fullOutput);
 			result.savedOutputPath = resolvedOutput.savedPath;
 			result.outputSaveError = resolvedOutput.saveError;
@@ -1951,12 +2051,19 @@ async function runSyncCompletionInner(
 			}, options.context));
 		}
 	}
-	if (options.webAsync) {
+	const webHosted = typeof (options.childSessionFactory as Partial<WebChildSessionFactory> | undefined)?.startAwaited === "function";
+	if (webHosted) {
 		attemptOptions.webAsyncReport = {
 			...(options.outputPath ? { outputPath: options.outputPath } : {}),
 			acceptance: effectiveAcceptance,
 			...(stagedIndexBaseline !== undefined ? { stagedIndexBaseline } : {}),
 			...(options.timeoutMs !== undefined && logicalDeadline !== undefined ? { timeoutMs: options.timeoutMs, deadlineAt: logicalDeadline } : {}),
+			...(options.toolTimeoutMs !== undefined ? { toolTimeoutMs: options.toolTimeoutMs } : {}),
+			...(options.checkpointBeforeDeadlineMs !== undefined ? { checkpointBeforeDeadlineMs: options.checkpointBeforeDeadlineMs } : {}),
+			...(options.outputClaimPath ? { outputClaimPath: options.outputClaimPath } : {}),
+			...(options.outputMode ? { outputMode: options.outputMode } : {}),
+			acceptanceReportOptional: isAgentContract(options.agentContract),
+			...(options.artifactsDir ? { artifactsDir: options.artifactsDir } : {}),
 		};
 	}
 	for (let attemptIndex = 0; attemptIndex < 2; attemptIndex++) {
@@ -1983,6 +2090,8 @@ async function runSyncCompletionInner(
 		totalToolCount += attemptResult.progressSummary?.toolCount ?? 0;
 		totalDurationMs += attemptResult.progressSummary?.durationMs ?? 0;
 		if (attemptResult.exitCode === 0 && !attemptResult.error) break;
+		// The companion of a PI WEB child carries a compaction over itself, so no retry follows.
+		if (webHosted) break;
 		const recovery = planAbortRecovery({
 			messages: attemptResult.messages ?? [],
 			error: attemptResult.error,
@@ -2080,6 +2189,10 @@ async function runSyncCompletionInner(
 			result.acceptance = buildSkippedAcceptanceLedger(effectiveAcceptance, { id: "stopped", message: "Acceptance was not evaluated because the subagent was stopped." });
 		} else if (result.timedOut) {
 			result.acceptance = buildSkippedAcceptanceLedger(effectiveAcceptance, { id: "timeout", message: "Acceptance was not evaluated because the subagent timed out." });
+		} else if (webHosted) {
+			result.acceptance = webAcceptanceByResult.get(result) ?? buildSkippedAcceptanceLedger(effectiveAcceptance, webLaunchResults.has(result)
+				? { id: "web-launch-acceptance", message: "Acceptance was not evaluated because the PI WEB child recorded no acceptance for its task." }
+				: { id: "web-launch-result", message: "Acceptance was not evaluated because the PI WEB child recorded no result for its task and may still be working." });
 		} else {
 			result.acceptance = await evaluateAcceptance({
 				acceptance: effectiveAcceptance,

@@ -9,6 +9,7 @@ import { after, describe, it } from "node:test";
 import { parseWebChildModel } from "../../src/web/companion.ts";
 import {
 	PI_WEB_SESSION_FILE_CAPABILITY,
+	PI_WEB_SUBSESSION_CLAIM_CAPABILITY,
 	createPiWebDaemonForTest,
 	detectPiWebDaemon,
 	isPiWebSessiondEntrypoint,
@@ -304,8 +305,8 @@ describe("PI WEB daemon detection", () => {
 	it("accepts a daemon by the capability it announces and by the Pi version the adapter implements", async () => {
 		const dir = tempDir();
 		const socketPath = path.join(dir, "d.sock");
-		let health = { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" };
-		let capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, "x"];
+		let health = { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" };
+		let capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, "x"];
 		const server = http.createServer((request, response) => {
 			response.setHeader("content-type", "application/json");
 			if (request.url === "/health") response.end(JSON.stringify({ ok: true, version: health }));
@@ -314,12 +315,15 @@ describe("PI WEB daemon detection", () => {
 		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 		try {
 			assert.deepEqual(await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), { ...health, capabilities });
-			health = { runtimeVersion: "1.202609.0-p020.dev.100.1", piVersion: "0.85.1" };
-			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p020.dev.100.1");
+			health = { runtimeVersion: "1.202609.0-p021.dev.100.1", piVersion: "0.85.1" };
+			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p021.dev.100.1");
 			capabilities = ["x"];
 			health = { runtimeVersion: "1.202609.0-p019", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p020 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p021 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
+			health = { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p020 cannot record a claimed work period of a child \(subsessions\.claim\).*@raven428\/pi-web 1\.202609\.0-p021 or later/);
+			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
 			health = { runtimeVersion: "2.0.0", piVersion: "0.86.0" };
 			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /requires Pi 0\.85\.1/);
 		} finally {

@@ -72,13 +72,14 @@ export default function (pi: ExtensionAPI) {
 							}
 						}
 						const toolHold = /HELD_TOOL#(\w+)/.exec(lastUser)?.[1];
-						if (toolHold && results.length === 0) output.content = [call("abort_fixture", { key: toolHold, terminate: lastUser.includes("TERMINATE_TOOL") })];
+						if (toolHold && results.length === 0) output.content = [call(/HELD_AS#(\w+)/.exec(lastUser)?.[1] ?? "abort_fixture", { key: toolHold, terminate: lastUser.includes("TERMINATE_TOOL") })];
 						else if (/WRITE#\S+/.test(lastUser) && results.length === 0) output.content = [call("write", { path: /WRITE#(\S+)/.exec(lastUser)![1]!, content: `written by the child\nACCEPTANCE_REPORT: ${JSON.stringify(ACCEPTANCE_REPORT)}` })];
 						else if (lastUser.includes("STRUCTUREDBAD") && results.length === 0 && context.tools?.some((tool) => tool.name === "structured_output")) output.content = [call("structured_output", { value: "not an object" })];
 						else if (lastUser.includes("STRUCTURED") && results.length === 0 && context.tools?.some((tool) => tool.name === "structured_output")) output.content = [call("structured_output", { value: { answer: 42 }, acceptanceReport: ACCEPTANCE_REPORT })];
 						else if (lastUser.includes("CALL_BASH") && results.length === 0) output.content = [call("bash", { command: "echo forbidden" })];
 						else if (lastUser.includes("CALL_READ") && results.length === 0) output.content = [call("read", { path: "fixture.txt" })];
 						else if (lastUser.includes("COMPACT#") && results.length === 0 && context.tools?.some((tool) => tool.name === "compact_fixture")) output.content = [call("compact_fixture", { plainAfter: lastUser.includes("PLAINAFTER"), skip: lastUser.includes("SKIPCOMPACT"), noContinuation: lastUser.includes("NOCONTINUE"), readAfter: lastUser.includes("READAFTER"), holdAfter: /HOLDAFTER#(\w+)/.exec(lastUser)?.[1] })];
+						else if (lastUser.includes("EMPTYANSWER")) output.content = [];
 						else output.content = [{ type: "text", text: `WORKER_DONE for ${lastUser.slice(0, 4000)}${results.length ? ` after ${results.map(textOf).join(" | ")}` : ""}${lastUser.includes("ACCEPTREPORT") || (lastUser.includes("Compaction continuation") && !lastUser.includes("PLAINANSWER")) ? `\nACCEPTANCE_REPORT: ${JSON.stringify(ACCEPTANCE_REPORT)}` : ""}` }];
 					} else {
 						const delegated = results.filter((message) => message.toolName === "subagent");

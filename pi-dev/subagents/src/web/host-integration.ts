@@ -1,11 +1,11 @@
 /**
  * Wiring between the parent-side pi-subagents runtime and PI WEB hosting:
  * which launches PI WEB can host, the per-parent adapter factory, terminal
- * stops and the abort of a closing parent's children.
+ * stops and the release of a closing parent's children.
  */
 import * as path from "node:path";
 import * as fs from "node:fs";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isWebChildSession } from "./companion.ts";
 import { detectPiWebDaemon, type PiWebDaemon } from "./daemon.ts";
 import { createWebChildSessionFactory, type WebChildRecord, type WebChildSessionFactory } from "./child-session-factory.ts";
@@ -72,7 +72,7 @@ export function webLaunchRefusal(ctx: Pick<ExtensionContext, "cwd" | "sessionMan
 }
 
 /** The adapter factory of the parent session in `ctx`, or undefined outside PI WEB. */
-export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionContext, "cwd" | "sessionManager">): WebChildSessionFactory | undefined {
+export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionContext, "cwd" | "sessionManager">, pi: Pick<ExtensionAPI, "appendEntry">): WebChildSessionFactory | undefined {
 	const daemon = piWebDaemonForLaunch();
 	if (!daemon) return undefined;
 	const parentSessionFile = ctx.sessionManager.getSessionFile();
@@ -85,10 +85,17 @@ export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionCont
 			parentSessionFile,
 			parentSessionId: ctx.sessionManager.getSessionId(),
 			parentCwd: ctx.cwd,
+			claim: (sessionId, state) => { pi.appendEntry("pi-web.subsession.claim", { version: 1, sessionId, state }); },
 		});
 		state.factories.set(parentSessionFile, factory);
 	}
 	return factory;
+}
+
+/** Before the orchestrator continues a child whose result a call took: releases that claim so the continued work wakes the parent. */
+export function releaseWebChildClaim(owner: object, ctx: Pick<ExtensionContext, "sessionManager">, childSessionId: string): void {
+	const parentSessionFile = ctx.sessionManager.getSessionFile();
+	if (parentSessionFile) hosts.get(owner)?.factories.get(parentSessionFile)?.releaseReturnedClaim(childSessionId);
 }
 
 /** The prepared session file a PI WEB child of this parent will use. */
@@ -198,7 +205,7 @@ export function webChildLedger(sessionId: string): WebChildLedger | undefined {
 	return readWebChildLedger(sessionId);
 }
 
-/** The parent session closes or reloads: abort the children of its foreground runs still in progress; other children keep running as PI WEB sessions. */
+/** The parent session closes or reloads: stop observing its children; none is aborted, they keep running as PI WEB sessions. */
 export async function disposeWebChildSessions(owner: object, ctx: Pick<ExtensionContext, "sessionManager"> & Partial<Pick<ExtensionContext, "ui">>): Promise<void> {
 	const state = hosts.get(owner);
 	const factories = [...(state?.factories.values() ?? [])];

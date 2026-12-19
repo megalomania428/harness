@@ -2410,8 +2410,8 @@ export interface RunSyncOptions {
 	childSessionFactory?: import("../runs/shared/child-session.ts").ChildSessionFactory;
 	/** PI WEB only: start the child as a tracked session of the daemon and return once it accepted the task. */
 	webAsync?: boolean;
-	/** Set by the run itself for `webAsync`: what the child's companion needs for its report. */
-	webAsyncReport?: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number };
+	/** Set by the run itself in PI WEB: what the companion of the child needs to write its report and the result of its request. */
+	webAsyncReport?: import("../web/policy.ts").WebChildReportInput;
 	/** Invoking parent registry inherited only by its local foreground launch. */
 	parentProviderRegistry?: import("../runs/shared/child-session.ts").ParentProviderRegistry;
 	/** The launching executor's own child runtime when it is itself an in-process child. */
@@ -2432,9 +2432,13 @@ export interface RunSyncOptions {
 	/** Original cwd input retained for launch diagnostics. */
 	requestedCwd?: string;
 	signal?: AbortSignal;
+	/** PI WEB only: the signal of the parent's tool call when `signal` is a step's own (a `workflowScript` timer aborts the step, not the call). */
+	parentSignal?: AbortSignal;
 	interruptSignal?: AbortSignal;
 	timeoutMs?: number;
 	deadlineAt?: number;
+	/** PI WEB only: how long before `deadlineAt` the child is asked for a handoff. */
+	checkpointBeforeDeadlineMs?: number;
 	/** Per-call per-tool timeout (ms), resolved with the agent/config/environment ladder at execution. */
 	toolTimeoutMs?: number;
 	/** Raw global config.toolTimeoutMs, used by the per-child resolver. */

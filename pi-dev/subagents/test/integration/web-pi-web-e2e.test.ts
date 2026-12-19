@@ -3,13 +3,15 @@
  * driven through its web process (`/api`) the way the browser drives it: a
  * parent session delegates through the `subagent` tool, the child becomes a
  * PI WEB session listed under the parent with one writer, two children of a
- * foreground `runs.all` workflow run at the same time, `/run` launches from
+ * waiting `runs.all` workflow run at the same time, `/run` launches from
  * the chat, the browser lists the package's commands and `/subagents-web`
  * diagnoses, steers, follows up, aborts, reconnects and reports without a
  * model turn, an abort from the chat of the orchestrator's running child reaches
  * the orchestrator as the result of its run and the orchestrator continues that
- * idle child with a new turn, aborting the orchestrator's turn aborts its
- * running child and leaves the child usable, a browser that reconnects to a running child sees the same run
+ * idle child with a new turn, Stop in the orchestrator's chat aborts the child
+ * it waits for and leaves the child usable, the completion of a child whose
+ * result reached a waiting call is recorded in the parent without a new turn,
+ * a browser that reconnects to a running child sees the same run
  * continue, a reopened child runs a browser prompt under the agent contract,
  * and a terminal stop locks the child. Asynchronous launches, the default,
  * return before the child ends, list it under the parent at once, wake the
@@ -203,7 +205,7 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 	const answers = (model: string) => auditLines().filter((line) => line.model === model && line.event === undefined);
 	const holds = () => auditLines().filter((line) => line.event === "hold");
 	const release = (hold: string) => fs.writeFileSync(`${audit}.release-${hold}`, "");
-	const ledgerOf = (id: string) => JSON.parse(fs.readFileSync(path.join(ledgerDir, `${id}.json`), "utf8")) as { state: string; terminated?: unknown; lastTurn?: { outcome: string } };
+	const ledgerOf = (id: string) => JSON.parse(fs.readFileSync(path.join(ledgerDir, `${id}.json`), "utf8")) as { state: string; mode?: string; agent: string; runId: string; terminated?: unknown; lastTurn?: { outcome: string } };
 	const sessions = async (): Promise<ListedSession[]> => (await web.request("GET", `/api/sessions?cwd=${encodeURIComponent(work)}`)).body as ListedSession[];
 	const statusOf = async (id: string) => (await web.request("GET", `/api/sessions/${id}/status?cwd=${encodeURIComponent(work)}`)).body as { isStreaming?: boolean };
 	try {
@@ -228,6 +230,8 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 			assert.ok(response.status >= 200 && response.status < 300, JSON.stringify(response.body));
 		};
 		const parentText = () => fs.readFileSync(parentFile, "utf8");
+		const parentEntries = () => parentText().trim().split("\n").map((line) => JSON.parse(line) as { type: string; customType?: string; content?: string; details?: { sessionId?: string } });
+		const completionsOf = (id: string) => parentEntries().filter((entry) => entry.customType === "subsession.completion" && entry.details?.sessionId === id);
 		const childrenOfParent = async () => (await sessions()).filter((session) => session.parentSessionPath === parentFile);
 
 		// Launch through the subagent tool: the child is a PI WEB session under the parent.
@@ -241,6 +245,13 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		const [first] = await childrenOfParent();
 		assert.ok(first, `child listed under the parent: ${JSON.stringify(await sessions())}`);
 		assert.match(first.name ?? "", /web-worker/);
+		assert.equal(ledgerOf(first.id).mode, "async", "every child is a tracked child");
+		// The call that waited got the result; PI WEB records the end of the child's work period in the parent without a new turn.
+		const parentTurnsAfterFirst = answers("parent").length;
+		const firstCompletion = await waitFor("the completion of the waiting child in the parent", () => completionsOf(first.id)[0], 30000);
+		assert.equal(firstCompletion.content, `Subsession ${first.id} (${ledgerOf(first.id).agent}, pi-subagents run ${ledgerOf(first.id).runId}) stopped working (idle). Its result was returned to the call that awaited it; if that result was lost, read it with check_subsession.`);
+		await new Promise((resolve) => setTimeout(resolve, 1500));
+		assert.equal(answers("parent").length, parentTurnsAfterFirst, "the parent got no new turn from the completion of a waiting child");
 		assert.equal(ledgerOf(first.id).state, "settled");
 		assert.equal(ledgerOf(first.id).lastTurn?.outcome, "completed");
 		// One writer: PI WEB wrote the child file, which holds exactly one header and one entry chain.
@@ -288,13 +299,19 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		assert.ok(!JSON.stringify(afterAbort.content).includes("WORKER_DONE"), JSON.stringify(afterAbort.content));
 		assert.equal(ledgerOf(orchestrated.id).lastTurn?.outcome, "aborted");
 		assert.equal(holds().filter((line) => line.hold === "o").length, 1, "the aborted child was not started again");
-		// The orchestrator continues the aborted, idle child with a new turn in its own session.
+		// The orchestrator continues the aborted, idle child with a new turn in its own session; like every child it
+		// works on its own and its completion notice wakes the parent.
+		const noticesOf = () => answers("parent").filter((line) => JSON.stringify(line.content).includes("PARENT_NOTIFIED"));
+		// A turn that starts within a second of the earlier one would join its work period, and its claim.
+		await waitFor("the end of the work period of the aborted child", () => completionsOf(orchestrated.id)[0], 30000);
 		assert.equal((await prompt(parentId, `CONTINUE#${orchestrated.id}`)).status, 200);
 		const continuedDone = await waitFor("the parent to report the continuation", () => answers("parent").filter((line) => JSON.stringify(line.content).includes("PARENT_DONE"))[3], 90000);
-		assert.ok(JSON.stringify(continuedDone.content).includes("WORKER_DONE for CONTINUED turn"), JSON.stringify(continuedDone.content));
-		const continuedTurn = answers("worker").find((line) => line.lastUser?.includes("CONTINUED turn"));
-		assert.ok(continuedTurn?.systemPrompt.includes("You are the web worker."), "the continuation runs under the agent contract");
-		assert.deepEqual(continuedTurn?.tools, ["contact_supervisor", "read"]);
+		assert.match(JSON.stringify(continuedDone.content), /Started a new turn of asynchronous PI WEB child/);
+		const continuedTurn = await waitFor("the continued turn of the child", () => answers("worker").find((line) => line.lastUser?.includes("CONTINUED turn")), 90000);
+		assert.ok(continuedTurn.systemPrompt.includes("You are the web worker."), "the continuation runs under the agent contract");
+		assert.deepEqual(continuedTurn.tools, ["contact_supervisor", "read"]);
+		await waitFor("the completion notice of the continued child to wake the parent", () => noticesOf()[0], 90000);
+		assert.match(JSON.stringify(noticesOf()[0]!.content), /WORKER_DONE for CONTINUED turn/);
 		assert.equal(ledgerOf(orchestrated.id).lastTurn?.outcome, "completed");
 		assert.equal((await childrenOfParent()).filter((session) => session.id === orchestrated.id).length, 1, "no new child session");
 		// Aborting the orchestrator's own turn interrupts its running foreground child.
@@ -354,6 +371,12 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		await waitFor("the turn to abort to hold", () => holds().some((line) => line.hold === "x") || undefined);
 		await slash(`/subagents-web abort ${slashChild.id}`);
 		await waitFor("the aborted outcome", () => ledgerOf(slashChild.id).lastTurn?.outcome === "aborted" || undefined);
+		// The /run child was continued at once, without waiting for the end of the period of its returned result: the claim of that call was released first, so the end of the continued work wakes the parent with the report.
+		const continuedNotice = await waitFor("the completion notice of the continued /run child to wake the parent", () => noticesOf().find((line) => JSON.stringify(line.content).includes(`Subsession ${slashChild.id}`)), 90000);
+		assert.match(JSON.stringify(continuedNotice.content), /--- SUBSESSION REPORT: [0-9a-f-]+ ---/);
+		assert.doesNotMatch(JSON.stringify(continuedNotice.content), /Its result was returned/);
+		// The follow-up and abort turns may have ended in two periods; the parent is told of both before the checks below count notices.
+		await new Promise((resolve) => setTimeout(resolve, 2500));
 
 		// Reconnect: PI WEB closes the runtime, the reopened child restores its contract without the launching run.
 		assert.equal((await web.request("POST", `/api/sessions/${first.id}/stop`, { cwd: work })).status, 200);
@@ -378,7 +401,8 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		assert.equal((await prompt(first.id, "CALL_READ after stop")).status, 200);
 		await waitFor("the stopped child to settle back to idle", async () => (await statusOf(first.id)).isStreaming === false || undefined);
 		await new Promise((resolve) => setTimeout(resolve, 1000));
-		const addedAfterStop = auditLines().slice(callsAfterStop).map((line) => ({
+		// The child is a tracked child, so the end of its browser turn may wake the parent; the stopped child itself never runs.
+		const addedAfterStop = auditLines().slice(callsAfterStop).filter((line) => line.model === "worker").map((line) => ({
 			model: line.model,
 			lastUser: line.lastUser,
 			content: JSON.stringify(line.content)?.slice(0, 1000),
@@ -386,13 +410,22 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		assert.deepEqual(addedAfterStop, [],
 			`a stopped child never calls the model again: ${JSON.stringify(addedAfterStop)}`);
 
-		// The foreground children above never woke the parent: no completion notice exists yet.
-		assert.ok(!parentText().includes("subsession.completion"), "a foreground child sends no completion notice");
+		// The children whose calls waited for them never woke the parent: their completions are recorded without a new turn.
+		const waitedFor = [first.id, ...parallelChildren.map((child) => child.id), interrupted.id, slashChild.id];
+		for (const id of waitedFor) await waitFor(`the completion of ${id} in the parent`, () => completionsOf(id)[0], 30000);
+		for (const id of [first.id, ...parallelChildren.map((child) => child.id)]) {
+			assert.ok(String(completionsOf(id)[0]!.content).includes("Its result was returned to the call that awaited it"), `the first completion of ${id} is the short notice`);
+		}
+		const stopped = String(completionsOf(interrupted.id)[0]!.content);
+		assert.match(stopped, /--- SUBSESSION REPORT: [0-9a-f-]+ ---/, "the completion of the child stopped by the parent's Stop carries its report");
+		assert.doesNotMatch(stopped, /Its result was returned/);
 
 		// An asynchronous launch (the default) returns before the child ends and lists the child at once.
 		const globalEvents = await subscribePath(port, "/api/sessions/events");
 		const withheld = ["subagent", "bg_wait", "subagent_supervisor", "spawn_session", "spawn_subsession", "list_subsessions", "check_subsession", "read_subsession", "yield_to_subsessions"];
-		const notices = () => answers("parent").filter((line) => JSON.stringify(line.content).includes("PARENT_NOTIFIED"));
+		// Notices of earlier turns of tracked children woke the parent already.
+		const noticesBefore = noticesOf().length;
+		const notices = () => noticesOf().slice(noticesBefore);
 		const knownBefore = new Set((await childrenOfParent()).map((session) => session.id));
 		assert.equal((await prompt(parentId, "ASYNCSTART delegate")).status, 200);
 		const asyncStarted = await waitFor("the parent to report the asynchronous start", () => answers("parent").find((line) => JSON.stringify(line.content).includes("PARENT_ASYNC")));
@@ -400,7 +433,7 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		assert.ok(holds().some((line) => line.hold === "async1") || await waitFor("the asynchronous child to hold", () => holds().some((line) => line.hold === "async1") || undefined), "the child still works when the tool returned");
 		const asyncChild = await waitFor("the asynchronous child under the parent", async () => (await childrenOfParent()).find((session) => !knownBefore.has(session.id)));
 		assert.ok(globalEvents.frames.some((frame) => frame.type === "session.created" && frame.session?.id === asyncChild.id && frame.session.parentSessionPath === parentFile), "session.created named the child with its parent");
-		assert.equal((ledgerOf(asyncChild.id) as { mode?: string }).mode, "async");
+		assert.equal(ledgerOf(asyncChild.id).mode, "async");
 		const held = holds().find((line) => line.hold === "async1")!;
 		assert.ok(held.systemPrompt.includes("You are the open web worker."));
 		assert.equal(notices().length, 0, "the parent is not woken while the child works");
@@ -411,7 +444,7 @@ it("hosts subagent children as PI WEB sessions of an unmodified pi-web", {
 		assert.match(notice, /--- SUBSESSION REPORT: [0-9a-f-]+ ---/);
 		assert.match(notice, /Duration: [0-9.]+s, tool calls: \d+/);
 		assert.match(notice, /Acceptance: /);
-		assert.equal(parentText().split("\n").filter((line) => line.includes('"customType":"subsession.completion"')).length, 1);
+		assert.equal(completionsOf(asyncChild.id).length, 1);
 		const asyncWorker = answers("worker").find((line) => line.lastUser?.includes("asynchronous task") && !line.lastUser.includes("HOLD#async2"))!;
 		for (const name of withheld) assert.ok(!asyncWorker.tools?.includes(name), `${name} is withheld from a child`);
 		assert.ok(asyncWorker.tools?.includes("compact_fixture") && asyncWorker.tools.includes("contact_supervisor"), `a child without a tool list gets the tools of the profile: ${JSON.stringify(asyncWorker.tools)}`);

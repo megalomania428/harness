@@ -5,29 +5,18 @@
  * Every session a PI WEB daemon hosts runs inside the daemon process, and each
  * session loads its own instance of this extension (module state is not
  * shared between sessions). The adapter and the companion therefore meet in
- * one `globalThis` slot keyed by the child session id: the adapter publishes
- * the live launch it prepared and subscribes to the child's events; the
- * companion publishes its handshake state and forwards its `pi.on` events.
+ * one `globalThis` slot keyed by the child session id: the adapter subscribes
+ * to the child's events; the companion publishes its handshake state and
+ * forwards its `pi.on` events.
  * Prompts are correlated with turns through pending requests: a sender
  * registers the request before posting it, the companion claims it on the
  * matching `input` and reports the outcome of the turn that carried it.
  */
-import type { ChildHookExtension } from "../runs/shared/child-hooks.ts";
-import type { ChildRuntimeConfig } from "../runs/shared/child-runtime-config.ts";
-
 export const WEB_CHILD_REGISTRY_KEY = "pi-subagents/web-child-registry/v1";
 
 export interface WebChildEvent {
 	type: string;
 	[key: string]: unknown;
-}
-
-/** Live launch state only the process that prepared the child can hand over. */
-export interface WebChildLiveLaunch {
-	runId: string;
-	digest: string;
-	hooks: ChildHookExtension[];
-	runtime: ChildRuntimeConfig;
 }
 
 export type WebCompanionState =
@@ -81,7 +70,6 @@ export interface WebCompanionHandle {
 }
 
 export interface WebChildChannel {
-	live?: WebChildLiveLaunch;
 	companion?: WebCompanionHandle;
 	readonly listeners: Set<(event: WebChildEvent) => void>;
 	readonly stateListeners: Set<() => void>;
@@ -128,7 +116,7 @@ export function releaseWebChildChannel(sessionId: string): void {
 	const channels = registry().channels;
 	const channel = channels.get(sessionId);
 	if (!channel) return;
-	if (channel.live || channel.companion || channel.listeners.size > 0 || channel.stateListeners.size > 0 || channel.pending.length > 0) return;
+	if (channel.companion || channel.listeners.size > 0 || channel.stateListeners.size > 0 || channel.pending.length > 0) return;
 	channels.delete(sessionId);
 }
 

@@ -93,8 +93,6 @@ export interface ChildSession {
 	steer(text: string): Promise<void>;
 	followUp(text: string): Promise<void>;
 	abort(): Promise<void>;
-	/** Remote cancellation needs acknowledgment before it can be reported as done. */
-	readonly abortRequiresConfirmation?: boolean;
 	/** Emits `session_shutdown` to the child's extensions and disposes the session; resolves once that shutdown work is done. */
 	dispose(): Promise<void>;
 	/** True while Pi still has steering or follow-up input that has not started a turn. */

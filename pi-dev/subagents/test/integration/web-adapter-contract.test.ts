@@ -17,15 +17,16 @@ import { syncBuiltinESMExports } from "node:module";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { after, afterEach, describe, it } from "node:test";
+import { after, afterEach, describe, it, mock } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createSubagentExecutor, DEFAULT_ASYNC_TIMEOUT_MS } from "../../src/runs/foreground/subagent-executor.ts";
 import { runSync } from "../../src/runs/foreground/execution.ts";
 import type { ChildSessionLaunch } from "../../src/runs/shared/child-session.ts";
+import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR, createStructuredOutputRuntime } from "../../src/runs/shared/structured-output.ts";
 import { createWebChildSessionFactory } from "../../src/web/child-session-factory.ts";
-import { PI_WEB_SESSION_FILE_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
-import { disposeWebChildSessions, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
-import { allocateWebChildSessionFile, findWebChildPolicyEntry, readWebChildLedger, updateWebChildLedger, verifyWebChildPolicy, webChildLedgerDir } from "../../src/web/policy.ts";
+import { PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
+import { disposeWebChildSessions, webChildSessionFactoryFor, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
+import { allocateWebChildSessionFile, findWebChildPolicyEntry, readWebChildLedger, updateWebChildLedger, verifyWebChildPolicy, webChildLedgerDir, type WebChildRequestResult } from "../../src/web/policy.ts";
 import { continueWebChild, runWebSlashCommand } from "../../src/web/slash.ts";
 import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
 import { makeAgentConfigs } from "../support/helpers.ts";
@@ -45,14 +46,24 @@ interface ScriptedDaemon {
 	onPrompt: (sessionId: string, body: Record<string, unknown>) => void;
 	/** Delay before the scripted daemon answers a prompt request. */
 	promptDelayMs: number;
+	/** Answer a prompt request with this error status instead of success. */
+	promptStatus?: number;
 	/** Called when a prompt request arrives, before the answer is delayed. */
 	onPromptArrival?: (sessionId: string, body: Record<string, unknown>) => void;
 	/** Open the accepted file before answering `POST /sessions`, as PI WEB restores the child inside that request. */
 	openBeforeReply: boolean;
-	/** What the registry held for the child when the daemon opened it. */
-	liveAtOpen: Map<string, ReturnType<typeof webChildChannel>["live"]>;
+	/** The claims of work periods the parent recorded, with the number of requests the daemon had seen by then. */
+	claims: { sessionId: string; state: string; requestsBefore: number }[];
+	/** Make the parent's record of a claim fail. */
+	failClaim?: (state: string) => Error | undefined;
 	/** Answer `POST /sessions` with this instead of accepting the file. */
 	refuseAccept?: { status: number; body: unknown };
+	/** Delay before the scripted daemon answers `POST /sessions`; the file is opened after the answer. */
+	acceptDelayMs?: number;
+	/** Delay before the scripted daemon answers `/abort` and `/stop` of a child. */
+	cleanupDelayMs?: number;
+	/** Answer the nth (from 1) `/abort` or `/stop` of a child with an error status or by cutting the connection instead of success. */
+	cleanupAnswer?: (action: "abort" | "stop", attempt: number) => number | "drop" | undefined;
 	/** Cut the connection of `POST /sessions` without any answer, as a daemon stuck in the child's `session_start` does for the client's timeout. */
 	dropAccept?: boolean;
 	emitError(sessionId: string, message: string): void;
@@ -96,9 +107,21 @@ function claim(sessionId: string, text: unknown, queued = false): string | undef
 	return request?.id;
 }
 
-function settle(sessionId: string, requestId: string | undefined, outcome: WebChildTurnOutcome, error?: string): void {
+/** The id of the request that carries the task, as the policy of the child names it. */
+function launchRequestIdOf(sessionId: string): string | undefined {
+	const ledger = readWebChildLedger(sessionId);
+	if (!ledger) return undefined;
+	const entries = fs.readFileSync(ledger.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	const verified = verifyWebChildPolicy(findWebChildPolicyEntry(entries));
+	return "policy" in verified ? verified.policy.asyncReport?.launchRequestId : undefined;
+}
+
+function settle(sessionId: string, requestId: string | undefined, outcome: WebChildTurnOutcome, error?: string, result: Partial<WebChildRequestResult> = {}): void {
 	if (!requestId) return;
-	updateWebChildLedger(sessionId, { state: outcome === "completed" ? "settled" : outcome, lastTurn: { requestIds: [requestId], outcome, at: new Date().toISOString() } });
+	// Like the companion, the request that carries the task also freezes its result.
+	const launchResult = launchRequestIdOf(sessionId) === requestId && !readWebChildLedger(sessionId)?.launchResult
+		? { launchResult: { requestId, outcome, ...(error ? { error } : {}), ...result } } : {};
+	updateWebChildLedger(sessionId, { state: outcome === "completed" ? "settled" : outcome, lastTurn: { requestIds: [requestId], outcome, at: new Date().toISOString() }, ...launchResult });
 	publishWebChildEvent(sessionId, { type: "pi_subagents_turn_settled", requestIds: [requestId], outcome, ...(error ? { error } : {}) });
 }
 
@@ -136,12 +159,12 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 	const sessionFiles = new Map<string, string>();
 	const daemon: ScriptedDaemon = {
 		requests: [],
-		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY],
+		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY],
 		onOpen: () => {},
 		onPrompt: () => {},
 		promptDelayMs: 0,
 		openBeforeReply: false,
-		liveAtOpen: new Map(),
+		claims: [],
 		endpoint: { kind: "socket", socketPath },
 		disconnect: (id) => { for (const socket of sockets.get(id) ?? []) socket.destroy(); },
 		emitError: (id, message) => {
@@ -171,7 +194,7 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 				response.setHeader("content-type", "application/json");
 				response.end(JSON.stringify(value));
 			};
-			if (url === "/health") return reply(200, { ok: true, version: { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" } });
+			if (url === "/health") return reply(200, { ok: true, version: { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" } });
 			if (url === "/runtime") return reply(200, { capabilities: daemon.capabilities });
 			if (url === "/sessions" && request.method === "POST") {
 				const file = String(body?.sessionFile);
@@ -179,8 +202,14 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 				if (daemon.dropAccept) return request.socket.destroy();
 				if (daemon.refuseAccept) return reply(daemon.refuseAccept.status, daemon.refuseAccept.body);
 				sessionFiles.set(id, file);
+				if (daemon.acceptDelayMs) {
+					setTimeout(() => {
+						reply(200, { id, path: file });
+						setImmediate(() => daemon.onOpen(id, file));
+					}, daemon.acceptDelayMs);
+					return;
+				}
 				if (daemon.openBeforeReply) {
-					daemon.liveAtOpen.set(id, webChildChannel(id).live);
 					daemon.onOpen(id, file);
 					return reply(200, { id, path: file });
 				}
@@ -205,13 +234,19 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 			if (action === "prompt") {
 				daemon.onPromptArrival?.(sessionId, body ?? {});
 				setTimeout(() => {
-					reply(200, { accepted: true });
+					if (daemon.promptStatus) reply(daemon.promptStatus, { error: "prompt refused by PI WEB" });
+					else reply(200, { accepted: true });
 					daemon.onPrompt(sessionId, body ?? {});
 				}, daemon.promptDelayMs);
 				return;
 			}
-			if (action === "abort") return reply(200, { aborted: true });
-			if (action === "stop") return reply(200, { stopped: true });
+			if (action === "abort" || action === "stop") {
+				const attempt = daemon.requests.filter((entry) => entry.url === url).length;
+				const answer = daemon.cleanupAnswer?.(action as "abort" | "stop", attempt);
+				if (answer === "drop") return request.socket.destroy();
+				setTimeout(() => answer ? reply(answer, { error: `${action} refused by PI WEB` }) : reply(200, action === "abort" ? { aborted: true } : { stopped: true }), daemon.cleanupDelayMs ?? 0);
+				return;
+			}
 			return reply(404, { error: "Not found" });
 		});
 	});
@@ -240,6 +275,12 @@ function parentFile(daemon: ScriptedDaemon): string {
 	return file;
 }
 
+/** The cleanup of a launch ended by the run limit goes on after the call returned. */
+async function requestSent(daemon: ScriptedDaemon, url: string): Promise<boolean> {
+	for (let attempt = 0; attempt < 100 && !daemon.requests.some((entry) => entry.url === url); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
+	return daemon.requests.some((entry) => entry.url === url);
+}
+
 function launch(daemon: ScriptedDaemon, overrides: Partial<ChildSessionLaunch> = {}): ChildSessionLaunch {
 	return {
 		cwd: daemon.root,
@@ -258,13 +299,20 @@ function launch(daemon: ScriptedDaemon, overrides: Partial<ChildSessionLaunch> =
 }
 
 function factoryFor(daemon: ScriptedDaemon) {
-	return createWebChildSessionFactory({
+	const factory = createWebChildSessionFactory({
 		daemon: createPiWebDaemonForTest(daemon.root, daemon.endpoint),
 		parentSessionFile: parentFile(daemon),
 		parentSessionId: "parent",
 		parentCwd: daemon.root,
 		timeouts: { openMs: 1000, abortMs: 1000 },
+		claim: (sessionId, state) => {
+			const failure = daemon.failClaim?.(state);
+			if (failure) throw failure;
+			daemon.claims.push({ sessionId, state, requestsBefore: daemon.requests.length });
+		},
 	});
+	// A child whose call waits for its result: its first prompt carries the task.
+	return { ...factory, create: (input: ChildSessionLaunch) => factory.startAwaited(input, { report: {} }) };
 }
 
 /** Run `body` as if this process were the daemon serving `daemon`, as the parent's hosted commands see it. */
@@ -326,7 +374,12 @@ function launchingExecutor(daemon: ScriptedDaemon) {
 		watcherRestartTimer: null, resultFileCoalescer: { schedule: () => false, clear() {} },
 	};
 	return createSubagentExecutor({
-		pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName: () => "parent" } as never,
+		pi: {
+			events: { emit() {}, on() { return () => {}; } }, getSessionName: () => "parent",
+			appendEntry: (customType: string, data: { sessionId: string; state: string }) => {
+				if (customType === "pi-web.subsession.claim") daemon.claims.push({ sessionId: data.sessionId, state: data.state, requestsBefore: daemon.requests.length });
+			},
+		} as never,
 		state: state as never, config: { maxSubagentDepth: 2, control: {}, intercomBridge: {} } as never,
 		asyncByDefault: true, tempArtifactsDir: daemon.root,
 		getSubagentSessionRoot: () => daemon.root, expandTilde: (value) => value,
@@ -534,6 +587,8 @@ describe("PI WEB adapter contract", () => {
 		daemon.onOpen = readyOnOpen(daemon);
 		const child = await factoryFor(daemon).create(launch(daemon));
 		await child.dispose();
+		// The record of an untracked child of release p002, whose parent waits for the continuation.
+		updateWebChildLedger(child.sessionId, { mode: "sync" });
 		daemon.onPrompt = (id, body) => setImmediate(() => {
 			const requestId = claim(id, body.text);
 			fs.appendFileSync(child.sessionFile!, `${JSON.stringify({ type: "message", message: { role: "assistant", content: "new turn answer" } })}\n`);
@@ -546,6 +601,7 @@ describe("PI WEB adapter contract", () => {
 			assert.match(String(result.content[0]?.text), /new turn answer/);
 			const second = await factoryFor(daemon).create(launch(daemon));
 			await second.dispose();
+			updateWebChildLedger(second.sessionId, { mode: "sync" });
 			const ambiguous = await executor.execute("steer", { action: "steer", id: "run-1", message: "ambiguous" }, undefined, undefined, managementContext(daemon));
 			assert.equal(ambiguous.isError, true);
 			assert.match(String(ambiguous.content[0]?.text), /matches several children/);
@@ -575,7 +631,8 @@ describe("PI WEB adapter contract", () => {
 		await child.dispose();
 		const actions = daemon.requests.map((request) => `${request.method} ${request.url.split("?")[0]}`);
 		assert.deepEqual(actions, ["GET /health", "GET /runtime", "POST /sessions", `POST /sessions/${child.sessionId}/prompt`]);
-		assert.deepEqual(daemon.requests[2]!.body, { cwd: daemon.root, sessionFile: child.sessionFile }, "a foreground child is accepted untracked");
+		assert.deepEqual(daemon.requests[2]!.body, { cwd: daemon.root, sessionFile: child.sessionFile, tracked: true, label: "worker, pi-subagents run run-1" }, "every child is accepted as a tracked, labelled child");
+		assert.deepEqual(daemon.claims.map((entry) => [entry.sessionId, entry.state, entry.requestsBefore]), [[child.sessionId, "awaiting", 2]], "the work period is claimed before PI WEB accepts the file");
 		assert.equal(daemon.requests[3]!.body.cwd, daemon.root);
 		assert.equal(webChildInputText(String(daemon.requests[3]!.body.text)), "Task: do it");
 		publishWebCompanionState(child.sessionId, undefined);
@@ -688,7 +745,7 @@ describe("PI WEB adapter contract", () => {
 		assert.deepEqual(daemon.aborts, [child.sessionId]);
 		const posts = daemon.requests.filter((request) => request.method === "POST").map((request) => request.body);
 		assert.deepEqual(posts.map((body) => body?.text ? { ...body, text: webChildInputText(String(body.text)) } : body), [
-			{ cwd: daemon.root, sessionFile: child.sessionFile },
+			{ cwd: daemon.root, sessionFile: child.sessionFile, tracked: true, label: "worker, pi-subagents run run-1" },
 			{ cwd: daemon.root, text: "change course", streamingBehavior: "steer" },
 			{ cwd: daemon.root, text: "then this", streamingBehavior: "followUp" },
 			{ cwd: daemon.root },
@@ -803,7 +860,9 @@ describe("PI WEB adapter contract", () => {
 		daemon.onPrompt = settleOnPrompt(daemon, "first answer");
 		const child = await factoryFor(daemon).create(launch(daemon));
 		await child.prompt("Task: first");
-		// The orchestrator's run is over; only the saved child session remains.
+		// The orchestrator's run is over; only the saved child session remains. The record is
+		// that of an untracked child of release p002, whose parent waits for the continuation.
+		updateWebChildLedger(child.sessionId, { mode: "sync" });
 		await child.dispose();
 		daemon.onPrompt = (sessionId, body) => {
 			setImmediate(() => {
@@ -832,24 +891,121 @@ describe("PI WEB adapter contract", () => {
 		publishWebCompanionState(child.sessionId, undefined);
 	});
 
-	it("closing the parent aborts only the children of runs in progress, without closing their sessions", async () => {
+	it("releases the returned claim of a child before the orchestrator continues it, once, and never a claim that is gone", async () => {
 		const daemon = await daemonForTest();
 		daemon.onOpen = readyOnOpen(daemon);
 		daemon.onPrompt = settleOnPrompt(daemon, "done");
+		await asDaemonProcess(daemon, async () => {
+			const executor = launchingExecutor(daemon);
+			const ctx = managementContext(daemon);
+			const waited = await executor.execute("waiting", { agent: "worker", task: "Task: work", async: false }, undefined, undefined, ctx);
+			assert.ok(!waited.isError, String(waited.content[0]?.text));
+			const sessionId = daemon.claims[0]!.sessionId;
+			assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "returned"]);
+			const promptsBefore = daemon.requests.filter((entry) => entry.url.endsWith("/prompt")).length;
+			for (const message of ["once more", "and again"]) {
+				const continued = await executor.execute("steer", { action: "steer", id: sessionId, message }, undefined, undefined, ctx);
+				assert.ok(!continued.isError, String(continued.content[0]?.text));
+			}
+			assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "returned", "released"], "only the first continuation finds a claim to release");
+			const promptsAfterRelease = daemon.requests.slice(daemon.claims[2]!.requestsBefore).filter((entry) => entry.url.endsWith("/prompt"));
+			assert.equal(promptsAfterRelease.length, 2, "both continuations were sent after the release");
+			assert.equal(daemon.requests.slice(0, daemon.claims[2]!.requestsBefore).filter((entry) => entry.url.endsWith("/prompt")).length, promptsBefore, "the release precedes the first continuation");
+		});
+		publishWebCompanionState(daemon.claims[0]!.sessionId, undefined);
+	});
+
+	it("releases the returned claim of a child before /subagents-web follow-up reaches it", async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		daemon.onPrompt = settleOnPrompt(daemon, "done");
+		const owner = {};
+		const ctx = managementContext(daemon);
+		await asDaemonProcess(daemon, async () => {
+			const factory = webChildSessionFactoryFor(owner, ctx, { appendEntry: (customType: string, data: { sessionId: string; state: string }) => {
+				if (customType === "pi-web.subsession.claim") daemon.claims.push({ sessionId: data.sessionId, state: data.state, requestsBefore: daemon.requests.length });
+			} } as never);
+			assert.ok(factory);
+			const child = await factory.startAwaited(launch(daemon), { report: {} });
+			await child.prompt("Task: work");
+			child.awaited?.returned();
+			await child.dispose();
+			assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "returned"]);
+			const reply = await runWebSlashCommand({} as never, owner, `follow-up ${child.sessionId} next`, ctx);
+			assert.match(reply, /Started a new turn of child/);
+			assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "returned", "released"]);
+			const sentAfter = daemon.requests.slice(daemon.claims[2]!.requestsBefore).filter((entry) => entry.url.endsWith("/prompt"));
+			assert.equal(sentAfter.length, 1, "the follow-up came after the release");
+		});
+		publishWebCompanionState(daemon.claims[0]!.sessionId, undefined);
+	});
+
+	it("releases the claim of a waiting call when the parent reloads, once, though the call goes on to fail", async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		daemon.onPrompt = (sessionId, body) => { claim(sessionId, body.text); };
 		const factory = factoryFor(daemon);
-		const running = await factory.create(launch(daemon));
+		const waiting = runSync(daemon.root, makeAgentConfigs(["worker"]), "worker", "Do the work", {
+			runId: "reloaded-run", waitToolEnabled: false,
+			sessionFile: allocateWebChildSessionFile(daemon.root).sessionFile,
+			childSessionFactory: factory,
+		} as never);
+		for (let attempt = 0; attempt < 200 && !daemon.requests.some((entry) => entry.url.endsWith("/prompt")); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		const sessionId = daemon.claims[0]!.sessionId;
+		assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting"]);
+		await factory.dispose();
+		assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "released"], "released while the extension that writes it is still loaded");
+		const result = await waiting;
+		assert.equal(result.exitCode, 1);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "released"], "the failing call releases nothing a second time");
+		publishWebCompanionState(sessionId, undefined);
+	});
+
+	it("closing the parent aborts no child: a call that waits for an accepted task ends and the child works on", async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		daemon.onPrompt = (id, body) => { claim(id, body.text); };
+		const factory = factoryFor(daemon);
+		const waiting = await factory.create(launch(daemon));
 		const finished = await factory.create(launch(daemon, { runtime: { ...launch(daemon).runtime, runId: "run-2" } }));
+		daemon.onPrompt = settleOnPrompt(daemon, "done");
 		await finished.prompt("Task: finished");
 		await finished.dispose();
+		daemon.onPrompt = (id, body) => { claim(id, body.text); };
 		const asynchronous = await factory.startAsync(launch(daemon, { runtime: { ...launch(daemon).runtime, runId: "run-3" } }), { task: "Task: asynchronous", report: {} });
-		assert.deepEqual([...factory.children.keys()], [running.sessionId], "only the run in progress is held");
+		const ending = waiting.prompt("Task: waiting");
+		ending.catch(() => undefined);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.deepEqual([...factory.children.keys()], [waiting.sessionId], "only the waiting call holds its child");
 		const before = daemon.requests.length;
+		const releasedBefore = daemon.released.length;
 		await factory.dispose();
-		const urls = daemon.requests.slice(before).map((request) => request.url);
-		assert.deepEqual(urls, [`/sessions/${running.sessionId}/abort`]);
-		assert.equal(running.shutDown, true);
+		await assert.rejects(ending, /The parent session closed while waiting for the child; the child works on and its completion notice wakes the parent\./);
+		assert.deepEqual(daemon.requests.slice(before), [], "nothing is aborted, stopped or posted");
+		assert.equal(daemon.released.length, releasedBefore, "the request of the child is not released either");
+		assert.equal(waiting.shutDown, undefined);
 		assert.ok(asynchronous.sessionId);
-		for (const id of [running.sessionId, finished.sessionId, asynchronous.sessionId]) publishWebCompanionState(id, undefined);
+		assert.deepEqual(daemon.claims.map((entry) => [entry.sessionId, entry.state]), [[waiting.sessionId, "awaiting"], [finished.sessionId, "awaiting"], [waiting.sessionId, "released"]], "the claim of the call that stopped waiting is released, an asynchronous child is not claimed");
+		for (const id of [waiting.sessionId, finished.sessionId, asynchronous.sessionId]) publishWebCompanionState(id, undefined);
+	});
+
+	it("closing the parent before the child accepted its task cancels the launch and stops the child", async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		daemon.promptDelayMs = 200;
+		const factory = factoryFor(daemon);
+		const waiting = await factory.create(launch(daemon));
+		const ending = waiting.prompt("Task: waiting");
+		ending.catch(() => undefined);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		await factory.dispose();
+		await assert.rejects(ending, /cancelled before the child accepted its task/);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${waiting.sessionId}/stop`), "the child that never worked is stopped");
+		assert.equal(readWebChildLedger(waiting.sessionId)?.state, "failed");
+		publishWebCompanionState(waiting.sessionId, undefined);
 	});
 
 	it("refuses launches PI WEB cannot host before writing anything", async () => {
@@ -910,20 +1066,15 @@ describe("PI WEB adapter contract", () => {
 		}
 	});
 
-	it("preserves budget and outcomes when recreating the same child", async () => {
+	it("refuses to recreate an accepted child with another launch, as its policy differs", async () => {
 		const daemon = await daemonForTest();
 		daemon.onOpen = readyOnOpen(daemon);
 		const input = launch(daemon);
 		const factory = factoryFor(daemon);
 		const child = await factory.create(input);
-		const lastTurn = { requestIds: ["previous"], outcome: "aborted" as const, at: "now" };
-		const structuredOutput = { value: { answer: 42 }, at: "now" };
-		updateWebChildLedger(child.sessionId, { toolBudgetUsed: 7, lastTurn, structuredOutput });
-		await factory.create(input);
-		const ledger = readWebChildLedger(child.sessionId)!;
-		assert.equal(ledger.toolBudgetUsed, 7);
-		assert.deepEqual(ledger.lastTurn, lastTurn);
-		assert.deepEqual(ledger.structuredOutput, structuredOutput);
+		const accepted = daemon.requests.filter((entry) => entry.url === "/sessions").length;
+		await assert.rejects(factory.create(input), /restored a different policy/);
+		assert.equal(daemon.requests.filter((entry) => entry.url === "/sessions").length, accepted, "the existing file is opened by a status request, not accepted again");
 		publishWebCompanionState(child.sessionId, undefined);
 	});
 
@@ -951,6 +1102,8 @@ describe("PI WEB adapter contract", () => {
 		const daemon = await daemonForTest();
 		daemon.onOpen = readyOnOpen(daemon);
 		const child = await factoryFor(daemon).create(launch(daemon));
+		// A continuation that waits for its answer belongs to the record of an untracked child of release p002.
+		updateWebChildLedger(child.sessionId, { mode: "sync" });
 		const ctx = { sessionManager: { getSessionFile: () => parentFile(daemon) } } as unknown as ExtensionContext;
 		await asDaemonProcess(daemon, async () => {
 			for (const phase of ["before", "status", "companion", "observe", "posted"]) {
@@ -1023,6 +1176,8 @@ describe("PI WEB adapter contract", () => {
 		const daemon = await daemonForTest();
 		daemon.onOpen = readyOnOpen(daemon);
 		const child = await factoryFor(daemon).create(launch(daemon));
+		// A continuation that waits for its answer belongs to the record of an untracked child of release p002.
+		updateWebChildLedger(child.sessionId, { mode: "sync" });
 		let subscriptions = 0;
 		daemon.onObserve = () => { subscriptions++; };
 		const ctx = { sessionManager: { getSessionFile: () => parentFile(daemon) } } as unknown as ExtensionContext;
@@ -1063,6 +1218,8 @@ describe("PI WEB adapter contract", () => {
 				requestId = reason.startsWith("input ")
 					? webChildChannel(id).pending[0]?.id : claim(id, body.text);
 				daemon.emitError(id, reason);
+				// The companion of the child bounds the request that carries the task by the run timeout.
+				setTimeout(() => settle(id, requestId, "failed", "Subagent timed out after 200ms."), 200);
 			};
 			const result = await runSync(daemon.root, makeAgentConfigs(["worker"]), "worker", reason, {
 				runId: "preflight-timeout", waitToolEnabled: false, timeoutMs: 200,
@@ -1071,10 +1228,13 @@ describe("PI WEB adapter contract", () => {
 			});
 			assert.equal(result.timedOut, true);
 			assert.match(result.error!, /timed out/);
-			assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${childId}/abort`));
-			assert.ok(daemon.released.includes(requestId!), "timeout releases its request");
+			// An input the companion never claimed is bounded by the parent, as no companion limits it.
+			if (!reason.startsWith("input ")) assert.ok(!daemon.requests.some((entry) => entry.url === `/sessions/${childId}/abort`), "the parent aborts nothing: the companion enforces the timeout");
+			assert.equal(acceptedPolicy(daemon, daemon.requests.filter((entry) => entry.url === "/sessions").length - 1).asyncReport?.timeoutMs, 200);
 			publishWebCompanionState(childId!, undefined);
 			const child = await factoryFor(daemon).create(launch(daemon));
+			// A continuation that waits for its answer belongs to the record of an untracked child of release p002.
+			updateWebChildLedger(child.sessionId, { mode: "sync" });
 			const ctx = { sessionManager: { getSessionFile: () => parentFile(daemon) } } as unknown as ExtensionContext;
 			await asDaemonProcess(daemon, async () => {
 				await assert.rejects(continueWebChild(ctx, child.sessionId, reason, AbortSignal.timeout(200)), /cancelled/);
@@ -1086,6 +1246,341 @@ describe("PI WEB adapter contract", () => {
 			assert.ok(daemon.released.includes(requestId!), "continuation cancellation releases its request");
 			publishWebCompanionState(child.sessionId, undefined);
 		}
+	});
+
+	describe("a run whose call waits for the result of its child", () => {
+		const runWaiting = (daemon: ScriptedDaemon, task: string, options: Record<string, unknown> = {}) => runSync(daemon.root, makeAgentConfigs(["worker"]), "worker", task, {
+			runId: "waiting-run", waitToolEnabled: false,
+			sessionFile: allocateWebChildSessionFile(daemon.root).sessionFile,
+			childSessionFactory: factoryFor(daemon), ...options,
+		} as never);
+		/** The scripted companion answers the task and freezes the result of its request. */
+		const completeOnPrompt = (daemon: ScriptedDaemon, answer: string, outcome: WebChildTurnOutcome = "completed", extra: Partial<WebChildRequestResult> = {}, error?: string) => (sessionId: string, body: Record<string, unknown>) => {
+			setImmediate(() => {
+				const requestId = claim(sessionId, body.text);
+				turn(daemon, sessionId, answer);
+				settle(sessionId, requestId, outcome, error, extra);
+			});
+		};
+		const claimStates = (daemon: ScriptedDaemon) => daemon.claims.map((entry) => entry.state);
+		const sessionIdOf = (daemon: ScriptedDaemon) => daemon.claims[0]!.sessionId;
+
+		it("claims the work period before PI WEB accepts the child, takes the result from the ledger and returns the claim", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = completeOnPrompt(daemon, "the answer");
+			const result = await runWaiting(daemon, "Do the work");
+			assert.equal(result.exitCode, 0, result.error);
+			assert.match(String(result.finalOutput), /the answer/);
+			assert.deepEqual(claimStates(daemon), ["awaiting", "returned"]);
+			assert.equal(daemon.claims[0]?.requestsBefore, daemon.requests.findIndex((entry) => entry.url === "/sessions"), "awaiting precedes the request that accepts the child");
+			assert.deepEqual(daemon.requests.find((entry) => entry.url === "/sessions")?.body?.tracked, true);
+			assert.equal(readWebChildLedger(sessionIdOf(daemon))?.launchResult?.outcome, "completed");
+			assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), "nothing is aborted or stopped");
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("applies the acceptance the companion judged instead of judging it again", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const judged = { status: "passed", evidenceStatus: "passed", explicit: false, effectiveAcceptance: { level: "none", explicit: false }, criteria: [], runtimeChecks: [{ id: "judged-by-the-companion", status: "passed", message: "ok" }], verifyRuns: [] };
+			daemon.onPrompt = completeOnPrompt(daemon, "the answer", "completed", { acceptance: judged });
+			const result = await runWaiting(daemon, "Do the work");
+			assert.equal(result.exitCode, 0, result.error);
+			assert.deepEqual(result.acceptance, judged);
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("does not judge the acceptance itself when the companion recorded none for the result", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = completeOnPrompt(daemon, "the answer");
+			const marker = path.join(daemon.root, "verify-ran");
+			const result = await runWaiting(daemon, "Do the work", {
+				acceptance: { level: "verified", verify: [{ id: "marker", command: `${process.execPath} -e "require('node:fs').writeFileSync(process.argv[1], 'ran')" ${JSON.stringify(marker)}` }] },
+			});
+			assert.equal(readWebChildLedger(sessionIdOf(daemon))?.launchResult?.outcome, "completed");
+			assert.ok(!fs.existsSync(marker), "the verify command of the agent did not run in the parent");
+			assert.equal(result.acceptance?.status, "rejected");
+			assert.equal(result.acceptance?.runtimeChecks[0]?.id, "web-launch-acceptance");
+			assert.deepEqual(claimStates(daemon), ["awaiting", "returned"]);
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("reports a request that left no result as a failure, and releases the claim so the notice wakes the parent", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = (sessionId, body) => setImmediate(() => {
+				const requestId = claim(sessionId, body.text);
+				turn(daemon, sessionId, "the answer");
+				updateWebChildLedger(sessionId, { state: "settled", lastTurn: { requestIds: [requestId!], outcome: "completed", at: new Date().toISOString() } });
+				publishWebChildEvent(sessionId, { type: "pi_subagents_turn_settled", requestIds: [requestId], outcome: "completed" });
+			});
+			const result = await runWaiting(daemon, "Do the work");
+			assert.equal(result.exitCode, 1);
+			assert.equal(result.error, "The child did not record the result of its request.");
+			assert.deepEqual(claimStates(daemon), ["awaiting", "released"]);
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("fails without creating a child when the claim cannot be recorded, and keeps its result when releasing or returning fails", async () => {
+			const refused = await daemonForTest();
+			refused.failClaim = (state) => state === "awaiting" ? new Error("the parent branch cannot be written") : undefined;
+			const failed = await runWaiting(refused, "Do the work");
+			assert.equal(failed.exitCode, 1);
+			assert.match(String(failed.error), /the parent branch cannot be written/);
+			assert.ok(!refused.requests.some((entry) => entry.url === "/sessions"), "no child is created");
+
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.failClaim = (state) => state === "returned" ? new Error("the parent branch cannot be written") : undefined;
+			daemon.onPrompt = completeOnPrompt(daemon, "the answer");
+			const result = await runWaiting(daemon, "Do the work");
+			assert.equal(result.exitCode, 0, result.error);
+			assert.match(String(result.finalOutput), /the answer/);
+			assert.deepEqual(claimStates(daemon), ["awaiting"], "the claim stays awaiting");
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+
+			const lost = await daemonForTest();
+			lost.onOpen = readyOnOpen(lost);
+			lost.failClaim = (state) => state === "released" ? new Error("the parent branch cannot be written") : undefined;
+			lost.onPrompt = (sessionId) => setImmediate(() => { publishWebChildEvent(sessionId, { type: "session_shutdown", reason: "closed under the run" }); });
+			const released = await runWaiting(lost, "Do the work");
+			assert.equal(released.exitCode, 1);
+			assert.match(String(released.error), /runtime closed \(closed under the run\)/);
+			assert.deepEqual(claimStates(lost), ["awaiting"], "a failed release is only logged");
+			publishWebCompanionState(sessionIdOf(lost), undefined);
+		});
+
+		it("releases the claim when the wait ends without a result and no signal asked for it", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = (sessionId, body) => setImmediate(() => {
+				claim(sessionId, body.text);
+				publishWebChildEvent(sessionId, { type: "session_shutdown", reason: "closed under the run" });
+			});
+			const result = await runWaiting(daemon, "Do the work");
+			assert.equal(result.exitCode, 1);
+			assert.deepEqual(claimStates(daemon), ["awaiting", "released"]);
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("takes structured output and its artifacts from the result of the request, and fails a run without the call", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const schema = { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] };
+			const structuredRuntime = () => createStructuredOutputRuntime(schema as never, fs.mkdtempSync(path.join(daemon.root, "structured-")));
+			daemon.onPrompt = completeOnPrompt(daemon, "the answer", "completed", { structuredOutput: { value: { answer: 42 } } });
+			const runtime = structuredRuntime();
+			const result = await runWaiting(daemon, "Do the work", { structuredOutput: runtime });
+			assert.equal(result.exitCode, 0, result.error);
+			assert.deepEqual(result.structuredOutput, { answer: 42 });
+			assert.deepEqual(JSON.parse(fs.readFileSync(runtime.outputPath, "utf8")), { answer: 42 }, "the artifacts are written by the parent");
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+
+			const missing = await daemonForTest();
+			missing.onOpen = readyOnOpen(missing);
+			missing.onPrompt = completeOnPrompt(missing, "the answer", "failed", { structuredOutputError: MISSING_STRUCTURED_OUTPUT_CALL_ERROR }, MISSING_STRUCTURED_OUTPUT_CALL_ERROR);
+			const failed = await runWaiting(missing, "Do the work", { structuredOutput: structuredRuntime() });
+			assert.equal(failed.exitCode, 1);
+			assert.equal(failed.error, MISSING_STRUCTURED_OUTPUT_CALL_ERROR);
+			assert.equal(failed.structuredOutputFailed, true);
+			publishWebCompanionState(sessionIdOf(missing), undefined);
+		});
+
+		it("names the claim of the output path to the companion and reports an output the companion could not save", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const outputPath = path.join(daemon.root, "out.md");
+			const changed = "Output path changed after it was claimed.";
+			daemon.onPrompt = completeOnPrompt(daemon, "", "failed", { outputFatal: true, outputSaveError: changed }, changed);
+			const result = await runWaiting(daemon, "Do the work", { outputPath, outputClaimPath: path.join(daemon.root, "claimed.md") });
+			const policy = acceptedPolicy(daemon, 0);
+			assert.equal(policy.asyncReport?.outputPath, outputPath);
+			assert.equal(policy.asyncReport?.outputClaimPath, path.join(daemon.root, "claimed.md"));
+			assert.equal(result.exitCode, 1);
+			assert.match(String(result.error), /Output path changed after it was claimed\./);
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+
+			const saved = await daemonForTest();
+			saved.onOpen = readyOnOpen(saved);
+			saved.onPrompt = completeOnPrompt(saved, "the answer", "completed", { finalOutput: "the answer", savedOutputPath: outputPath });
+			const done = await runWaiting(saved, "Do the work", { outputPath });
+			assert.equal(done.exitCode, 0, done.error);
+			assert.equal(done.savedOutputPath, outputPath);
+			publishWebCompanionState(sessionIdOf(saved), undefined);
+		});
+
+		it("reads the failure a companion recorded for a timeout of the run or of a tool as the result of the call", async () => {
+			for (const [reason, timeoutMs] of [["Subagent timed out after 5000ms.", 5000], ["Tool 'read' exceeded its timeout of 300ms.", 5000]] as const) {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.onPrompt = completeOnPrompt(daemon, "partial", "failed", {}, reason);
+				const result = await runWaiting(daemon, "Do the work", { timeoutMs });
+				assert.equal(result.exitCode, 1);
+				assert.equal(result.timedOut, true);
+				assert.equal(result.error, reason);
+				assert.match(String(result.finalOutput), new RegExp(`^Subagent timed out after ${timeoutMs}ms\\.\\n\\nRecovery summary:`), "the output is the one runSync gives for a timeout of the run and for one of a tool");
+				assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/abort")), "the parent aborts nothing");
+				publishWebCompanionState(sessionIdOf(daemon), undefined);
+			}
+		});
+
+		it("reports the timeout that closed the request as a run that timed out, though the report before it lacked the structured output", async () => {
+			const schema = { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] };
+			for (const reason of ["Subagent timed out after 5000ms.", "Tool 'read' exceeded its timeout of 300ms."]) {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.onPrompt = completeOnPrompt(daemon, "partial", "failed", { structuredOutputError: MISSING_STRUCTURED_OUTPUT_CALL_ERROR }, reason);
+				const result = await runWaiting(daemon, "Do the work", { timeoutMs: 5000, structuredOutput: createStructuredOutputRuntime(schema as never, fs.mkdtempSync(path.join(daemon.root, "structured-"))) });
+				assert.equal(result.exitCode, 1);
+				assert.equal(result.timedOut, true, reason);
+				assert.equal(result.error, reason);
+				assert.equal(result.structuredOutputFailed, undefined, "the timeout is the cause, not the missing call");
+				publishWebCompanionState(sessionIdOf(daemon), undefined);
+			}
+		});
+
+		it("does not abort the child after its agent_settled while the request that carries the task stays open", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = (sessionId, body) => setImmediate(() => {
+				const requestId = claim(sessionId, body.text);
+				turn(daemon, sessionId, "the answer");
+				publishWebChildEvent(sessionId, { type: "compaction_start", reason: "manual" });
+				// The compaction takes longer than the grace period of the parent's own drain.
+				setTimeout(() => {
+					publishWebChildEvent(sessionId, { type: "compaction_end", reason: "manual", willRetry: false });
+					settle(sessionId, requestId, "completed");
+				}, 2500);
+			});
+			const result = await runWaiting(daemon, "Do the work");
+			assert.equal(result.exitCode, 0, result.error);
+			assert.match(String(result.finalOutput), /the answer/);
+			assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), "nothing aborts the child before its request closes");
+			assert.deepEqual(claimStates(daemon), ["awaiting", "returned"]);
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("does not judge the acceptance itself when the wait ended without a result of the request", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = (sessionId, body) => { claim(sessionId, body.text); };
+			const marker = path.join(daemon.root, "verify-ran");
+			const factory = factoryFor(daemon);
+			const waiting = runSync(daemon.root, makeAgentConfigs(["worker"]), "worker", "Do the work", {
+				runId: "no-result-run", waitToolEnabled: false,
+				sessionFile: allocateWebChildSessionFile(daemon.root).sessionFile,
+				childSessionFactory: factory,
+				acceptance: { level: "verified", verify: [{ id: "marker", command: `${process.execPath} -e "require('node:fs').writeFileSync(process.argv[1], 'ran')" ${JSON.stringify(marker)}` }] },
+			} as never);
+			for (let attempt = 0; attempt < 200 && !daemon.requests.some((entry) => entry.url.endsWith("/prompt")); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			await factory.dispose();
+			const result = await waiting;
+			assert.equal(result.exitCode, 1);
+			assert.ok(!fs.existsSync(marker), "the verify command of the agent did not run while the child may still work");
+			assert.equal(result.acceptance?.status, "rejected");
+			assert.equal(result.acceptance?.runtimeChecks[0]?.id, "web-launch-result");
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("ends the wait on the signal of the call without aborting the child that accepted its task", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const controller = new AbortController();
+			daemon.onPrompt = (sessionId, body) => setImmediate(() => {
+				claim(sessionId, body.text);
+				setTimeout(() => controller.abort(), 30);
+			});
+			const result = await runWaiting(daemon, "Do the work", { signal: controller.signal, parentSignal: controller.signal });
+			assert.equal(result.exitCode, 1);
+			assert.equal(result.error, "Subagent stopped before completion.");
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), "PI WEB aborts the child on Stop, the call does not");
+			assert.deepEqual(claimStates(daemon), ["awaiting"], "the claim stays for PI WEB");
+			assert.equal(readWebChildLedger(sessionIdOf(daemon))?.state, "prepared", "the child's own state file is not touched");
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("cancels the launch when the signal comes before the child accepted its task", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.promptDelayMs = 400;
+			const controller = new AbortController();
+			setTimeout(() => controller.abort(), 100);
+			const result = await runWaiting(daemon, "Do the work", { signal: controller.signal, parentSignal: controller.signal });
+			assert.equal(result.exitCode, 1);
+			for (let attempt = 0; attempt < 100 && !daemon.requests.some((entry) => entry.url.endsWith("/stop")); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+			const sessionId = sessionIdOf(daemon);
+			assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/abort`), "the request that may have reached the child is aborted");
+			assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/stop`), "the child that never worked is stopped");
+			assert.equal(readWebChildLedger(sessionId)?.state, "failed");
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("ends a launch by the run timeout when the child never accepted the task", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.promptDelayMs = 1500;
+			const result = await runWaiting(daemon, "Do the work", { timeoutMs: 200 });
+			const sessionId = sessionIdOf(daemon);
+			assert.equal(result.exitCode, 1);
+			assert.equal(result.timedOut, true);
+			assert.equal(result.error, "Subagent timed out after 200ms.");
+			for (let attempt = 0; attempt < 100 && !daemon.requests.some((entry) => entry.url.endsWith("/stop")); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/abort`), "the request that may have reached the child is aborted");
+			assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/stop`), "the child that never worked is stopped");
+			const ledger = readWebChildLedger(sessionId);
+			assert.equal(ledger?.state, "failed");
+			assert.equal(ledger?.error, "Subagent timed out after 200ms.");
+			assert.deepEqual(claimStates(daemon), ["awaiting", "returned"], "the result of the limit reached the call, so PI WEB must not wake the parent for the stop");
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("leaves the run timeout to the companion once the child accepted the task", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = (sessionId, body) => setImmediate(() => {
+				const requestId = claim(sessionId, body.text);
+				setTimeout(() => settle(sessionId, requestId, "failed", "Subagent timed out after 200ms."), 400);
+			});
+			const result = await runWaiting(daemon, "Do the work", { timeoutMs: 200 });
+			assert.equal(result.timedOut, true);
+			assert.equal(result.error, "Subagent timed out after 200ms.");
+			assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), "the parent aborts nothing: the companion enforces the timeout");
+			publishWebCompanionState(sessionIdOf(daemon), undefined);
+		});
+
+		it("creates no child for a signal that is already set", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const controller = new AbortController();
+			controller.abort();
+			const result = await runWaiting(daemon, "Do the work", { signal: controller.signal, parentSignal: controller.signal });
+			assert.equal(result.exitCode, 1);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions" || entry.url.endsWith("/prompt")));
+			assert.deepEqual(daemon.claims, []);
+		});
+
+		it("aborts the child when the timer of its workflowScript ends the step while the call goes on", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const stepSignal = new AbortController();
+			const callSignal = new AbortController();
+			daemon.onPrompt = (sessionId, body) => setImmediate(() => {
+				claim(sessionId, body.text);
+				setTimeout(() => stepSignal.abort(), 30);
+			});
+			const result = await runWaiting(daemon, "Do the work", { signal: stepSignal.signal, parentSignal: callSignal.signal });
+			assert.equal(result.exitCode, 1);
+			const sessionId = sessionIdOf(daemon);
+			for (let attempt = 0; attempt < 100 && !daemon.requests.some((entry) => entry.url.endsWith("/abort")); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/abort`), "the timer of the script aborts the child of its step");
+			assert.deepEqual(claimStates(daemon), ["awaiting"]);
+			publishWebCompanionState(sessionId, undefined);
+		});
 	});
 
 	it("refuses to recreate corrupt or unreadable ledgers without overwriting them", async () => {
@@ -1171,25 +1666,31 @@ describe("PI WEB adapter contract", () => {
 		}
 	});
 
-	it("hands a foreground child to PI WEB untracked, opens it only through that request and refuses an old daemon", async () => {
+	it("hands every child to PI WEB tracked and labelled, opens it only through that request and refuses an old daemon", async () => {
 		const daemon = await daemonForTest();
 		daemon.onOpen = readyOnOpen(daemon);
 		const child = await factoryFor(daemon).create(launch(daemon));
 		const accepts = daemon.requests.filter((entry) => entry.url === "/sessions");
 		assert.equal(accepts.length, 1);
-		assert.deepEqual(accepts[0]?.body, { cwd: daemon.root, sessionFile: child.sessionFile });
+		assert.deepEqual(accepts[0]?.body, { cwd: daemon.root, sessionFile: child.sessionFile, tracked: true, label: "worker, pi-subagents run run-1" });
 		assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/status")), "an accepted file is not opened a second time");
-		assert.equal(readWebChildLedger(child.sessionId)?.mode, "sync");
+		assert.equal(readWebChildLedger(child.sessionId)?.mode, "async");
 		const header = JSON.parse(fs.readFileSync(child.sessionFile!, "utf8").split("\n")[0]!);
 		assert.equal(header.parentSession, parentFile(daemon));
 		publishWebCompanionState(child.sessionId, undefined);
 
-		daemon.capabilities = [];
 		const old = await daemonForTest();
 		old.capabilities = [];
 		const request = launch(old);
-		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p020 or later/);
+		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p021 or later/);
 		assert.ok(!fs.existsSync((request.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot accept it");
+
+		const unclaiming = await daemonForTest();
+		unclaiming.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
+		const claimless = launch(unclaiming);
+		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p021 or later/);
+		assert.ok(!fs.existsSync((claimless.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot record claims");
+		assert.deepEqual(unclaiming.claims, [], "nothing is claimed either");
 	});
 
 	it("keeps the file of a child PI WEB may have opened and removes it only after an explicit refusal", async () => {
@@ -1201,6 +1702,7 @@ describe("PI WEB adapter contract", () => {
 			const file = (request.storage as { sessionFile: string }).sessionFile;
 			await assert.rejects(factoryFor(daemon).create(request), /PI WEB could not accept the child session/);
 			assert.equal(fs.existsSync(file), refusal.kept, `HTTP ${refusal.status}`);
+			assert.deepEqual(daemon.claims.map((entry) => entry.state), refusal.kept ? ["awaiting"] : ["awaiting", "released"], `the claim of a child PI WEB refused is released, HTTP ${refusal.status}`);
 			const sessionId = path.basename(file).split("_")[1]!.replace(/\.jsonl$/, "");
 			assert.equal(readWebChildLedger(sessionId)?.state, "failed");
 			assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/prompt")));
@@ -1254,7 +1756,6 @@ describe("PI WEB adapter contract", () => {
 		const { launchRequestId, ...reportBody } = verified.policy.asyncReport ?? {};
 		assert.deepEqual(reportBody, { outputPath: path.join(daemon.root, "out.md"), acceptance: { level: "none" } });
 		assert.equal(String(prompt?.body?.text).match(/pi-subagents-request:([a-zA-Z0-9-]+)/)?.[1], launchRequestId, "the policy names the request that carries the task");
-		assert.equal(webChildChannel(started.sessionId).live, undefined, "the launching run is not handed over");
 		assert.equal(webChildChannel(started.sessionId).listeners.size, 0, "nothing observes the child any more");
 		assert.equal(factory.children.size, 0);
 		assert.equal(observed, 1);
@@ -1263,48 +1764,60 @@ describe("PI WEB adapter contract", () => {
 		publishWebCompanionState(started.sessionId, undefined);
 	});
 
-	it("hands the hooks of a synchronous run to the registry before PI WEB restores the accepted file", async () => {
+	it("claims the work period before PI WEB can open the file, also when it opens it inside the accepting request", async () => {
 		const daemon = await daemonForTest();
 		daemon.openBeforeReply = true;
 		daemon.onOpen = readyOnOpen(daemon);
 		const hooks = [{ name: "structured-output", factory: () => {} }];
 		const child = await factoryFor(daemon).create(launch(daemon, { hooks }));
 		try {
-			const live = daemon.liveAtOpen.get(child.sessionId!);
-			assert.ok(live, "the registry holds the launch when the daemon opens the file");
-			assert.equal(live.hooks, hooks);
-			assert.equal(webChildChannel(child.sessionId!).live?.hooks, hooks, "and until the run is released");
+			assert.deepEqual(daemon.claims.map((entry) => [entry.sessionId, entry.state]), [[child.sessionId, "awaiting"]]);
+			assert.equal(daemon.claims[0]?.requestsBefore, daemon.requests.findIndex((entry) => entry.url === "/sessions"), "the claim precedes the request that accepts the file");
+			assert.equal(readWebChildLedger(child.sessionId)?.mode, "async");
 		} finally { await child.dispose(); }
-		assert.equal(webChildChannel(child.sessionId!).live, undefined);
-
-		const asynchronous = await daemonForTest();
-		asynchronous.openBeforeReply = true;
-		asynchronous.onOpen = readyOnOpen(asynchronous);
-		asynchronous.onPrompt = (sessionId, body) => setImmediate(() => { claim(sessionId, body.text); });
-		const started = await factoryFor(asynchronous).startAsync(launch(asynchronous, { hooks }), { task: "Task: do it", report: {} });
-		assert.equal(asynchronous.liveAtOpen.get(started.sessionId), undefined, "an asynchronous child restores its runtime from the policy");
-		publishWebCompanionState(started.sessionId, undefined);
+		publishWebCompanionState(child.sessionId, undefined);
 	});
 
-	it("does not leave the hooks of a refused synchronous launch in the registry", async () => {
+	it("creates no child when the claim of its work period cannot be recorded", async () => {
 		const daemon = await daemonForTest();
-		daemon.refuseAccept = { status: 400, body: { error: "refused" } };
-		const request = launch(daemon, { hooks: [{ name: "structured-output", factory: () => {} }] });
+		daemon.failClaim = (state) => state === "awaiting" ? new Error("the parent session cannot append the claim") : undefined;
+		const request = launch(daemon);
 		const file = (request.storage as { sessionFile: string }).sessionFile;
-		await assert.rejects(factoryFor(daemon).create(request), /PI WEB hosting: /);
-		assert.equal(webChildChannel(path.basename(file).split("_")[1]!.replace(/\.jsonl$/, "")).live, undefined);
+		await assert.rejects(factoryFor(daemon).create(request), /the parent session cannot append the claim/);
+		assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB is not asked to accept the file");
+		assert.equal(fs.existsSync(file), false);
+		assert.equal(readWebChildLedger(path.basename(file).split("_")[1]!.replace(/\.jsonl$/, "")), undefined);
 	});
 
-	it("does not leave the hooks of a synchronous launch whose session file cannot be prepared", async () => {
+	it("marks the child failed and releases the claim when its session file cannot be prepared", async () => {
 		const daemon = await daemonForTest();
 		const request = launch(daemon, { hooks: [{ name: "structured-output", factory: () => {} }] });
 		const file = (request.storage as { sessionFile: string }).sessionFile;
 		const sessionId = path.basename(file).split("_")[1]!.replace(/\.jsonl$/, "");
 		fs.writeFileSync(path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`), "");
 		await assert.rejects(factoryFor(daemon).create(request), /PI WEB hosting: .*EEXIST/);
-		assert.equal(webChildChannel(sessionId).live, undefined);
+		assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "released"], "PI WEB never learned of the child, so its claim is released");
 		assert.equal(readWebChildLedger(sessionId)?.state, "failed");
 		assert.equal(fs.existsSync(file), false);
+
+		const unwritable = await daemonForTest();
+		const ledgerDir = webChildLedgerDir();
+		const saved = `${ledgerDir}.saved-${process.pid}`;
+		const hadDir = fs.existsSync(ledgerDir);
+		if (hadDir) fs.renameSync(ledgerDir, saved);
+		unwritable.failClaim = (state) => {
+			if (state === "awaiting") fs.writeFileSync(ledgerDir, "");
+			return undefined;
+		};
+		try {
+			const blocked = launch(unwritable);
+			await assert.rejects(factoryFor(unwritable).create(blocked), /EEXIST|ENOTDIR/);
+			assert.deepEqual(unwritable.claims.map((entry) => entry.state), ["awaiting", "released"], "a child whose first ledger cannot be written was never accepted either");
+			assert.ok(!unwritable.requests.some((entry) => entry.url === "/sessions"), "PI WEB is not asked to accept the file");
+		} finally {
+			fs.rmSync(ledgerDir, { force: true });
+			if (hadDir) fs.renameSync(saved, ledgerDir);
+		}
 	});
 
 	it("does not abort an asynchronous child that claimed its task while the answer to the prompt is still pending", async () => {
@@ -1315,13 +1828,383 @@ describe("PI WEB adapter contract", () => {
 		const factory = factoryFor(daemon);
 		const starting = factory.startAsync(launch(daemon), { task: "Task: do it", report: {} });
 		for (let attempt = 0; attempt < 100 && !daemon.requests.some((entry) => entry.url.endsWith("/prompt")); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
-		assert.equal(factory.children.size, 1, "the child is still held by the launch");
+		assert.equal((await starting).runId, "run-1", "the launch returns at the claim, without the answer to the prompt");
+		assert.equal(factory.children.size, 0, "the claimed child is not held by the launch any more");
 		await factory.dispose();
 		assert.deepEqual(daemon.requests.filter((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), [], "closing the parent leaves the claimed task running");
-		assert.equal((await starting).runId, "run-1");
-		assert.equal(factory.children.size, 0);
-		assert.equal(webChildChannel((await starting).sessionId).listeners.size, 0, "nothing observes the child any more");
+		const channel = webChildChannel((await starting).sessionId);
+		for (let attempt = 0; attempt < 100 && channel.listeners.size > 0; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(channel.listeners.size, 0, "nothing observes the child once the answer to the prompt came");
 		publishWebCompanionState((await starting).sessionId, undefined);
+	});
+
+	it("fails an asynchronous launch by the run timeout when the child never accepted the task", async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		daemon.promptDelayMs = 1500;
+		const request = launch(daemon);
+		const sessionId = path.basename((request.storage as { sessionFile: string }).sessionFile).split("_")[1]!.replace(/\.jsonl$/, "");
+		await assert.rejects(
+			factoryFor(daemon).startAsync(request, { task: "Task: do it", report: { timeoutMs: 200, deadlineAt: Date.now() + 200 } }),
+			(error: Error) => error.message === "Subagent timed out after 200ms.",
+		);
+		assert.ok(await requestSent(daemon, `/sessions/${sessionId}/abort`), "the request that may have reached the child is aborted");
+		assert.ok(await requestSent(daemon, `/sessions/${sessionId}/stop`), "the child that never worked is stopped");
+		assert.equal(readWebChildLedger(sessionId)?.state, "failed");
+		assert.equal(readWebChildLedger(sessionId)?.error, "Subagent timed out after 200ms.");
+		publishWebCompanionState(sessionId, undefined);
+	});
+
+	it("still fails an asynchronous launch by the run timeout after the parent closed before the child accepted the task", { timeout: 20_000 }, async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		daemon.promptDelayMs = 1500;
+		const request = launch(daemon);
+		const sessionId = path.basename((request.storage as { sessionFile: string }).sessionFile).split("_")[1]!.replace(/\.jsonl$/, "");
+		const factory = factoryFor(daemon);
+		const starting = factory.startAsync(request, { task: "Task: do it", report: { timeoutMs: 300, deadlineAt: Date.now() + 300 } });
+		const outcome = assert.rejects(starting, (error: Error) => error.message === "Subagent timed out after 300ms.");
+		for (let attempt = 0; attempt < 100 && !daemon.requests.some((entry) => entry.url.endsWith("/prompt")); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
+		await factory.dispose();
+		assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), "closing the parent alone cancels nothing");
+		await outcome;
+		assert.ok(await requestSent(daemon, `/sessions/${sessionId}/abort`), "the request that may have reached the child is aborted");
+		assert.ok(await requestSent(daemon, `/sessions/${sessionId}/stop`), "the child that never worked is stopped");
+		assert.equal(readWebChildLedger(sessionId)?.state, "failed");
+		assert.equal(readWebChildLedger(sessionId)?.error, "Subagent timed out after 300ms.");
+		publishWebCompanionState(sessionId, undefined);
+	});
+
+	it("cancels the launch of a child whose task did not reach it: the child is stopped and its ledger fails, waiting or not", async () => {
+		for (const kind of ["awaited", "asynchronous"]) {
+			const daemon = await daemonForTest();
+			const ready = readyOnOpen(daemon);
+			// Like the real companion, it lets a request that no claim won be cancelled, so the failed POST refuses it.
+			daemon.onOpen = (sessionId, file) => {
+				ready(sessionId, file);
+				const handle = webChildChannel(sessionId).companion;
+				if (handle) handle.cancelRequest = () => true;
+			};
+			daemon.promptStatus = 500;
+			const request = launch(daemon);
+			const sessionId = path.basename((request.storage as { sessionFile: string }).sessionFile).split("_")[1]!.replace(/\.jsonl$/, "");
+			const factory = factoryFor(daemon);
+			await assert.rejects(async () => {
+				if (kind === "awaited") await (await factory.startAwaited(request, { report: {} })).prompt("Task: do it");
+				else await factory.startAsync(request, { task: "Task: do it", report: {} });
+			}, /PI WEB prompt failed: .*prompt refused by PI WEB/, kind);
+			assert.ok(await requestSent(daemon, `/sessions/${sessionId}/stop`), `${kind}: the child that never got its task is stopped`);
+			assert.equal(readWebChildLedger(sessionId)?.state, "failed", kind);
+			assert.match(String(readWebChildLedger(sessionId)?.error), /prompt refused by PI WEB/, kind);
+			publishWebCompanionState(sessionId, undefined);
+		}
+	});
+
+	describe("the run limit of a launch covers everything up to the claim of its task", () => {
+		const limit = (ms: number) => ({ timeoutMs: ms, deadlineAt: Date.now() + ms });
+		const timedOut = (ms: number) => `Subagent timed out after ${ms}ms.`;
+		const sessionIdFor = (request: ChildSessionLaunch) => path.basename((request.storage as { sessionFile: string }).sessionFile).split("_")[1]!.replace(/\.jsonl$/, "");
+		const stopped = (daemon: ScriptedDaemon, sessionId: string) => requestSent(daemon, `/sessions/${sessionId}/stop`);
+		/** An asynchronous child is not claimed; the result of the limit reaches a waiting call, so PI WEB must not wake the parent. */
+		const assertMarks = (daemon: ScriptedDaemon, sessionId: string, kind: string, message: string): void => {
+			assert.deepEqual(daemon.claims.filter((entry) => entry.sessionId === sessionId).map((entry) => entry.state), kind === "awaited" ? ["awaiting", "returned"] : [], message);
+		};
+		/** `send` is what hands a waiting child its task, which an asynchronous launch does while it is created. */
+		interface Launched { send(): Promise<void>; finish(): Promise<void> }
+		const starters: Record<string, (daemon: ScriptedDaemon, request: ChildSessionLaunch, report: object) => Promise<Launched>> = {
+			awaited: async (daemon, request, report) => {
+				const session = await factoryFor(daemon).startAwaited(request, { report });
+				return { send: () => session.prompt("Task: do it"), finish: () => session.dispose() };
+			},
+			asynchronous: async (daemon, request, report) => {
+				await factoryFor(daemon).startAsync(request, { task: "Task: do it", report });
+				return { send: async () => undefined, finish: async () => undefined };
+			},
+		};
+		/** The records of a failed cleanup of the child that the factory wrote to the log. */
+		const cleanupLog = (logged: ReturnType<typeof mock.method>, sessionId: string, route: "abort" | "stop") => logged.mock.calls.map((call) => call.arguments.map(String).join(" ")).filter((text) => text.includes("[pi-subagents]") && text.includes(sessionId) && text.includes(`/sessions/${sessionId}/${route}`));
+		const logWaited = async (logged: ReturnType<typeof mock.method>, sessionId: string, route: "abort" | "stop", count: number): Promise<boolean> => {
+			for (let attempt = 0; attempt < 200 && cleanupLog(logged, sessionId, route).length < count; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			return cleanupLog(logged, sessionId, route).length === count;
+		};
+		const endedByLimitQuickly = async (daemon: ScriptedDaemon, start: (daemon: ScriptedDaemon, request: ChildSessionLaunch, report: object) => Promise<Launched>, request: ChildSessionLaunch, ms: number): Promise<void> => {
+			const begun = Date.now();
+			await assert.rejects(async () => {
+				const started = await start(daemon, request, limit(ms));
+				await started.send();
+			}, (error: Error) => error.message === timedOut(ms));
+			assert.ok(Date.now() - begun < ms + 700, `the call ended at the limit, not with the cleanup (${Date.now() - begun}ms)`);
+		};
+		for (const [kind, start] of Object.entries(starters)) {
+			it(`ends an ${kind} launch at the limit while PI WEB is still accepting the child`, async () => {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.acceptDelayMs = 1500;
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				const begun = Date.now();
+				await assert.rejects(start(daemon, request, limit(200)), (error: Error) => error.message === timedOut(200));
+				assert.ok(Date.now() - begun < 900, `the launch ended at the limit, not with the answer of PI WEB (${Date.now() - begun}ms)`);
+				assert.ok(await stopped(daemon, sessionId), "the child PI WEB may be opening is stopped");
+				assert.equal(readWebChildLedger(sessionId)?.state, "failed");
+				assert.equal(readWebChildLedger(sessionId)?.error, timedOut(200));
+				assertMarks(daemon, sessionId, kind, "the limit returned its result to the call, also when PI WEB answers later");
+				publishWebCompanionState(sessionId, undefined);
+			});
+			it(`ends an ${kind} launch at the limit while the companion has not confirmed the child`, async () => {
+				const daemon = await daemonForTest();
+				const ready = readyOnOpen(daemon);
+				const timers: ReturnType<typeof setTimeout>[] = [];
+				daemon.onOpen = (sessionId, file) => { timers.push(setTimeout(() => ready(sessionId, file), 1500)); };
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				const begun = Date.now();
+				try {
+					await assert.rejects(start(daemon, request, limit(200)), (error: Error) => error.message === timedOut(200));
+					assert.ok(Date.now() - begun < 900, `the launch ended at the limit, not with the confirmation (${Date.now() - begun}ms)`);
+					assert.ok(await stopped(daemon, sessionId), "the child that never confirmed is stopped");
+					assert.equal(readWebChildLedger(sessionId)?.error, timedOut(200));
+					assertMarks(daemon, sessionId, kind, "the limit returned its result to the call");
+				} finally {
+					for (const timer of timers) clearTimeout(timer);
+					publishWebCompanionState(sessionId, undefined);
+				}
+			});
+			it(`does not wait for the answer of PI WEB to a task of an ${kind} launch the child has not accepted when the limit passes`, async () => {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.promptDelayMs = 1500;
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				const begun = Date.now();
+				await assert.rejects(async () => {
+					const started = await start(daemon, request, limit(300));
+					await started.send();
+				}, (error: Error) => error.message === timedOut(300));
+				assert.ok(Date.now() - begun < 1000, `the call ended at the limit, not with the answer to the prompt (${Date.now() - begun}ms)`);
+				assert.ok(await stopped(daemon, sessionId), "the child that never worked is stopped");
+				assertMarks(daemon, sessionId, kind, "the limit returned its result to the call");
+				publishWebCompanionState(sessionId, undefined);
+			});
+			it(`ends an ${kind} launch at the limit without waiting for slow answers to the cleanup of PI WEB`, async () => {
+				const daemon = await daemonForTest();
+				const ready = readyOnOpen(daemon);
+				const timers: ReturnType<typeof setTimeout>[] = [];
+				daemon.cleanupDelayMs = 2500;
+				for (const scenario of ["unconfirmed", "unaccepted"]) {
+					if (scenario === "unconfirmed") daemon.onOpen = (sessionId, file) => { timers.push(setTimeout(() => ready(sessionId, file), 2500)); };
+					else {
+						daemon.onOpen = ready;
+						daemon.promptDelayMs = 2500;
+					}
+					const request = launch(daemon);
+					const sessionId = sessionIdFor(request);
+					const begun = Date.now();
+					try {
+						await assert.rejects(async () => {
+							const started = await start(daemon, request, limit(300));
+							await started.send();
+						}, (error: Error) => error.message === timedOut(300));
+						assert.ok(Date.now() - begun < 1500, `${scenario}: the call ended at the limit, not with the answers to the cleanup (${Date.now() - begun}ms)`);
+						assert.equal(readWebChildLedger(sessionId)?.state, "failed", scenario);
+						assert.equal(readWebChildLedger(sessionId)?.error, timedOut(300), scenario);
+						assert.ok(await stopped(daemon, sessionId), `${scenario}: the child is still stopped`);
+					} finally {
+						for (const timer of timers) clearTimeout(timer);
+						publishWebCompanionState(sessionId, undefined);
+					}
+				}
+			});
+			it(`ends an ${kind} launch at the limit when the companion refused the child and the stop answers late`, async () => {
+				const logged = mock.method(console, "error", () => undefined);
+				const daemon = await daemonForTest();
+				daemon.onOpen = (sessionId) => { publishWebCompanionState(sessionId, companion(daemon, sessionId, { kind: "failed", reason: "refused by the test" })); };
+				daemon.cleanupDelayMs = 2500;
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				try {
+					await endedByLimitQuickly(daemon, start, request, 300);
+					assert.equal(readWebChildLedger(sessionId)?.state, "failed");
+					assert.ok(await stopped(daemon, sessionId), "the child is still stopped, in the background");
+					assertMarks(daemon, sessionId, kind, "the limit returned its result to the call");
+				} finally {
+					logged.mock.restore();
+					publishWebCompanionState(sessionId, undefined);
+				}
+			});
+			it(`logs the failed abort of the task of an ${kind} launch ended by the limit, though the stop succeeds`, async () => {
+				const logged = mock.method(console, "error", () => undefined);
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.promptDelayMs = 1500;
+				daemon.cleanupAnswer = (action) => action === "abort" ? 500 : undefined;
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				try {
+					await endedByLimitQuickly(daemon, start, request, 300);
+					assert.ok(await stopped(daemon, sessionId), "the child is stopped");
+					assert.ok(await logWaited(logged, sessionId, "abort", 1), "the failed abort is logged");
+					assert.match(cleanupLog(logged, sessionId, "abort")[0]!, /abort refused by PI WEB/);
+					assert.equal(cleanupLog(logged, sessionId, "stop").length, 0, "the successful stop is not logged");
+				} finally {
+					logged.mock.restore();
+					publishWebCompanionState(sessionId, undefined);
+				}
+			});
+			it(`logs the refused stop of the child of an ${kind} launch ended by the limit`, async () => {
+				const logged = mock.method(console, "error", () => undefined);
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.promptDelayMs = 1500;
+				daemon.cleanupAnswer = (action) => action === "stop" ? 500 : undefined;
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				try {
+					await endedByLimitQuickly(daemon, start, request, 300);
+					assert.ok(await logWaited(logged, sessionId, "stop", 1), "the refused stop is logged");
+					assert.match(cleanupLog(logged, sessionId, "stop")[0]!, /stop refused by PI WEB/);
+					assert.equal(cleanupLog(logged, sessionId, "abort").length, 0, "the successful abort is not logged");
+				} finally {
+					logged.mock.restore();
+					publishWebCompanionState(sessionId, undefined);
+				}
+			});
+			it(`logs the stop of the child of an ${kind} launch ended by the limit that fails with an exception of the request`, async () => {
+				const logged = mock.method(console, "error", () => undefined);
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.promptDelayMs = 1500;
+				daemon.cleanupAnswer = (action) => action === "stop" ? "drop" : undefined;
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				try {
+					await endedByLimitQuickly(daemon, start, request, 300);
+					assert.ok(await logWaited(logged, sessionId, "stop", 1), "the stop that lost its connection is logged");
+					assert.equal(cleanupLog(logged, sessionId, "abort").length, 0, "the successful abort is not logged");
+				} finally {
+					logged.mock.restore();
+					publishWebCompanionState(sessionId, undefined);
+				}
+			});
+			it(`logs the refused stop of a child PI WEB accepts after the limit ended an ${kind} launch`, async () => {
+				const logged = mock.method(console, "error", () => undefined);
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.acceptDelayMs = 1000;
+				daemon.cleanupAnswer = (action, attempt) => action === "stop" && attempt > 1 ? 500 : undefined;
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				try {
+					await endedByLimitQuickly(daemon, start, request, 200);
+					assert.ok(await stopped(daemon, sessionId), "the child PI WEB may be opening is stopped at the limit");
+					for (let attempt = 0; attempt < 200 && daemon.requests.filter((entry) => entry.url === `/sessions/${sessionId}/stop`).length < 2; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+					assert.equal(daemon.requests.filter((entry) => entry.url === `/sessions/${sessionId}/stop`).length, 2, "the child accepted after the limit is stopped again");
+					assert.ok(await logWaited(logged, sessionId, "stop", 1), "the refused late stop is logged");
+					assert.match(cleanupLog(logged, sessionId, "stop")[0]!, /stop refused by PI WEB/);
+				} finally {
+					logged.mock.restore();
+					publishWebCompanionState(sessionId, undefined);
+				}
+			});
+			it(`leaves an ${kind} launch the child claimed alone when the answer of PI WEB comes after the limit`, async () => {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.promptDelayMs = 900;
+				let requestId: string | undefined;
+				daemon.onPromptArrival = (sessionId, body) => { requestId = claim(sessionId, body.text); };
+				daemon.onPrompt = (sessionId) => setImmediate(() => settle(sessionId, requestId, "completed"));
+				const request = launch(daemon);
+				const sessionId = sessionIdFor(request);
+				const started = await start(daemon, request, limit(400));
+				try {
+					await started.send();
+					assert.deepEqual(daemon.requests.filter((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), [], "the accepted task is not cancelled by the limit");
+					assert.notEqual(readWebChildLedger(sessionId)?.state, "failed");
+				} finally {
+					await started.finish();
+					publishWebCompanionState(sessionId, undefined);
+				}
+			});
+		}
+		it("logs the refused stop of a launch the signal of the call cancelled before the claim", async () => {
+			const logged = mock.method(console, "error", () => undefined);
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.promptDelayMs = 1500;
+			daemon.cleanupAnswer = (action) => action === "stop" ? 500 : undefined;
+			const request = launch(daemon);
+			const sessionId = sessionIdFor(request);
+			const controller = new AbortController();
+			try {
+				const session = await factoryFor(daemon).startAwaited(request, { report: {}, signal: controller.signal });
+				const sending = session.prompt("Task: do it");
+				setTimeout(() => controller.abort(), 200);
+				await assert.rejects(sending, /cancelled before the child accepted its task/);
+				assert.ok(await logWaited(logged, sessionId, "stop", 1), "the refused stop is logged");
+				assert.match(cleanupLog(logged, sessionId, "stop")[0]!, /stop refused by PI WEB/);
+			} finally {
+				logged.mock.restore();
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
+	});
+
+	describe("a child that took its task does not make the call wait for the answer of PI WEB to the request", () => {
+		const sessionIdFor = (request: ChildSessionLaunch) => path.basename((request.storage as { sessionFile: string }).sessionFile).split("_")[1]!.replace(/\.jsonl$/, "");
+		const lateFailure = (logged: ReturnType<typeof mock.method>, sessionId: string) => logged.mock.calls.map((call) => call.arguments.map(String).join(" ")).filter((text) => text.includes("[pi-subagents]") && text.includes(sessionId) && text.includes(`/sessions/${sessionId}/prompt`) && text.includes("prompt refused by PI WEB"));
+		const lateFailureLogged = async (logged: ReturnType<typeof mock.method>, sessionId: string): Promise<number> => {
+			for (let attempt = 0; attempt < 300 && lateFailure(logged, sessionId).length === 0; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+			return lateFailure(logged, sessionId).length;
+		};
+		const slowErrorOnClaim = async (): Promise<{ daemon: ScriptedDaemon; request: ChildSessionLaunch; sessionId: string }> => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.promptDelayMs = 2500;
+			daemon.promptStatus = 500;
+			const request = launch(daemon);
+			return { daemon, request, sessionId: sessionIdFor(request) };
+		};
+
+		it("returns the id of an asynchronous child as soon as it claims the task and logs the late error of PI WEB", async () => {
+			const logged = mock.method(console, "error", () => undefined);
+			const { daemon, request, sessionId } = await slowErrorOnClaim();
+			daemon.onPromptArrival = (id, body) => { claim(id, body.text); };
+			try {
+				const begun = Date.now();
+				const started = await factoryFor(daemon).startAsync(request, { task: "Task: do it", report: {} });
+				assert.equal(started.sessionId, sessionId);
+				assert.ok(Date.now() - begun < 1500, `the call did not wait for the answer of PI WEB (${Date.now() - begun}ms)`);
+				assert.equal(await lateFailureLogged(logged, sessionId), 1, "the late error is logged");
+				assert.deepEqual(daemon.requests.filter((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), [], "the claimed task is not cancelled");
+				assert.notEqual(readWebChildLedger(sessionId)?.state, "failed");
+			} finally {
+				logged.mock.restore();
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
+
+		it("returns the result of a waiting call as soon as the request of the child closed and logs the late error of PI WEB", async () => {
+			const logged = mock.method(console, "error", () => undefined);
+			const { daemon, request, sessionId } = await slowErrorOnClaim();
+			daemon.onPromptArrival = (id, body) => {
+				const requestId = claim(id, body.text);
+				setTimeout(() => { turn(daemon, id, "the answer"); settle(id, requestId, "completed"); }, 200);
+			};
+			try {
+				const begun = Date.now();
+				const session = await factoryFor(daemon).startAwaited(request, { report: {} });
+				await session.prompt("Task: do it");
+				assert.ok(Date.now() - begun < 1500, `the call did not wait for the answer of PI WEB (${Date.now() - begun}ms)`);
+				assert.equal(session.awaited?.launchResult()?.outcome, "completed");
+				assert.equal(await lateFailureLogged(logged, sessionId), 1, "the late error is logged");
+				assert.deepEqual(daemon.requests.filter((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), [], "the outcome is not touched");
+				await session.dispose();
+			} finally {
+				logged.mock.restore();
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
 	});
 
 	it("asks for the queue snapshot of an observed child with its cwd and keeps one connection", async () => {
@@ -1352,9 +2235,9 @@ describe("PI WEB adapter contract", () => {
 			for (const id of [started.runId, started.sessionId, started.sessionId.slice(0, 12)]) {
 				const status = await executor.execute("status", { action: "status", id }, undefined, undefined, ctx);
 				assert.ok(!status.isError, textOf(status));
-				assert.match(textOf(status), new RegExp(`${started.sessionId} worker \\(run run-1, asynchronous\\)`));
+				assert.match(textOf(status), new RegExp(`${started.sessionId} worker \\(run run-1, tracked\\)`));
 			}
-			assert.match(textOf(await executor.execute("status", { action: "status" }, undefined, undefined, ctx)), /PI WEB children:\n- .* worker \(run run-1, asynchronous\)/);
+			assert.match(textOf(await executor.execute("status", { action: "status" }, undefined, undefined, ctx)), /PI WEB children:\n- .* worker \(run run-1, tracked\)/);
 
 			// An idle child gets a new turn, and the tool returns once the child accepted it.
 			const continued = await executor.execute("steer", { action: "steer", id: started.sessionId, message: "once more" }, undefined, undefined, ctx);
@@ -1396,7 +2279,7 @@ describe("PI WEB adapter contract", () => {
 		assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/stop`));
 		publishWebCompanionState(sessionId, undefined);
 	});
-	it("puts the run timeout of an asynchronous launch into the policy of its child and none into a foreground child's", async () => {
+	it("puts the run timeout, the tool timeout and the checkpoint of a launch into the policy of its child, a waiting one included", async () => {
 		const daemon = await daemonForTest();
 		daemon.onOpen = readyOnOpen(daemon);
 		daemon.onPrompt = settleOnPrompt(daemon, "done");
@@ -1416,8 +2299,23 @@ describe("PI WEB adapter contract", () => {
 			assert.equal(acceptedPolicy(daemon, 1).asyncReport?.timeoutMs, 45000);
 			await launched({ maxRuntimeMs: 50000 });
 			assert.equal(acceptedPolicy(daemon, 2).asyncReport?.timeoutMs, 50000);
+			const waiting = Date.now();
 			await launched({ async: false, timeoutMs: 60000 });
-			assert.equal(acceptedPolicy(daemon, 3).asyncReport, undefined, "a foreground child carries no asynchronous report");
+			const waited = acceptedPolicy(daemon, 3).asyncReport;
+			assert.equal(waited?.timeoutMs, 60000, "a waiting child carries the run timeout as well");
+			assert.ok(waited?.deadlineAt !== undefined && waited.deadlineAt >= waiting + 60000 && waited.deadlineAt <= Date.now() + 60000);
+			assert.equal(waited?.checkpointBeforeDeadlineMs, undefined);
+			assert.equal(waited?.toolTimeoutMs, undefined);
+			await launched({ async: false });
+			assert.equal(acceptedPolicy(daemon, 4).asyncReport?.timeoutMs, 30 * 60 * 1000, "without settings a waiting child gets the upstream foreground limit");
+			await launched({ async: false, timeoutMs: 60000, toolTimeoutMs: 1234, checkpointBeforeDeadlineMs: 5000 });
+			const limited = acceptedPolicy(daemon, 5).asyncReport;
+			assert.equal(limited?.toolTimeoutMs, 1234);
+			assert.equal(limited?.checkpointBeforeDeadlineMs, 5000);
+			assert.equal(limited?.acceptanceReportOptional, false);
+			await launched({ timeoutMs: 70000, toolTimeoutMs: 4321, checkpointBeforeDeadlineMs: 6000 });
+			const background = acceptedPolicy(daemon, 6).asyncReport;
+			assert.deepEqual([background?.toolTimeoutMs, background?.checkpointBeforeDeadlineMs], [4321, 6000]);
 		});
 	});
 
