@@ -18,15 +18,17 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, afterEach, describe, it, mock } from "node:test";
+import { fauxAssistantMessage, registerFauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai/compat";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createSubagentExecutor, DEFAULT_ASYNC_TIMEOUT_MS } from "../../src/runs/foreground/subagent-executor.ts";
 import { runSync } from "../../src/runs/foreground/execution.ts";
 import type { ChildSessionLaunch } from "../../src/runs/shared/child-session.ts";
 import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR, createStructuredOutputRuntime } from "../../src/runs/shared/structured-output.ts";
 import { createWebChildSessionFactory } from "../../src/web/child-session-factory.ts";
-import { PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
+import { PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
 import { disposeWebChildSessions, webChildSessionFactoryFor, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
-import { allocateWebChildSessionFile, findWebChildPolicyEntry, readWebChildLedger, updateWebChildLedger, verifyWebChildPolicy, webChildLedgerDir, type WebChildRequestResult } from "../../src/web/policy.ts";
+import { WEB_CHILD_POLICY_TYPE, allocateWebChildSessionFile, createWebChildPolicy, findWebChildPolicyEntry, readWebChildLedger, registerWebChildFork, releaseWebChildFork, takeWebFork, updateWebChildLedger, verifyWebChildPolicy, webChildFork, webChildLedgerDir, type WebChildRequestResult } from "../../src/web/policy.ts";
+import { prunedForkRecoveryPath } from "../../src/shared/pruned-fork.ts";
 import { continueWebChild, runWebSlashCommand } from "../../src/web/slash.ts";
 import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
 import { makeAgentConfigs } from "../support/helpers.ts";
@@ -159,7 +161,7 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 	const sessionFiles = new Map<string, string>();
 	const daemon: ScriptedDaemon = {
 		requests: [],
-		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY],
+		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY],
 		onOpen: () => {},
 		onPrompt: () => {},
 		promptDelayMs: 0,
@@ -366,7 +368,7 @@ function managementExecutor(daemon: ScriptedDaemon, remembered = false, running 
 	});
 }
 /** The executor of a parent that launches the agent `worker`, asynchronously unless a call says otherwise. */
-function launchingExecutor(daemon: ScriptedDaemon) {
+function launchingExecutor(daemon: ScriptedDaemon, options: { agents?: ReturnType<typeof makeAgentConfigs>; config?: Record<string, unknown> } = {}) {
 	const state = {
 		baseCwd: daemon.root, currentSessionId: parentFile(daemon), asyncJobs: new Map(), foregroundRuns: new Map(), foregroundControls: new Map(),
 		lastForegroundControlId: null, pendingForegroundControlNotices: new Map(), cleanupTimers: new Map(),
@@ -380,10 +382,10 @@ function launchingExecutor(daemon: ScriptedDaemon) {
 				if (customType === "pi-web.subsession.claim") daemon.claims.push({ sessionId: data.sessionId, state: data.state, requestsBefore: daemon.requests.length });
 			},
 		} as never,
-		state: state as never, config: { maxSubagentDepth: 2, control: {}, intercomBridge: {} } as never,
+		state: state as never, config: { maxSubagentDepth: 2, control: {}, intercomBridge: {}, ...options.config } as never,
 		asyncByDefault: true, tempArtifactsDir: daemon.root,
 		getSubagentSessionRoot: () => daemon.root, expandTilde: (value) => value,
-		discoverAgents: () => ({ agents: makeAgentConfigs(["worker"]) }),
+		discoverAgents: () => ({ agents: options.agents ?? makeAgentConfigs(["worker"]) }),
 	});
 }
 /** The policy of the n-th session file PI WEB was asked to accept. */
@@ -1682,15 +1684,22 @@ describe("PI WEB adapter contract", () => {
 		const old = await daemonForTest();
 		old.capabilities = [];
 		const request = launch(old);
-		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p021 or later/);
+		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p022 or later/);
 		assert.ok(!fs.existsSync((request.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot accept it");
 
 		const unclaiming = await daemonForTest();
 		unclaiming.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
 		const claimless = launch(unclaiming);
-		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p021 or later/);
+		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p022 or later/);
 		assert.ok(!fs.existsSync((claimless.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot record claims");
 		assert.deepEqual(unclaiming.claims, [], "nothing is claimed either");
+
+		const historyless = await daemonForTest();
+		historyless.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
+		const mixed = launch(historyless);
+		await assert.rejects(factoryFor(historyless).create(mixed), /does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*1\.202609\.0-p022 or later/);
+		assert.ok(!fs.existsSync((mixed.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot tell a child's own history");
+		assert.deepEqual(historyless.claims, [], "nothing is claimed either");
 	});
 
 	it("keeps the file of a child PI WEB may have opened and removes it only after an explicit refusal", async () => {
@@ -1707,6 +1716,766 @@ describe("PI WEB adapter contract", () => {
 			assert.equal(readWebChildLedger(sessionId)?.state, "failed");
 			assert.ok(!daemon.requests.some((entry) => entry.url.endsWith("/prompt")));
 		}
+	});
+
+	describe("a child forked from its parent", () => {
+		/** A fork prepared as upstream prepares it: its header, the parent's history and the recovery of its pruning. */
+		const preparedFork = (daemon: ScriptedDaemon) => {
+			const forksDir = path.join(daemon.root, path.basename(parentFile(daemon), ".jsonl"), "forks");
+			fs.mkdirSync(forksDir, { recursive: true });
+			const forkFile = path.join(forksDir, "2026-11-08T00-00-01-000Z_fork.jsonl");
+			const entries = [
+				{ type: "message", id: "u1", parentId: null, timestamp: "2026-11-08T00:00:00.000Z", message: { role: "user", content: "Remember: 42", timestamp: 1 } },
+				{ type: "message", id: "a1", parentId: "u1", timestamp: "2026-11-08T00:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "Noted." }], timestamp: 2 } },
+			];
+			const header = { type: "session", version: 3, id: "fork-1", timestamp: "2026-11-08T00:00:01.000Z", cwd: daemon.root, parentSession: parentFile(daemon) };
+			fs.writeFileSync(forkFile, `${[header, ...entries].map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+			fs.writeFileSync(prunedForkRecoveryPath(forkFile), "{\"version\":1}\n", { mode: 0o600 });
+			return { forksDir, forkFile, entries };
+		};
+		/** A parent whose file holds history up to the leaf `u1`, or no leaf at all (`null`). */
+		const forkingContext = (daemon: ScriptedDaemon, leaf: string | null = "u1"): ExtensionContext => {
+			const file = parentFile(daemon);
+			if (!fs.readFileSync(file, "utf8").includes("Remember: 42")) {
+				fs.appendFileSync(file, `${JSON.stringify({ type: "message", id: "u1", parentId: null, timestamp: "2026-11-08T00:00:00.000Z", message: { role: "user", content: "Remember: 42", timestamp: 1 } })}\n`);
+			}
+			const context = managementContext(daemon);
+			return { ...context, sessionManager: { ...context.sessionManager, getLeafId: () => leaf } } as unknown as ExtensionContext;
+		};
+		const forksDirOf = (daemon: ScriptedDaemon) => path.join(daemon.root, path.basename(parentFile(daemon), ".jsonl"), "forks");
+		/** The entries of the n-th session file PI WEB was asked to accept. */
+		const acceptedEntries = (daemon: ScriptedDaemon, index: number) => {
+			const accepted = daemon.requests.filter((entry) => entry.url === "/sessions")[index];
+			return fs.readFileSync(String(accepted?.body?.sessionFile), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		};
+		const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+
+		it("copies the history of the fork into the child's file and hands the pruning recovery over", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const { forksDir, forkFile, entries } = preparedFork(daemon);
+			fs.writeFileSync(path.join(forksDir, "other.jsonl"), "");
+			const request = launch(daemon);
+			const file = (request.storage as { sessionFile: string }).sessionFile;
+			const fork = takeWebFork(forkFile);
+			assert.ok(!fs.existsSync(forkFile) && !fs.existsSync(prunedForkRecoveryPath(forkFile)), "the fork is gone once its history is taken");
+			assert.deepEqual(fs.readdirSync(forksDir), ["other.jsonl"], "the forks directory stays while another fork is in it");
+			registerWebChildFork(file, fork);
+			const created = factoryFor(daemon).create(request);
+			// The call ends while its launch waits for PI WEB: the launch has taken the history already.
+			releaseWebChildFork(file);
+			const child = await created;
+			assert.equal(webChildFork(file), undefined, "the launch took the history out of the registry");
+			releaseWebChildFork(file);
+			assert.equal(webChildFork(file), undefined, "the end of the call leaves no mark for a launched child");
+			const [header, ...rest] = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+			assert.equal(header.id, child.sessionId);
+			assert.equal(header.parentSession, parentFile(daemon));
+			assert.deepEqual(rest.slice(0, entries.length), entries, "the child's branch starts with the parent's history");
+			assert.equal(rest[entries.length].type, "session_info");
+			assert.equal(rest[entries.length].parentId, "a1");
+			const recovery = prunedForkRecoveryPath(file);
+			assert.equal(fs.readFileSync(recovery, "utf8"), "{\"version\":1}\n");
+			assert.equal(fs.statSync(recovery).mode & 0o777, 0o600);
+			publishWebCompanionState(child.sessionId, undefined);
+		});
+
+		it("refuses the launch without a child file when the fork's history cannot be handed over, and removes what a refusal left", async () => {
+			const broken = await daemonForTest();
+			broken.onOpen = readyOnOpen(broken);
+			const request = launch(broken);
+			const file = (request.storage as { sessionFile: string }).sessionFile;
+			registerWebChildFork(file, takeWebFork(preparedFork(broken).forkFile));
+			const write = fsDefault.writeFileSync;
+			fsDefault.writeFileSync = ((target, data, options) => {
+				if (String(target) === prunedForkRecoveryPath(file)) throw new Error("ENOSPC recovery");
+				return write(target, data, options);
+			}) as typeof write;
+			syncBuiltinESMExports();
+			try {
+				await assert.rejects(factoryFor(broken).create(request), /PI WEB hosting: ENOSPC recovery/);
+			} finally {
+				fsDefault.writeFileSync = write;
+				syncBuiltinESMExports();
+			}
+			assert.ok(!fs.existsSync(file) && !fs.existsSync(prunedForkRecoveryPath(file)), "no child file is left");
+			assert.ok(!broken.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of the child");
+			assert.deepEqual(broken.claims.map((entry) => entry.state), ["awaiting", "released"]);
+
+			for (const kind of ["missing", "unremovable", "released"] as const) {
+				const failing = await daemonForTest();
+				failing.onOpen = readyOnOpen(failing);
+				const failed = launch(failing);
+				const failedFile = (failed.storage as { sessionFile: string }).sessionFile;
+				if (kind === "missing") registerWebChildFork(failedFile, takeWebFork(path.join(forksDirOf(failing), "missing.jsonl")));
+				if (kind === "unremovable") {
+					const { forkFile } = preparedFork(failing);
+					const rm = fsDefault.rmSync;
+					fsDefault.rmSync = ((target, options) => {
+						if (String(target) === forkFile) throw new Error("EBUSY fork");
+						return rm(target, options);
+					}) as typeof rm;
+					syncBuiltinESMExports();
+					try {
+						registerWebChildFork(failedFile, takeWebFork(forkFile));
+					} finally {
+						fsDefault.rmSync = rm;
+						syncBuiltinESMExports();
+					}
+				}
+				if (kind === "released") {
+					registerWebChildFork(failedFile, takeWebFork(preparedFork(failing).forkFile));
+					releaseWebChildFork(failedFile);
+				}
+				await assert.rejects(factoryFor(failing).create(failed), kind === "released" ? /the call that prepared the fork of the parent for this child has ended/ : kind === "missing" ? /could not take the fork of the parent/ : /could not take the fork of the parent.*EBUSY fork/);
+				assert.ok(!fs.existsSync(failedFile), "a fork child without its history never gets a file");
+				assert.equal(webChildFork(failedFile), undefined, "the refused launch dropped its fork or mark");
+				assert.ok(!failing.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of it");
+			}
+
+			const refusing = await daemonForTest();
+			refusing.onOpen = readyOnOpen(refusing);
+			refusing.refuseAccept = { status: 400, body: { error: "refused" } };
+			const refused = launch(refusing);
+			const refusedFile = (refused.storage as { sessionFile: string }).sessionFile;
+			registerWebChildFork(refusedFile, takeWebFork(preparedFork(refusing).forkFile));
+			const rm = fsDefault.rmSync;
+			fsDefault.rmSync = ((target, options) => {
+				if (String(target) === refusedFile) throw new Error("EBUSY child file");
+				return rm(target, options);
+			}) as typeof rm;
+			syncBuiltinESMExports();
+			try {
+				await assert.rejects(factoryFor(refusing).create(refused), (error: Error) => {
+					assert.match(error.message, /PI WEB could not accept the child session.*; the file PI WEB did not accept stays: .*EBUSY child file/);
+					assert.ok(error.message.includes(refusedFile));
+					return true;
+				});
+			} finally {
+				fsDefault.rmSync = rm;
+				syncBuiltinESMExports();
+			}
+			assert.ok(!fs.existsSync(prunedForkRecoveryPath(refusedFile)), "the recovery the child took over goes even when its file cannot");
+			fs.rmSync(refusedFile, { force: true });
+		});
+
+		it("launches context fork with the parent's history up to its leaf and leaves no fork behind", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "done");
+			await asDaemonProcess(daemon, async () => {
+				const result = await launchingExecutor(daemon).execute("fork", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, forkingContext(daemon));
+				assert.ok(!result.isError, resultText(result));
+			});
+			const entries = acceptedEntries(daemon, 0);
+			const remembered = entries.findIndex((entry) => entry.type === "message" && entry.message?.content === "Remember: 42");
+			assert.ok(remembered > 0, "the child's file holds the parent's history");
+			const info = entries.find((entry) => entry.type === "session_info");
+			assert.equal(info.parentId, entries[remembered].id);
+			assert.ok(!fs.existsSync(forksDirOf(daemon)), "the fork and its directory are gone");
+			publishWebCompanionState(daemon.claims[0]!.sessionId, undefined);
+		});
+
+		it("forks for an agent that defaults to fork and starts it fresh without a leaf of the parent", async () => {
+			const agents = makeAgentConfigs(["worker"]).map((agent) => ({ ...agent, defaultContext: "fork" as const }));
+			for (const leaf of ["u1", null]) {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.onPrompt = settleOnPrompt(daemon, "done");
+				await asDaemonProcess(daemon, async () => {
+					const result = await launchingExecutor(daemon, { agents }).execute("implicit", { agent: "worker", task: "Task: work", async: false }, undefined, undefined, forkingContext(daemon, leaf));
+					assert.ok(!result.isError, resultText(result));
+				});
+				const copied = acceptedEntries(daemon, 0).some((entry) => entry.type === "message" && entry.message?.content === "Remember: 42");
+				assert.equal(copied, leaf !== null, `leaf ${String(leaf)}`);
+				assert.ok(!fs.existsSync(forksDirOf(daemon)), `no fork is left, leaf ${String(leaf)}`);
+				publishWebCompanionState(daemon.claims[0]!.sessionId, undefined);
+			}
+		});
+
+		it("removes the fork it prepared when PI WEB cannot tell the child's own history", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
+			await asDaemonProcess(daemon, async () => {
+				const result = await launchingExecutor(daemon).execute("old", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, forkingContext(daemon));
+				assert.equal(result.isError, true);
+				assert.match(resultText(result), /sessions\.create\.from-file\.history.*1\.202609\.0-p022 or later/);
+			});
+			assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of a child");
+			assert.ok(!fs.existsSync(forksDirOf(daemon)), "the fork it prepared is removed");
+		});
+
+		it("removes a fork the resolver created when inspecting, rewriting or writing it fails", async () => {
+			const signed = { type: "message", id: "a1", parentId: null, message: { role: "assistant", provider: "anthropic", content: [{ type: "thinking", thinking: "x", thinkingSignature: "sig" }] } };
+			const cases = [
+				{ content: "{\"type\":\"session\"}\nnot json\n", error: /invalid JSONL/ },
+				{ content: `{"type":"session"}\n${JSON.stringify(signed)}\n`, error: /ENOSPC rewrite/ },
+				// Pi returns a path it did not write, and the resolver's own write of it fails halfway.
+				{ content: undefined, error: /ENOSPC fallback/ },
+			];
+			for (const { content, error } of cases) {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				const context = forkingContext(daemon);
+				const forkFile = path.join(forksDirOf(daemon), "2026-11-08T00-00-02-000Z_broken.jsonl");
+				const write = fsDefault.writeFileSync;
+				const openSession = () => ({
+					createBranchedSession: () => {
+						fs.mkdirSync(forksDirOf(daemon), { recursive: true });
+						if (content !== undefined) write(forkFile, content);
+						return forkFile;
+					},
+					getHeader: () => ({ type: "session", id: "fork", timestamp: "2026-11-08T00:00:00.000Z", cwd: "/work" }),
+					getEntries: () => [signed],
+				});
+				const broken = { ...context, sessionManager: { ...context.sessionManager, openSession } } as unknown as ExtensionContext;
+				// Every write of the fork by the resolver fails: the rewrite of signed thinking, or the fallback after a partial write.
+				fsDefault.writeFileSync = ((target, data, options) => {
+					if (String(target) !== forkFile) return write(target, data, options);
+					if (fs.existsSync(forkFile)) throw new Error("ENOSPC rewrite");
+					write(target, "{\"type\":\"session\"", options);
+					throw new Error("ENOSPC fallback");
+				}) as typeof write;
+				syncBuiltinESMExports();
+				try {
+					await asDaemonProcess(daemon, async () => {
+						const result = await launchingExecutor(daemon).execute("broken", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, broken);
+						assert.equal(result.isError, true);
+						assert.match(resultText(result), error);
+					});
+				} finally {
+					fsDefault.writeFileSync = write;
+					syncBuiltinESMExports();
+				}
+				assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of a child");
+				assert.ok(!fs.existsSync(forksDirOf(daemon)), "the fork the resolver created is removed");
+			}
+		});
+
+		for (const mode of ["full", "pruned"] as const) {
+			for (const implicit of [false, true]) {
+				for (const other of [false, true]) {
+					for (const cleanupFails of [false, true]) {
+						it(`cleans partial ${mode} ${implicit ? "implicit" : "explicit"} fork, other=${other}, failure=${cleanupFails}`, async () => {
+							const daemon = await daemonForTest();
+							const context = forkingContext(daemon);
+							const forkFile = path.join(forksDirOf(daemon), "partial.jsonl");
+							const otherFile = path.join(forksDirOf(daemon), "other.jsonl");
+							if (other) {
+								fs.mkdirSync(forksDirOf(daemon), { recursive: true });
+								fs.writeFileSync(otherFile, "other call");
+							}
+							let currentFile = parentFile(daemon);
+							const openSession = () => ({
+								getSessionFile: () => currentFile,
+								createBranchedSession: () => {
+									currentFile = forkFile;
+									fs.mkdirSync(forksDirOf(daemon), { recursive: true });
+									fs.writeFileSync(forkFile, "partial");
+									throw new Error("ENOSPC Pi write");
+								},
+							});
+							const model = { provider: "test", id: "pruner", name: "pruner" };
+							const broken = { ...context, sessionManager: { ...context.sessionManager, openSession },
+								modelRegistry: { getAvailable: () => [model], find: () => model,
+									getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }) },
+							} as unknown as ExtensionContext;
+							const agents = makeAgentConfigs(["worker"]).map((agent) => ({
+								...agent, defaultContext: "fork" as const,
+							}));
+							const config = mode === "pruned" ? { forkContext: { mode, model: "test/pruner" } } : {};
+							const rm = fsDefault.rmSync;
+							fsDefault.rmSync = ((target, options) => {
+								if (cleanupFails && String(target) === forkFile) throw new Error("EIO cleanup");
+								return rm(target, options);
+							}) as typeof rm;
+							syncBuiltinESMExports();
+							try {
+								await asDaemonProcess(daemon, async () => {
+									const params = { agent: "worker", task: "Task: work", async: false,
+										...(implicit ? {} : { context: "fork" as const }) };
+									const result = await launchingExecutor(daemon, { agents, config }).execute(
+										"partial", params, undefined, undefined, broken,
+									);
+									assert.equal(result.isError, true);
+									assert.match(resultText(result), /ENOSPC Pi write/);
+									if (cleanupFails) assert.match(resultText(result), /EIO cleanup/);
+								});
+							} finally {
+								fsDefault.rmSync = rm;
+								syncBuiltinESMExports();
+							}
+							assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"));
+							assert.equal(fs.existsSync(forkFile), cleanupFails);
+							assert.equal(fs.existsSync(otherFile), other);
+							assert.equal(fs.existsSync(forksDirOf(daemon)), other || cleanupFails);
+						});
+					}
+				}
+			}
+		}
+		for (const failure of ["fork", "recovery", "both", "directory"] as const) {
+			it(`releases remaining fork files when ${failure} removal fails`, async () => {
+				const daemon = await daemonForTest();
+				const context = forkingContext(daemon);
+				const forkFile = path.join(forksDirOf(daemon), "partial.jsonl");
+				const recovery = prunedForkRecoveryPath(forkFile);
+				let activeFile = parentFile(daemon);
+				const openSession = () => ({
+					getSessionFile: () => activeFile,
+					createBranchedSession: () => {
+						activeFile = forkFile;
+						fs.mkdirSync(forksDirOf(daemon), { recursive: true });
+						fs.writeFileSync(forkFile, "partial");
+						fs.writeFileSync(recovery, "recovery");
+						throw new Error("ENOSPC Pi write");
+					},
+				});
+				const broken = { ...context, sessionManager: { ...context.sessionManager, openSession } } as unknown as ExtensionContext;
+				const rm = fsDefault.rmSync;
+				const rmdir = fsDefault.rmdirSync;
+				let attemptedDir = false;
+				fsDefault.rmSync = ((target, options) => {
+					if ((failure === "fork" || failure === "both") && String(target) === forkFile) throw new Error("EIO fork");
+					if ((failure === "recovery" || failure === "both") && String(target) === recovery) throw new Error("EIO recovery");
+					return rm(target, options);
+				}) as typeof rm;
+				fsDefault.rmdirSync = ((target, options) => {
+					if (String(target) === forksDirOf(daemon)) {
+						attemptedDir = true;
+						if (failure === "directory") throw new Error("EIO directory");
+					}
+					return rmdir(target, options);
+				}) as typeof rmdir;
+				syncBuiltinESMExports();
+				try {
+					await asDaemonProcess(daemon, async () => {
+						const result = await launchingExecutor(daemon).execute("broken", {
+							agent: "worker", task: "Task: work", context: "fork", async: false,
+						}, undefined, undefined, broken);
+						const text = resultText(result);
+						assert.equal(result.isError, true);
+						assert.match(text, /ENOSPC Pi write/);
+						if (failure === "fork" || failure === "both") assert.ok(text.includes(`${forkFile}: EIO fork`));
+						if (failure === "recovery" || failure === "both") assert.ok(text.includes(`${recovery}: EIO recovery`));
+						if (failure === "directory") assert.ok(text.includes(`${forksDirOf(daemon)}: EIO directory`));
+					});
+					assert.ok(attemptedDir);
+					assert.equal(fs.existsSync(forkFile), failure === "fork" || failure === "both");
+					assert.equal(fs.existsSync(recovery), failure === "recovery" || failure === "both");
+					assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"));
+				} finally {
+					fsDefault.rmSync = rm;
+					fsDefault.rmdirSync = rmdir;
+					syncBuiltinESMExports();
+				}
+			});
+			it(`tries every fork cleanup step when ${failure} removal fails`, async () => {
+				const daemon = await daemonForTest();
+				const { forksDir, forkFile } = preparedFork(daemon);
+				const recovery = prunedForkRecoveryPath(forkFile);
+				const rm = fsDefault.rmSync;
+				const rmdir = fsDefault.rmdirSync;
+				let attemptedDir = false;
+				fsDefault.rmSync = ((target, options) => {
+					if ((failure === "fork" || failure === "both") && String(target) === forkFile) throw new Error("EIO fork");
+					if ((failure === "recovery" || failure === "both") && String(target) === recovery) throw new Error("EIO recovery");
+					return rm(target, options);
+				}) as typeof rm;
+				fsDefault.rmdirSync = ((target, options) => {
+					if (String(target) === forksDir) {
+						attemptedDir = true;
+						if (failure === "directory") throw new Error("EIO directory");
+					}
+					return rmdir(target, options);
+				}) as typeof rmdir;
+				syncBuiltinESMExports();
+				const logged = mock.method(console, "error", () => {});
+				try {
+					const result = takeWebFork(forkFile);
+					assert.ok("failure" in result);
+					assert.ok(logged.mock.calls.some((call) => String(call.arguments[0]).startsWith("[pi-subagents]") && String(call.arguments[0]).includes(result.failure)), "the failure is logged as well as returned");
+					if (failure === "fork" || failure === "both") assert.ok(result.failure.includes(`${forkFile}: EIO fork`));
+					if (failure === "recovery" || failure === "both") assert.ok(result.failure.includes(`${recovery}: EIO recovery`));
+					if (failure === "directory") assert.ok(result.failure.includes(`${forksDir}: EIO directory`));
+					assert.ok(attemptedDir);
+					assert.equal(fs.existsSync(forkFile), failure === "fork" || failure === "both");
+					assert.equal(fs.existsSync(recovery), failure === "recovery" || failure === "both");
+				} finally {
+					logged.mock.restore();
+					fsDefault.rmSync = rm;
+					fsDefault.rmdirSync = rmdir;
+					syncBuiltinESMExports();
+				}
+			});
+		}
+		for (const code of ["EIO", "EACCES"]) {
+			it(`preserves unread recovery through a pruned web call (${code})`, async () => {
+				for (const outcome of [code, "ENOENT", "success"]) {
+					const daemon = await daemonForTest();
+					daemon.onOpen = readyOnOpen(daemon);
+					daemon.onPrompt = settleOnPrompt(daemon, "done");
+					const context = forkingContext(daemon);
+					const model = { provider: "test", id: "pruner", name: "pruner" };
+					context.modelRegistry = { getAvailable: () => [model], find: () => model,
+						getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }) } as never;
+					const read = fsDefault.readFileSync;
+					let recovery = "";
+					const content = "original recovery contents";
+					fsDefault.readFileSync = ((file, ...args) => {
+						if (String(file).endsWith(".pruned-recovery.json") && String(file).includes("/forks/")) {
+							recovery = String(file);
+							if (outcome !== "ENOENT") fs.writeFileSync(recovery, content);
+							if (outcome === code) throw Object.assign(new Error(`${code} recovery`), { code });
+						}
+						return (read as Function)(file, ...args);
+					}) as typeof read;
+					syncBuiltinESMExports();
+					try {
+						await asDaemonProcess(daemon, async () => {
+							const result = await launchingExecutor(daemon, {
+								config: { forkContext: { mode: "pruned", model: "test/pruner" } },
+							}).execute("pruned", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, context);
+							assert.ok(recovery, "the prepared recovery was checked");
+							if (outcome === code) {
+								assert.equal(result.isError, true);
+								assert.ok(resultText(result).includes(recovery), resultText(result));
+							} else assert.ok(!result.isError, resultText(result));
+						});
+					} finally {
+						fsDefault.readFileSync = read;
+						syncBuiltinESMExports();
+					}
+					if (outcome === code) {
+						assert.equal(fs.readFileSync(recovery, "utf8"), content);
+						assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"));
+					} else {
+						assert.ok(!fs.existsSync(recovery));
+						assert.ok(!fs.existsSync(forksDirOf(daemon)));
+						publishWebCompanionState(daemon.claims[0]!.sessionId, undefined);
+					}
+				}
+			});
+			it(`refuses a fork whose recovery cannot be read (${code}) and keeps both files`, async () => {
+				const daemon = await daemonForTest();
+				const { forkFile, entries } = preparedFork(daemon);
+				const recovery = prunedForkRecoveryPath(forkFile);
+				const read = fsDefault.readFileSync;
+				fsDefault.readFileSync = ((file, ...args) => {
+					if (String(file) === recovery) throw Object.assign(new Error(`${code} recovery`), { code });
+					return (read as Function)(file, ...args);
+				}) as typeof read;
+				syncBuiltinESMExports();
+				const logged = mock.method(console, "error", () => {});
+				try {
+					const result = takeWebFork(forkFile);
+					assert.ok("failure" in result);
+					assert.ok(result.failure.includes(forkFile) && result.failure.includes(`${recovery}: ${code} recovery`), result.failure);
+					assert.ok(fs.existsSync(forkFile) && fs.existsSync(recovery), "this call lost neither the fork nor its recovery");
+				} finally {
+					logged.mock.restore();
+					fsDefault.readFileSync = read;
+					syncBuiltinESMExports();
+				}
+				const again = takeWebFork(forkFile);
+				assert.ok("entries" in again && again.entries.length === entries.length && again.recovery?.toString() === "{\"version\":1}\n", "a later call still has the recovery");
+			});
+		}
+		/** A parent whose branch to the leaf `r1` is above the pruning threshold, and a pruner that really summarizes it. */
+		const pruningParent = (daemon: ScriptedDaemon) => {
+			const file = parentFile(daemon);
+			const context = forkingContext(daemon, "r1");
+			const timestamp = "2026-11-08T00:00:02.000Z";
+			const call = { type: "toolCall", id: "tool-1", name: "read", arguments: { path: "large.txt" } };
+			fs.appendFileSync(file, `${[
+				{ type: "message", id: "a1", parentId: "u1", timestamp, message: { role: "assistant", provider: "test", api: "test-api", model: "pruner", content: [call], timestamp: 2 } },
+				{ type: "message", id: "r1", parentId: "a1", timestamp, message: { role: "toolResult", toolCallId: "tool-1", toolName: "read", content: [{ type: "text", text: "raw-parent-output-".repeat(6_000) }], isError: false, timestamp: 3 } },
+			].map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+			const faux = registerFauxProvider({ api: "web-adapter-pruner-api", provider: "test", models: [{ id: "pruner" }] });
+			const summarize: FauxResponseFactory = (request) => {
+				const content = (request.messages[0] as { content: { text: string }[] }).content[0]!.text;
+				const items = (JSON.parse(content) as { items: { itemId: string }[] }).items;
+				return fauxAssistantMessage(JSON.stringify({ summaries: items.map(({ itemId }) => ({ itemId, summary: "The large read established the current state." })) }));
+			};
+			faux.setResponses([summarize]);
+			const model = faux.getModel();
+			context.modelRegistry = { getAvailable: () => [model], find: () => model, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }) } as never;
+			return { context, faux, summarize };
+		};
+		/** Fail the n-th read of a recovery that the take of a fork makes (a read without an encoding), remember what it held. */
+		const failingRecoveryReads = (code: string, failing: (path: string, reads: number) => boolean) => {
+			const read = fsDefault.readFileSync;
+			const state = { failed: [] as string[], held: new Map<string, string>(), reads: 0 };
+			fsDefault.readFileSync = ((file, ...args) => {
+				if (args.length === 0 && String(file).endsWith(".pruned-recovery.json") && String(file).includes("/forks/")) {
+					const recovered = state.reads++;
+					if (failing(String(file), recovered)) {
+						state.failed.push(String(file));
+						state.held.set(String(file), (read as Function)(file, "utf8"));
+						throw Object.assign(new Error(`${code} recovery`), { code });
+					}
+				}
+				return (read as Function)(file, ...args);
+			}) as typeof read;
+			syncBuiltinESMExports();
+			return { state, restore: () => { fsDefault.readFileSync = read; syncBuiltinESMExports(); } };
+		};
+		const keptRecovery = (recovery: string, held: string | undefined) => {
+			assert.equal(fs.readFileSync(recovery, "utf8"), held, "the recovery stays as it was");
+			const payload = JSON.parse(held!) as { version: number; records: { body: string }[] };
+			assert.ok(payload.version === 1 && payload.records.length > 0 && payload.records[0]!.body.startsWith("raw-parent-output-"), "it is the recovery the pruning wrote");
+		};
+		for (const code of ["EIO", "EACCES"]) {
+			for (const async of [false, true]) {
+				it(`keeps the recovery of a really pruned fork whose read fails (${code}, ${async ? "async" : "foreground"})`, async () => {
+					const daemon = await daemonForTest();
+					daemon.onOpen = readyOnOpen(daemon);
+					daemon.onPrompt = settleOnPrompt(daemon, "done");
+					const { context, faux, summarize } = pruningParent(daemon);
+					const failing = failingRecoveryReads(code, (_file, reads) => reads === 0);
+					const config = { forkContext: { mode: "pruned", model: "test/pruner" } };
+					try {
+						await asDaemonProcess(daemon, async () => {
+							const result = await launchingExecutor(daemon, { config })
+								.execute("pruned", { agent: "worker", task: "Task: work", context: "fork", async }, undefined, undefined, context);
+							assert.equal(faux.state.callCount, 1, "the fork was really summarized");
+							assert.equal(result.isError, true);
+							assert.ok(failing.state.failed.length === 1 && resultText(result).includes(failing.state.failed[0]!), resultText(result));
+						});
+					} finally {
+						failing.restore();
+					}
+					const [recovery] = failing.state.failed;
+					keptRecovery(recovery!, failing.state.held.get(recovery!));
+					assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"));
+					for (const name of fs.readdirSync(forksDirOf(daemon))) {
+						assert.ok(name === path.basename(recovery!) || name === path.basename(recovery!, ".pruned-recovery.json"), `${name} of the call was removed`);
+					}
+					// The next call forks again and takes its own fork; the recovery a call kept is not its to remove.
+					faux.setResponses([summarize]);
+					try {
+						await asDaemonProcess(daemon, async () => {
+							const result = await launchingExecutor(daemon, { config })
+								.execute("again", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, context);
+							assert.ok(!result.isError, resultText(result));
+						});
+					} finally {
+						faux.unregister();
+					}
+					keptRecovery(recovery!, failing.state.held.get(recovery!));
+					assert.deepEqual(fs.readdirSync(forksDirOf(daemon)).sort(), [path.basename(recovery!, ".pruned-recovery.json"), path.basename(recovery!)].sort());
+					publishWebCompanionState(daemon.claims[0]!.sessionId, undefined);
+				});
+			}
+		}
+		for (const scenario of ["EIO", "EACCES", "truncated JSON", "missing header", "missing id", "take throws"] as const) {
+			for (const async of [false, true]) {
+				it(`keeps recovery when taking a damaged fork fails (${scenario}, ${async ? "async" : "foreground"})`, async () => {
+					const daemon = await daemonForTest();
+					daemon.onOpen = readyOnOpen(daemon);
+					daemon.onPrompt = settleOnPrompt(daemon, "done");
+					const { context, faux } = pruningParent(daemon);
+					const read = fsDefault.readFileSync;
+					let forkFile = "";
+					let recovery = "";
+					let held = "";
+					const logged = scenario === "take throws" ? mock.method(console, "error", () => { throw new Error("logging failed"); }) : undefined;
+					fsDefault.readFileSync = ((file, ...args) => {
+						const target = String(file);
+						if (target.includes("/forks/") && target.endsWith(".jsonl") && args[0] === "utf8") {
+							forkFile = target;
+							recovery = prunedForkRecoveryPath(target);
+							held = (read as Function)(recovery, "utf8");
+							if (scenario === "EIO" || scenario === "EACCES" || scenario === "take throws") {
+								throw Object.assign(new Error(`${scenario} fork`), { code: scenario });
+							}
+							const broken = scenario === "truncated JSON" ? '{"type":' : scenario === "missing header"
+								? '{"type":"message","id":"x"}\n' : '{"type":"session"}\n{"type":"message"}\n';
+							fs.writeFileSync(target, broken);
+						}
+						return (read as Function)(file, ...args);
+					}) as typeof read;
+					syncBuiltinESMExports();
+					try {
+						await asDaemonProcess(daemon, async () => {
+							const result = await launchingExecutor(daemon, {
+								config: { forkContext: { mode: "pruned", model: "test/pruner" } },
+							}).execute("pruned", { agent: "worker", task: "Task: work", context: "fork", async }, undefined, undefined, context);
+							assert.equal(faux.state.callCount, 1);
+							assert.equal(result.isError, true);
+							assert.ok(recovery && resultText(result).includes(recovery), resultText(result));
+						});
+					} finally {
+						fsDefault.readFileSync = read;
+						syncBuiltinESMExports();
+						logged?.mock.restore();
+						faux.unregister();
+					}
+					keptRecovery(recovery, held);
+					assert.ok(fs.existsSync(forkFile), "the fork stays");
+					assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"));
+				});
+			}
+		}
+		it("takes a fork without recovery when the recovery file does not exist", async () => {
+			const daemon = await daemonForTest();
+			const { forkFile, entries } = preparedFork(daemon);
+			fs.rmSync(prunedForkRecoveryPath(forkFile));
+			const taken = takeWebFork(forkFile);
+			assert.ok("entries" in taken && taken.entries.length === entries.length);
+			assert.equal(taken.recovery, undefined);
+			assert.ok(!fs.existsSync(forkFile));
+		});
+		for (const scenario of ["empty", "foreign file", "cleanup failure"] as const) {
+			it(`removes the forks directory a failed open of the parent created, ${scenario}`, async () => {
+				const daemon = await daemonForTest();
+				const context = forkingContext(daemon);
+				const foreign = path.join(forksDirOf(daemon), "other.jsonl");
+				const openSession = (_file: string, sessionDir?: string) => {
+					fs.mkdirSync(sessionDir!, { recursive: true });
+					if (scenario === "foreign file") fs.writeFileSync(foreign, "other call");
+					throw new Error("EIO open parent");
+				};
+				const broken = { ...context, sessionManager: { ...context.sessionManager, openSession } } as unknown as ExtensionContext;
+				const rmdir = fsDefault.rmdirSync;
+				fsDefault.rmdirSync = ((target, options) => {
+					if (scenario === "cleanup failure" && String(target) === forksDirOf(daemon)) throw new Error("EIO directory");
+					return rmdir(target, options);
+				}) as typeof rmdir;
+				syncBuiltinESMExports();
+				try {
+					await asDaemonProcess(daemon, async () => {
+						const result = await launchingExecutor(daemon).execute("open", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, broken);
+						const text = resultText(result);
+						assert.equal(result.isError, true);
+						assert.match(text, /EIO open parent/);
+						if (scenario === "cleanup failure") assert.ok(text.includes(`could not remove ${forksDirOf(daemon)}: EIO directory`), text);
+					});
+				} finally {
+					fsDefault.rmdirSync = rmdir;
+					syncBuiltinESMExports();
+				}
+				assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"));
+				assert.equal(fs.existsSync(forksDirOf(daemon)), scenario !== "empty");
+				assert.equal(fs.existsSync(foreign), scenario === "foreign file");
+			});
+		}
+		for (const spelling of ["the same", "dot segment", "relative", "symlink", "unknown before the call"] as const) {
+			it(`never removes the parent's file when the fork fails before the file changes, ${spelling}`, async () => {
+				const daemon = await daemonForTest();
+				const context = forkingContext(daemon);
+				const parent = parentFile(daemon);
+				const before = fs.readFileSync(parent, "utf8");
+				const link = path.join(daemon.root, "parent-link.jsonl");
+				fs.symlinkSync(parent, link);
+				const spelled = {
+					"the same": parent,
+					"dot segment": `${path.dirname(parent)}/./${path.basename(parent)}`,
+					relative: path.relative(process.cwd(), parent),
+					symlink: link,
+					"unknown before the call": link,
+				}[spelling];
+				let calls = 0;
+				const openSession = () => ({
+					getSessionFile: () => {
+						if (spelling === "unknown before the call" && calls++ === 0) throw new Error("no file yet");
+						return spelled;
+					},
+					createBranchedSession: () => { throw new Error("ENOSPC before the file changed"); },
+				});
+				const broken = { ...context, sessionManager: { ...context.sessionManager, openSession } } as unknown as ExtensionContext;
+				await asDaemonProcess(daemon, async () => {
+					const result = await launchingExecutor(daemon).execute("same", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, broken);
+					assert.equal(result.isError, true);
+					assert.match(resultText(result), /ENOSPC before the file changed/);
+				});
+				assert.equal(fs.readFileSync(parent, "utf8"), before, "the file of the parent is untouched");
+				assert.ok(fs.existsSync(link));
+			});
+		}
+		describe("/subagents-web result of a fork child", () => {
+			const message = (id: string, text: string) => JSON.stringify({ type: "message", id, parentId: null, timestamp: "2026-11-08T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text }] } });
+			/** The child's reply to `result` when its file holds `lines` after the header (`POLICY` stands for its own policy line). */
+			const resultOf = async (lines: string[]) => {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				const owner = {};
+				const ctx = managementContext(daemon);
+				let reply = "";
+				await asDaemonProcess(daemon, async () => {
+					const factory = webChildSessionFactoryFor(owner, ctx, { appendEntry() {} } as never);
+					assert.ok(factory);
+					const child = await factory.startAwaited(launch(daemon), { report: {} });
+					const file = readWebChildLedger(child.sessionId)!.sessionFile;
+					const own = fs.readFileSync(file, "utf8").split("\n").filter((line) => line.trim());
+					const policy = own.find((line) => line.includes(WEB_CHILD_POLICY_TYPE))!;
+					assert.ok(policy);
+					const entry = JSON.parse(policy);
+					const { digest: _digest, schemaVersion: _schema, piVersion: _version, ...body } = entry.data;
+					const ancestor = JSON.stringify({ ...entry, data: createWebChildPolicy({ ...body, runId: "ancestor" }) });
+					fs.writeFileSync(file, `${[own[0]!, ...lines.map((line) => line === "POLICY" ? policy : line === "ANCESTOR" ? ancestor : line)].join("\n")}\n`);
+					reply = await runWebSlashCommand({} as never, owner, `result ${child.sessionId}`, ctx);
+					await child.dispose();
+					publishWebCompanionState(child.sessionId, undefined);
+				});
+				return reply;
+			};
+			it("shows no answer of the parent's copied history when the child's file has no policy", async () => {
+				assert.match(await resultOf([message("p1", "PARENT ANSWER")]), /no saved assistant answer yet/);
+			});
+			it("shows no answer when the policy line is unreadable", async () => {
+				const reply = await resultOf([message("p1", "PARENT ANSWER"), `{"type":"custom","customType":"${WEB_CHILD_POLICY_TYPE}","da`]);
+				assert.match(reply, /no saved assistant answer yet/);
+				assert.ok(!reply.includes("PARENT ANSWER"));
+			});
+			it("shows no answer of a policy-less file even when an answer follows the broken line", async () => {
+				const reply = await resultOf([message("p1", "PARENT ANSWER"), "{broken policy", message("c1", "CHILD ANSWER")]);
+				assert.match(reply, /no saved assistant answer yet/);
+			});
+			it("shows only the answer after the child's policy", async () => {
+				const reply = await resultOf([message("p1", "PARENT ANSWER"), "POLICY", message("c1", "CHILD ANSWER")]);
+				assert.match(reply, /CHILD ANSWER/);
+				assert.ok(!reply.includes("PARENT ANSWER"));
+			});
+			it("shows no answer of the parent's history for a child that has not answered yet", async () => {
+				assert.match(await resultOf([message("p1", "PARENT ANSWER"), "POLICY"]), /no saved assistant answer yet/);
+			});
+			it("requires the child's own policy even when copied history contains an ancestor policy", async () => {
+				const history = ["ANCESTOR", message("p1", "PARENT ANSWER")];
+				for (const suffix of [[], [`{"type":"custom","customType":"${WEB_CHILD_POLICY_TYPE}","data":`]]) {
+					const reply = await resultOf([...history, ...suffix]);
+					assert.match(reply, /no saved assistant answer yet/);
+					assert.ok(!reply.includes("PARENT ANSWER"));
+				}
+				const reply = await resultOf([...history, "POLICY", message("c1", "CHILD ANSWER")]);
+				assert.match(reply, /CHILD ANSWER/);
+				assert.ok(!reply.includes("PARENT ANSWER"));
+			});
+			it("counts only the answers after the last policy when the parent is itself a PI WEB child", async () => {
+				const parentPolicy = JSON.stringify({ type: "custom", customType: WEB_CHILD_POLICY_TYPE, id: "pp", parentId: null, timestamp: "2026-11-08T00:00:01.000Z", data: {} });
+				const history = [message("g1", "GRANDPARENT ANSWER"), parentPolicy, message("p1", "PARENT ANSWER")];
+				assert.match(await resultOf([...history, "POLICY"]), /no saved assistant answer yet/);
+				const reply = await resultOf([...history, "POLICY", message("c1", "CHILD ANSWER")]);
+				assert.match(reply, /CHILD ANSWER/);
+				assert.ok(!reply.includes("PARENT ANSWER") && !reply.includes("GRANDPARENT ANSWER"));
+			});
+		});
+		it("refuses a pruned fork whose summary model is unavailable before any child exists", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			await asDaemonProcess(daemon, async () => {
+				const executor = launchingExecutor(daemon, { config: { forkContext: { mode: "pruned", model: "faux/summary" } } });
+				const ctx = forkingContext(daemon);
+				ctx.modelRegistry = { getAvailable: () => [], find: () => undefined } as never;
+				const result = await executor.execute("pruned", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, ctx);
+				assert.equal(result.isError, true);
+				assert.match(resultText(result), /Pruned fork model 'faux\/summary'/);
+			});
+			assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of a child");
+			assert.deepEqual(daemon.claims, []);
+			assert.ok(!fs.existsSync(forksDirOf(daemon)), "no fork is left");
+		});
 	});
 
 	it("stops a tracked child whose acceptance got no answer and leaves one PI WEB refused alone", async () => {

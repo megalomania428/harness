@@ -6,9 +6,10 @@ import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
-import { parseWebChildModel } from "../../src/web/companion.ts";
+import { isWebChildSession, parseWebChildModel } from "../../src/web/companion.ts";
 import {
 	PI_WEB_SESSION_FILE_CAPABILITY,
+	PI_WEB_SESSION_HISTORY_CAPABILITY,
 	PI_WEB_SUBSESSION_CLAIM_CAPABILITY,
 	createPiWebDaemonForTest,
 	detectPiWebDaemon,
@@ -131,6 +132,26 @@ describe("PI WEB child policy and session file", () => {
 		assert.throws(() => prepareWebChildSessionFile({ allocation, parentSessionFile: "/p", cwd: "/work", name: "x", policy: value }), /already exists/);
 	});
 
+	it("puts the entries of a fork between the header and the child's own entries", () => {
+		const dir = tempDir();
+		const allocation = allocateWebChildSessionFile(dir);
+		const inherited = [
+			{ type: "message", id: "a1", parentId: null, timestamp: "2026-11-08T00:00:00.000Z", message: { role: "user", content: "Remember: 42", timestamp: 1 } },
+			{ type: "label", id: "a2", parentId: "a1", timestamp: "2026-11-08T00:00:01.000Z", targetId: "a1", label: "start" },
+		];
+		prepareWebChildSessionFile({ allocation, parentSessionFile: "/sessions/parent.jsonl", cwd: "/work", name: "worker: task", policy: policy(), inherited });
+		const [header, ...entries] = fs.readFileSync(allocation.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		assert.equal(header.id, allocation.sessionId);
+		assert.equal(header.piSubagentsChild, true);
+		assert.deepEqual(entries.slice(0, 2), inherited);
+		const [info, custom] = entries.slice(2);
+		assert.equal(info.type, "session_info");
+		assert.equal(info.parentId, "a2", "the child's branch runs through the copied history");
+		assert.equal(custom.parentId, info.id);
+		assert.equal(custom.customType, WEB_CHILD_POLICY_TYPE);
+		assert.equal(new Set(entries.map((entry) => entry.id)).size, entries.length, "no id of the child repeats one of the history");
+	});
+
 	it("records the closures of the runtime config and restores only the known observers", () => {
 		const captured: unknown[] = [];
 		const config = {
@@ -245,6 +266,28 @@ describe("PI WEB child policy and session file", () => {
 		}
 	});
 
+	it("recognizes a child by any sign that can still be read and never by a failure alone", () => {
+		const dir = tempDir();
+		const failure = () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); };
+		const policyEntry = { type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: { digest: "ancestor" } };
+		const markedFile = path.join(dir, "marked.jsonl");
+		fs.writeFileSync(markedFile, `${JSON.stringify({ type: "session", piSubagentsChild: true })}\n`);
+		const plainFile = path.join(dir, "plain.jsonl");
+		fs.writeFileSync(plainFile, `${JSON.stringify({ type: "session" })}\n`);
+		const ledgered = allocateWebChildSessionFile(dir).sessionId;
+		writeWebChildLedger({ schemaVersion: 1, sessionId: ledgered, sessionFile: "/s.jsonl", cwd: "/work", parentSessionFile: "/p.jsonl", runId: "r", agent: "worker", digest: "d", state: "running", updatedAt: new Date().toISOString() });
+		const session = (manager: Record<string, () => unknown>) => ({ sessionManager: manager as never });
+		const healthy = { getSessionId: () => allocateWebChildSessionFile(dir).sessionId, getSessionFile: () => plainFile, getEntries: () => [] };
+		assert.equal(isWebChildSession(session(healthy)), false);
+		assert.equal(isWebChildSession(session({ getSessionId: failure, getSessionFile: failure, getEntries: failure })), false);
+		assert.equal(isWebChildSession(session({ ...healthy, getSessionFile: () => null })), false);
+		assert.equal(isWebChildSession(session({ getSessionId: failure, getSessionFile: failure, getEntries: () => [policyEntry] })), true);
+		assert.equal(isWebChildSession(session({ ...healthy, getEntries: failure, getSessionFile: () => markedFile })), true);
+		assert.equal(isWebChildSession(session({ ...healthy, getEntries: failure, getSessionId: () => ledgered })), true);
+		assert.equal(isWebChildSession(session({ ...healthy, getSessionFile: failure, getSessionId: () => ledgered })), true);
+		assert.equal(isWebChildSession(session({ ...healthy, getSessionId: failure, getSessionFile: () => markedFile })), true);
+	});
+
 	it("parses agent model references with and without a thinking suffix", () => {
 		assert.deepEqual(parseWebChildModel("faux/worker:low"), { provider: "faux", id: "worker", thinking: "low" });
 		assert.deepEqual(parseWebChildModel("openrouter/vendor/model:free"), { provider: "openrouter", id: "vendor/model:free" });
@@ -305,8 +348,8 @@ describe("PI WEB daemon detection", () => {
 	it("accepts a daemon by the capability it announces and by the Pi version the adapter implements", async () => {
 		const dir = tempDir();
 		const socketPath = path.join(dir, "d.sock");
-		let health = { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" };
-		let capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, "x"];
+		let health = { runtimeVersion: "1.202609.0-p022", piVersion: "0.85.1" };
+		let capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, "x"];
 		const server = http.createServer((request, response) => {
 			response.setHeader("content-type", "application/json");
 			if (request.url === "/health") response.end(JSON.stringify({ ok: true, version: health }));
@@ -315,15 +358,18 @@ describe("PI WEB daemon detection", () => {
 		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 		try {
 			assert.deepEqual(await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), { ...health, capabilities });
-			health = { runtimeVersion: "1.202609.0-p021.dev.100.1", piVersion: "0.85.1" };
-			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p021.dev.100.1");
+			health = { runtimeVersion: "1.202609.0-p022.dev.100.1", piVersion: "0.85.1" };
+			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p022.dev.100.1");
 			capabilities = ["x"];
 			health = { runtimeVersion: "1.202609.0-p019", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p021 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p022 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
 			health = { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p020 cannot record a claimed work period of a child \(subsessions\.claim\).*@raven428\/pi-web 1\.202609\.0-p021 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p020 cannot record a claimed work period of a child \(subsessions\.claim\).*@raven428\/pi-web 1\.202609\.0-p022 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
+			health = { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p021 does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*@raven428\/pi-web 1\.202609\.0-p022 or later/);
+			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY];
 			health = { runtimeVersion: "2.0.0", piVersion: "0.86.0" };
 			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /requires Pi 0\.85\.1/);
 		} finally {
@@ -343,7 +389,7 @@ describe("PI WEB daemon detection", () => {
 		resetPiWebDaemonDetection();
 		try {
 			const ctx = { cwd: "/work", sessionManager: { getEntries: () => [], getSessionId: () => "parent", getSessionFile: () => undefined } } as never;
-			const shape = { async: false, fork: false, chain: false, tasks: false, worktree: false, cwd: "/work" };
+			const shape = { async: false, chain: false, tasks: false, worktree: false, cwd: "/work" };
 			assert.equal(webLaunchRefusal(ctx, { ...shape, async: true }), undefined, "a single asynchronous launch is hosted");
 			assert.equal(webLaunchRefusal(ctx, { ...shape, async: true, workflowStep: false }), undefined);
 			assert.equal(webLaunchRefusal(ctx, { ...shape, async: false, workflowStep: true }), undefined);
@@ -361,8 +407,10 @@ describe("PI WEB daemon detection", () => {
 	it("leaves launches alone outside PI WEB and refuses nested launches from a hosted child", () => {
 		resetPiWebDaemonDetection();
 		const sessionManager = { getEntries: () => [] } as never;
-		assert.equal(webLaunchRefusal({ cwd: "/work", sessionManager }, { async: true, fork: true, chain: true, tasks: true, worktree: true, cwd: "/elsewhere" }), undefined);
-		const child = { getEntries: () => [{ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: {} }] } as never;
-		assert.match(webLaunchRefusal({ cwd: "/work", sessionManager: child }, { async: false, fork: false, chain: false, tasks: false, worktree: false, cwd: "/work" }) ?? "", /Nested/);
+		assert.equal(webLaunchRefusal({ cwd: "/work", sessionManager }, { async: true, chain: true, tasks: true, worktree: true, cwd: "/elsewhere" }), undefined);
+		const file = path.join(tempDir(), "child.jsonl");
+		fs.writeFileSync(file, `${JSON.stringify({ piSubagentsChild: true })}\n`);
+		const child = { getSessionId: () => "child", getSessionFile: () => file, getEntries: () => [] } as never;
+		assert.match(webLaunchRefusal({ cwd: "/work", sessionManager: child }, { async: false, chain: false, tasks: false, worktree: false, cwd: "/work" }) ?? "", /Nested/);
 	});
 });

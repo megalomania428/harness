@@ -15,6 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ChildRuntimeConfig } from "../runs/shared/child-runtime-config.ts";
+import { prunedForkRecoveryPath } from "../shared/pruned-fork.ts";
 import { getAgentDir } from "../shared/utils.ts";
 import { PI_WEB_SUPPORTED_PI_VERSION } from "./daemon.ts";
 import type { WebChildTurnOutcome } from "./registry.ts";
@@ -234,10 +235,11 @@ export function verifyWebChildPolicy(data: unknown): { policy: WebChildPolicy } 
 }
 
 /** Find the policy entry of a session, if it is a PI WEB hosted child. */
-export function findWebChildPolicyEntry(entries: readonly unknown[]): unknown | undefined {
+export function findWebChildPolicyEntry(entries: readonly unknown[], digest?: string): unknown | undefined {
 	for (const entry of entries) {
 		const record = entry as { type?: unknown; customType?: unknown; data?: unknown };
-		if (record?.type === "custom" && record.customType === WEB_CHILD_POLICY_TYPE) return record.data ?? null;
+		if (record?.type !== "custom" || record.customType !== WEB_CHILD_POLICY_TYPE) continue;
+		if (digest === undefined || (record.data as { digest?: unknown } | null)?.digest === digest) return record.data ?? null;
 	}
 	return undefined;
 }
@@ -268,15 +270,26 @@ export function parseWebChildSessionFile(sessionFile: string): WebChildSessionAl
 	return { sessionId: sessionId!, timestamp, sessionFile };
 }
 
-/** Atomically write a fresh, never-executed child session file. */
-export function prepareWebChildSessionFile(input: { allocation: WebChildSessionAllocation; parentSessionFile: string; cwd: string; name: string; policy: WebChildPolicy }): void {
+/**
+ * Atomically write a never-executed child session file. The entries of a prepared fork go between the header and
+ * the child's own entries, so the child's branch runs through the parent's history to its name and policy.
+ */
+export function prepareWebChildSessionFile(input: { allocation: WebChildSessionAllocation; parentSessionFile: string; cwd: string; name: string; policy: WebChildPolicy; inherited?: readonly Record<string, unknown>[] }): void {
 	const { sessionId, sessionFile, timestamp } = input.allocation;
-	const infoId = entryId();
-	let policyId = entryId();
-	while (policyId === infoId) policyId = entryId();
+	const inherited = input.inherited ?? [];
+	const usedIds = new Set(inherited.map((entry) => entry.id));
+	const newEntryId = (): string => {
+		let id = entryId();
+		while (usedIds.has(id)) id = entryId();
+		usedIds.add(id);
+		return id;
+	};
+	const infoId = newEntryId();
+	const policyId = newEntryId();
 	const lines = [
 		{ type: "session", version: SESSION_VERSION, id: sessionId, timestamp, cwd: input.cwd, parentSession: input.parentSessionFile, piSubagentsChild: true },
-		{ type: "session_info", id: infoId, parentId: null, timestamp, name: input.name.replace(/[\r\n]+/g, " ").trim() || input.policy.agent },
+		...inherited,
+		{ type: "session_info", id: infoId, parentId: inherited.at(-1)?.id ?? null, timestamp, name: input.name.replace(/[\r\n]+/g, " ").trim() || input.policy.agent },
 		{ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: input.policy, id: policyId, parentId: infoId, timestamp },
 	];
 	const content = `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
@@ -291,6 +304,92 @@ export function prepareWebChildSessionFile(input: { allocation: WebChildSessionA
 		fs.rmSync(temporary, { force: true });
 		throw error;
 	}
+}
+
+/** The history of a PI WEB child forked from its parent, or why the child cannot have it. */
+export type WebChildFork = { entries: Record<string, unknown>[]; recovery?: Buffer } | { failure: string };
+
+/** The fork of each PI WEB child by its session file, from the allocation of the file until its launch takes it. */
+const webChildForks = new Map<string, WebChildFork>();
+/** Fork children whose call ended before their launch took the fork; that launch is refused and drops the mark. */
+const releasedWebChildForks = new Set<string>();
+
+export function registerWebChildFork(sessionFile: string, fork: WebChildFork): void {
+	releasedWebChildForks.delete(sessionFile);
+	webChildForks.set(sessionFile, fork);
+}
+
+/** The call of the child ended: a fork no launch took goes, and a launch still to come is refused rather than started without it. */
+export function releaseWebChildFork(sessionFile: string): void {
+	if (webChildForks.delete(sessionFile)) releasedWebChildForks.add(sessionFile);
+}
+
+/** Take the history of a fork child for its file, undefined for a child that is not a fork; throws why a fork child cannot have it. */
+export function webChildFork(sessionFile: string): { entries: Record<string, unknown>[]; recovery?: Buffer } | undefined {
+	if (releasedWebChildForks.delete(sessionFile)) throw new Error("the call that prepared the fork of the parent for this child has ended");
+	const fork = webChildForks.get(sessionFile);
+	webChildForks.delete(sessionFile);
+	if (fork && "failure" in fork) throw new Error(fork.failure);
+	return fork;
+}
+
+/** Read a prepared fork and its pruning recovery into memory and remove their files: the child no longer depends on them. */
+export function takeWebFork(forkFile: string): WebChildFork {
+	let removing = false;
+	const recoveryFile = prunedForkRecoveryPath(forkFile);
+	try {
+		const entries = readWebForkEntries(forkFile);
+		let recovery: Buffer | undefined;
+		try {
+			recovery = fs.readFileSync(recoveryFile);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				throw new Error(`unread recovery stays at ${recoveryFile}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+		removing = true;
+		removeWebForkFiles(forkFile);
+		return recovery ? { entries, recovery } : { entries };
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		const recovery = removing ? "" : `; recovery, if present, stays at ${recoveryFile}`;
+		const failure = `could not take the fork of the parent ${forkFile}: ${detail}${recovery}`;
+		console.error(`[pi-subagents] ${failure}`);
+		return { failure };
+	}
+}
+
+/** The entries of a prepared fork after its header: the parent's branch up to its leaf. */
+function readWebForkEntries(forkFile: string): Record<string, unknown>[] {
+	const lines = fs.readFileSync(forkFile, "utf8").split("\n").filter((line) => line.trim());
+	const [header, ...entries] = lines.map((line) => JSON.parse(line) as unknown);
+	if ((header as { type?: unknown } | null)?.type !== "session") throw new Error(`the fork file ${forkFile} does not start with a session header`);
+	if (!entries.every((entry): entry is Record<string, unknown> => typeof (entry as { id?: unknown } | null)?.id === "string")) {
+		throw new Error(`the fork file ${forkFile} holds an entry without an id`);
+	}
+	return entries;
+}
+
+/** Remove a fork file, its pruning recovery and the forks directory once it is empty; other forks of the parent keep it. */
+export function removeWebForkFiles(forkFile: string): void {
+	const failures: string[] = [];
+	for (const file of [forkFile, prunedForkRecoveryPath(forkFile)]) {
+		try {
+			fs.rmSync(file, { force: true });
+		} catch (error) {
+			failures.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	const dir = path.dirname(forkFile);
+	try {
+		fs.rmdirSync(dir);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
+			failures.push(`${dir}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	if (failures.length) throw new Error(failures.join("; "));
 }
 
 export type WebChildLedgerState = "prepared" | "running" | "settled" | "failed" | "aborted" | "stopped" | "unknown";

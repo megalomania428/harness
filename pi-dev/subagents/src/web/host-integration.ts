@@ -46,7 +46,6 @@ export function webForegroundByDefault(ctx: Pick<ExtensionContext, "sessionManag
 export interface WebLaunchShape {
 	action?: string;
 	async: boolean;
-	fork: boolean;
 	chain: boolean;
 	tasks: boolean;
 	worktree: boolean;
@@ -62,7 +61,6 @@ export function webLaunchRefusal(ctx: Pick<ExtensionContext, "cwd" | "sessionMan
 	const unsupported: string[] = [];
 	if (shape.action === "resume") unsupported.push("resume");
 	if (shape.async && shape.workflowStep) unsupported.push("async workflow steps (pass async:false)");
-	if (shape.fork) unsupported.push("context:'fork'");
 	if (shape.chain) unsupported.push("chain");
 	if (shape.tasks) unsupported.push("tasks");
 	if (shape.worktree) unsupported.push("worktree");

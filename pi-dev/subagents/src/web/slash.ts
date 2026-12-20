@@ -12,7 +12,7 @@ import { isWebChildSession } from "./companion.ts";
 import { queueWebChildInput } from "./child-session-factory.ts";
 import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { findWebChildren, releaseWebChildClaim, stopWebChildByLedger, webChildLedger, webChildLedgersForParent, webChildStopAddresses } from "./host-integration.ts";
-import { webChildLedgerDir, type WebChildLedger } from "./policy.ts";
+import { findWebChildPolicyEntry, verifyWebChildPolicy, webChildLedgerDir, type WebChildLedger } from "./policy.ts";
 import { addWebChildPendingRequest, cancelWebChildRequest, postWebChildRequest, releaseWebChildChannel, webChildChannel, webChildRequestText, type WebChildEvent, type WebChildPendingRequest, type WebChildTurnOutcome, type WebChildTurnSettledEvent } from "./registry.ts";
 
 export const WEB_SLASH_USAGE = [
@@ -42,13 +42,20 @@ function resolveLedger(ctx: ExtensionContext, reference: string): WebChildLedger
 	return matches[0]!;
 }
 
-function lastAssistantText(sessionFile: string): string | undefined {
+function lastAssistantText(ledger: WebChildLedger): string | undefined {
 	let text: string | undefined;
-	for (const line of fs.readFileSync(sessionFile, "utf8").split("\n")) {
+	let hasPolicy = false;
+	for (const line of fs.readFileSync(ledger.sessionFile, "utf8").split("\n")) {
 		if (!line.trim()) continue;
-		let entry: { type?: string; message?: { role?: string; content?: unknown } };
+		let entry: { type?: string; customType?: string; message?: { role?: string; content?: unknown } };
 		try { entry = JSON.parse(line); } catch { continue; }
-		if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+		const data = findWebChildPolicyEntry([entry], ledger.digest);
+		if (data !== undefined && "policy" in verifyWebChildPolicy(data)) {
+			hasPolicy = true;
+			text = undefined;
+			continue;
+		}
+		if (!hasPolicy || entry.type !== "message" || entry.message?.role !== "assistant") continue;
 		const content = entry.message.content;
 		const parts = typeof content === "string" ? [content] : Array.isArray(content)
 			? content.flatMap((part) => (part as { type?: string; text?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : [])
@@ -174,7 +181,7 @@ export async function continueWebChild(ctx: ExtensionContext, reference: string,
 			await cancellation;
 			throw new Error("The continuation was cancelled.");
 		}
-		const text = result.outcome === "completed" ? lastAssistantText(ledger.sessionFile) : undefined;
+		const text = result.outcome === "completed" ? lastAssistantText(ledger) : undefined;
 		return { ledger, ...result, ...(text !== undefined ? { text } : {}) };
 	} catch (error) {
 		// Neither an outcome nor a transport error may hide a pending abort error.
@@ -354,7 +361,7 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 			return `Aborted the current turn of child ${ledger.sessionId}; the session stays usable.`;
 		}
 		case "result": {
-			const text = lastAssistantText(ledger.sessionFile);
+			const text = lastAssistantText(ledger);
 			const structured = webChildLedger(ledger.sessionId)?.structuredOutput;
 			const structuredText = structured ? `\n\nStructured output (${structured.at}):\n\n\`\`\`json\n${JSON.stringify(structured.value, null, 2)}\n\`\`\`` : "";
 			if (!text && !structuredText) return `Child ${ledger.sessionId} has no saved assistant answer yet.`;

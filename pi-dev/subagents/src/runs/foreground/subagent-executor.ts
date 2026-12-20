@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { discoverAgents, findBlockingAgentDiagnostic, formatUnknownAgentError, resolveAgentName, unknownAgentDiagnosticContext, type AgentConfig, type AgentDiscoveryDiagnostic, type AgentScope, type UnknownAgentDiagnosticContext } from "../../agents/agents.ts";
 import { getArtifactsDir, getProjectArtifactPackagingWarning, getProjectSubagentsDir } from "../../shared/artifacts.ts";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
@@ -57,7 +57,7 @@ import { enqueueChainAppendRequest, readPendingChainAppendRequests, runnerStepOu
 import { ChainOutputValidationError, validateChainOutputBindingsWithContext } from "../shared/chain-outputs.ts";
 import { acceptanceHasTypedVerify, normalizeGateAcceptance, resolveAcceptanceReportMode, TYPED_VERIFY_OUTPUT_SCHEMA_CONFLICT, validateAcceptanceInput, validateExecutionAcceptance, validateExecutionAcceptancePolicy } from "../shared/acceptance.ts";
 import { canPreferFork, createForkContextResolver, resolveSubagentLaunchContext } from "../../shared/fork-context.ts";
-import { createPrunedForkSessionWriter } from "../../shared/pruned-fork.ts";
+import { createPrunedForkSessionWriter, prunedForkRecoveryPath } from "../../shared/pruned-fork.ts";
 import { resolveCurrentSessionId } from "../../shared/session-identity.ts";
 import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
 import { applyIntercomBridgeToAgent, INTERCOM_BRIDGE_MARKER, resolveIntercomBridge, resolveIntercomSessionTarget, resolveSubagentIntercomTarget, type IntercomBridgeState } from "../../intercom/intercom-bridge.ts";
@@ -68,6 +68,7 @@ import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-sessi
 import { hasWebChildCompanionForRun } from "../../web/registry.ts";
 import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
 import { abortWebChildTurn, continueWebChild, webChildrenStatusLines, webChildStatusText } from "../../web/slash.ts";
+import { registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
 import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
 import { usageBudgetExceededMessage, usageBudgetState, validateUsageBudgetConfig } from "../shared/usage-budget.ts";
@@ -5185,7 +5186,6 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			try {
 				webWorkflowRefusal = webLaunchRefusal(ctx, {
 					async: false,
-					fork: requestParams.context === "fork",
 					chain: (requestParams.chain?.length ?? 0) > 0,
 					tasks: (requestParams.tasks?.length ?? 0) > 0,
 					worktree: (requestParams.worktree ?? deps.config.worktree) === true,
@@ -6655,7 +6655,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				return withBudget(inspected);
 			}
 			if (action === "resume") {
-				const webRefusal = webLaunchRefusal(ctx, { action, async: false, fork: false, chain: false, tasks: false, worktree: false, cwd: ctx.cwd });
+				const webRefusal = webLaunchRefusal(ctx, { action, async: false, chain: false, tasks: false, worktree: false, cwd: ctx.cwd });
 				if (webRefusal) return { content: [{ type: "text", text: webRefusal }], isError: true, details: { mode: "management", results: [] } };
 				return resumeAsyncRun(omitUndefinedProperties({ params: paramsWithResolvedCwd, requestCwd, ctx, deps, parentModel: requestParentModel, signal }));
 			}
@@ -7115,20 +7115,86 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 
 		let forkSessionFileForIndex: (idx?: number) => string | undefined = () => undefined;
 		let prepareForkSessionForIndex: (idx?: number) => Promise<void> = async () => {};
+		// Fork files this call prepared; under PI WEB they are only the source of a child's file, see releaseWebForkFiles.
+		const preparedForkFiles = new Set<string>();
+		const preservedForkFiles = new Set<string>();
 		// Forked children keep their requested thinking level. Signed Anthropic thinking
 		// blocks are stripped from the inherited transcript by the resolver (they are bound
 		// to the parent session), which is not a reason to disable the child's own reasoning.
 		try {
-			const pruneSession = contextPolicy.usesFork && deps.config.forkContext?.mode === "pruned"
+			const writePrunedFork = contextPolicy.usesFork && deps.config.forkContext?.mode === "pruned"
 				? await createPrunedForkSessionWriter(ctx, deps.config.forkContext, signal)
 				: undefined;
+			const pruneSession = writePrunedFork
+				? async (sessionFile: string) => {
+					preparedForkFiles.add(sessionFile);
+					await writePrunedFork(sessionFile);
+				}
+				: undefined;
+			// A fork is remembered as soon as it exists, so a failure of the resolver right after it leaves nothing behind.
+			type ForkSessionOpener = NonNullable<NonNullable<Parameters<typeof createForkContextResolver>[2]>["openSession"]>;
+			const forkSource: Parameters<typeof createForkContextResolver>[0] = ctx.sessionManager;
+			const openForkSession: ForkSessionOpener = (file, sessionDir) => {
+				let source: ReturnType<ForkSessionOpener>;
+				try {
+					source = forkSource.openSession?.(file, sessionDir) ?? SessionManager.open(file, sessionDir);
+				} catch (error) {
+					if (sessionDir) {
+						try {
+							fs.rmdirSync(sessionDir);
+						} catch (cleanupError) {
+							const code = (cleanupError as NodeJS.ErrnoException).code;
+							if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
+								throw new Error(`${error instanceof Error ? error.message : String(error)}; could not remove ${sessionDir}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+							}
+						}
+					}
+					throw error;
+				}
+				const createBranchedSession = source.createBranchedSession.bind(source);
+				source.createBranchedSession = (leafId: string) => {
+					let previousFile: string | undefined;
+					let gotPreviousFile = false;
+					try {
+						const getSessionFile = (source as { getSessionFile?: () => string | undefined }).getSessionFile;
+						if (getSessionFile) {
+							previousFile = getSessionFile.call(source);
+							gotPreviousFile = true;
+						}
+					} catch {
+						// The manager cannot identify its original file, so a later path is not safe to remove.
+					}
+					try {
+						const sessionFile = createBranchedSession(leafId);
+						if (sessionFile) preparedForkFiles.add(sessionFile);
+						return sessionFile;
+					} catch (error) {
+						try {
+							const sessionFile = (source as { getSessionFile?: () => string | undefined }).getSessionFile?.();
+							if (gotPreviousFile && sessionFile && sessionFile !== previousFile && sessionFile !== file) preparedForkFiles.add(sessionFile);
+						} catch {
+							// Preserve the original failure if the manager cannot report its file.
+						}
+						throw error;
+					}
+				};
+				return source;
+			};
 			const forkContextResolver = createForkContextResolver(
 				ctx.sessionManager,
 				contextPolicy.usesFork ? "fork" : undefined,
-				pruneSession ? { pruneSession } : {},
+				{ ...(pruneSession ? { pruneSession } : {}), openSession: openForkSession },
 			);
-			prepareForkSessionForIndex = forkContextResolver.prepareSessionForIndex;
-			forkSessionFileForIndex = forkContextResolver.sessionFileForIndex;
+			prepareForkSessionForIndex = async (idx) => {
+				await forkContextResolver.prepareSessionForIndex(idx);
+				const sessionFile = forkContextResolver.sessionFileForIndex(idx);
+				if (sessionFile) preparedForkFiles.add(sessionFile);
+			};
+			forkSessionFileForIndex = (idx) => {
+				const sessionFile = forkContextResolver.sessionFileForIndex(idx);
+				if (sessionFile) preparedForkFiles.add(sessionFile);
+				return sessionFile;
+			};
 		} catch (error) {
 			return toExecutionErrorResult(effectiveParams, error, contextPolicy.contextSummary);
 		}
@@ -7155,7 +7221,6 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			const webRefusal = webLaunchRefusal(ctx, {
 				async: effectiveAsync,
 				workflowStep: Boolean(effectiveParams.workflowParentRunId),
-				fork: contextPolicy.usesFork,
 				chain: hasChain,
 				tasks: hasTasks,
 				worktree: effectiveParams.worktree === true,
@@ -7269,6 +7334,22 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (!file) {
 					file = allocateWebChildSessionFileFor(ctx);
 					webChildSessionFiles.set(key, file);
+					// A fork child takes the prepared fork here, where upstream takes its path for the child's file.
+					if (shouldForkAgent(contextPolicy, agentName)) {
+						let fork: WebChildFork;
+						let forkFile: string | undefined;
+						try {
+							forkFile = forkSessionFileForIndex(key);
+							if (forkFile) preservedForkFiles.add(forkFile);
+							fork = forkFile ? takeWebFork(forkFile) : { failure: "no fork of the parent was prepared for this child" };
+						} catch (error) {
+							if (!forkFile) for (const prepared of preparedForkFiles) preservedForkFiles.add(prepared);
+							const recovery = [...preservedForkFiles].map(prunedForkRecoveryPath).join(", ");
+							const detail = error instanceof Error ? error.message : String(error);
+							fork = { failure: `${detail}${recovery ? `; recovery, if present, stays at ${recovery}` : ""}` };
+						}
+						registerWebChildFork(file, fork);
+					}
 				}
 				return file;
 			}
@@ -7276,18 +7357,44 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		};
 		const childSessionFileForIndex = (idx?: number) =>
 			path.join(sessionDirForIndex(idx), "session.jsonl");
+		/**
+		 * Under PI WEB a fork file is only the source of a child's history: what a call leaves behind goes when it ends,
+		 * and so does the history no launch took. Returns the failures, which are also logged.
+		 */
+		const releaseWebForkFiles = (): string | undefined => {
+			if (!webChildSessionFactory) return undefined;
+			for (const file of webChildSessionFiles.values()) releaseWebChildFork(file);
+			const failures: string[] = [];
+			for (const file of preparedForkFiles) {
+				if (preservedForkFiles.has(file)) continue;
+				try {
+					removeWebForkFiles(file);
+				} catch (error) {
+					failures.push(error instanceof Error ? error.message : String(error));
+				}
+			}
+			preparedForkFiles.clear();
+			if (failures.length === 0) return undefined;
+			const message = `Could not remove the fork prepared for a PI WEB child: ${failures.join("; ")}`;
+			console.error(`[pi-subagents] ${message}`);
+			return message;
+		};
+		const withWebForkRelease = (result: AgentToolResult<Details>): AgentToolResult<Details> => {
+			const failure = releaseWebForkFiles();
+			return failure ? { ...result, content: [...result.content, { type: "text", text: failure }] } : result;
+		};
 		try {
 			if (!(effectiveParams.clarify === true && ctx.hasUI) || deps.config.forkContext?.mode === "pruned") {
 				await preflightForkSessionsForStaticTasks(effectiveParams, contextPolicy, prepareForkSessionForTask, deps.config.chain?.dynamicFanout?.maxItems);
 			}
 		} catch (error) {
 			activeAsyncCapacity?.rollback();
-			return toExecutionErrorResult(effectiveParams, error, contextPolicy.contextSummary);
+			return withWebForkRelease(toExecutionErrorResult(effectiveParams, error, contextPolicy.contextSummary));
 		}
 		const chainBindingsError = validateExecutionChainBindings(effectiveParams, deps.config.chain?.dynamicFanout?.maxItems);
 		if (chainBindingsError) {
 			activeAsyncCapacity?.rollback();
-			return withResolvedContext(chainBindingsError, contextPolicy.contextSummary);
+			return withWebForkRelease(withResolvedContext(chainBindingsError, contextPolicy.contextSummary));
 		}
 
 		const onUpdateWithContext = onUpdate
@@ -7310,7 +7417,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		} catch (error) {
 			if (explicitMission) {
 				activeAsyncCapacity?.rollback();
-				return toExecutionErrorResult(effectiveParams, error, contextPolicy.contextSummary);
+				return withWebForkRelease(toExecutionErrorResult(effectiveParams, error, contextPolicy.contextSummary));
 			}
 			missionWarning = `Mission tracking unavailable: ${error instanceof Error ? error.message : String(error)}`;
 		}
@@ -7341,7 +7448,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		);
 		if (reservation.error) {
 			activeAsyncCapacity?.rollback();
-			return attachMission(spawnBudgetErrorResult(reservation.error, foregroundMode));
+			return withWebForkRelease(attachMission(spawnBudgetErrorResult(reservation.error, foregroundMode)));
 		}
 
 		const execData: ExecutionContextData = omitUndefinedProperties({
@@ -7587,6 +7694,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (nestedForegroundStarted) writeNestedForegroundEvent("subagent.nested.completed", errorResult);
 			return attachMission(errorResult);
 		} finally {
+			releaseWebForkFiles();
 			if (effectiveAsync && !webAsync && (asyncLaunchFailed || (activeAsyncCapacity && !activeAsyncCapacity.owner.runnerStartedAt))) deps.state.liveAsyncSessionRoots?.delete(asyncRunId);
 			if (activeAsyncCapacity && !activeAsyncCapacity.owner.runnerStartedAt) activeAsyncCapacity.rollback();
 			if (foregroundControl) {

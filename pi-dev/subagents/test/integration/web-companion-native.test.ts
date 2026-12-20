@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createDefaultChildSessionFactory, type ChildSessionEvent } from "../../src/runs/shared/child-session.ts";
-import { registerWebChildCompanion } from "../../src/web/companion.ts";
+import { isWebChildSession, registerWebChildCompanion } from "../../src/web/companion.ts";
 import {
 	allocateWebChildSessionFile,
 	createWebChildPolicy,
@@ -84,12 +84,95 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 		for (let attempt = 0; attempt < 200 && !outcomes.has(id); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
 		return outcomes.get(id);
 	};
-	const open = (sessionFile: string, hooks: Array<{ name: string; factory: (pi: ExtensionAPI) => void }> = []) => factory.create({
+	const open = (sessionFile: string, hooks: Array<{ name: string; factory: (pi: ExtensionAPI) => void }> = [], early: Array<{ name: string; factory: (pi: ExtensionAPI) => void }> = []) => factory.create({
 		cwd: root, storage: { kind: "file", sessionFile }, extensionPaths: [provider], ambientExtensions: false,
-		hooks: [{ name: "pi-subagents:web-companion", factory: registerWebChildCompanion }, ...hooks],
+		hooks: [...early, { name: "pi-subagents:web-companion", factory: registerWebChildCompanion }, ...hooks],
 		noSkills: true, noContextFiles: false, runtime: runtime as never,
 	});
 	try {
+		for (const scenario of ["EIO", "EACCES", "missing", "ancestor"] as const) {
+			await t.test(`locks an identified child with ${scenario} ledger`, async () => {
+				const child = prepare("append");
+				const file = child.allocation.sessionFile;
+				const lines = fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+				delete lines[0].piSubagentsChild;
+				if (scenario === "ancestor") lines[2].data = { digest: "ancestor" };
+				fs.writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+				const ledgerFile = path.join(webChildLedgerDir(), `${child.allocation.sessionId}.json`);
+				if (scenario === "missing") fs.rmSync(ledgerFile);
+				const originalStat = fsDefault.lstatSync;
+				const originalOpen = fsDefault.openSync;
+				const originalRead = fsDefault.readFileSync;
+				let identified = false;
+				const fault = scenario === "ancestor" ? "EIO" : scenario;
+				const early = [{ name: "fault-after-load", factory: (pi: ExtensionAPI) => {
+					pi.on("session_start", (_event, ctx) => {
+						if (fault !== "missing") {
+							fsDefault.lstatSync = ((target: unknown, ...args: unknown[]) => {
+								if (String(target) === ledgerFile) throw Object.assign(new Error(fault), { code: fault });
+								return Reflect.apply(originalStat, fsDefault, [target, ...args]);
+							}) as typeof originalStat;
+							fsDefault.readFileSync = ((target: unknown, ...args: unknown[]) => {
+								if (String(target) === ledgerFile) throw Object.assign(new Error(fault), { code: fault });
+								return Reflect.apply(originalRead, fsDefault, [target, ...args]);
+							}) as typeof originalRead;
+							fsDefault.openSync = ((target: unknown, ...args: unknown[]) => {
+								if (String(target) === file) throw Object.assign(new Error(fault), { code: fault });
+								return Reflect.apply(originalOpen, fsDefault, [target, ...args]);
+							}) as typeof originalOpen;
+							syncBuiltinESMExports();
+						}
+						identified = isWebChildSession(ctx);
+					});
+				} }];
+				let session: Awaited<ReturnType<typeof open>> | undefined;
+				try {
+					session = await open(file, [], early);
+					assert.equal(identified, true);
+					assert.equal(webChildChannel(child.allocation.sessionId).companion?.state.kind, "failed");
+					const before = auditLines().length;
+					await session.prompt("must not run without its contract");
+					assert.equal(auditLines().length, before);
+				} finally {
+					fsDefault.lstatSync = originalStat;
+					fsDefault.openSync = originalOpen;
+					fsDefault.readFileSync = originalRead;
+					syncBuiltinESMExports();
+					await session?.dispose();
+				}
+			});
+		}
+		await t.test("restores only the policy belonging to a fork child", async () => {
+			for (const scenario of ["own", "missing", "damaged"] as const) {
+				const nested = prepare("append");
+				const { digest: _digest, schemaVersion: _schema, piVersion: _version, ...body } = nested.policy;
+				const ancestor = createWebChildPolicy({ ...body, runId: "ancestor" });
+				const lines = fs.readFileSync(nested.allocation.sessionFile, "utf8").trim().split("\n")
+					.map((line) => JSON.parse(line));
+				lines.splice(1, 0, { type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: ancestor,
+					id: "ancestor", parentId: null, timestamp: new Date().toISOString() });
+				lines[2].parentId = "ancestor";
+				if (scenario === "missing") lines.pop();
+				if (scenario === "damaged") lines[3].data = { digest: "damaged" };
+				fs.writeFileSync(nested.allocation.sessionFile, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+				const session = await open(nested.allocation.sessionFile);
+				try {
+					const state = webChildChannel(nested.allocation.sessionId).companion?.state;
+					if (scenario === "own") {
+						assert.deepEqual(state, { kind: "ready", digest: nested.policy.digest });
+						const before = auditLines().length;
+						await session.prompt("Task: nested fork");
+						assert.ok(auditLines().length > before);
+					} else {
+						assert.equal(state?.kind, "failed");
+						if (state?.kind === "failed") assert.match(state.reason, /policy entry is missing/);
+						const before = auditLines().length;
+						await session.prompt("must not run");
+						assert.equal(auditLines().length, before);
+					}
+				} finally { await session.dispose(); }
+			}
+		});
 		for (const tombstone of [false, true]) {
 			const truncated = prepare("append");
 			if (tombstone) recordWebChildTombstone(truncated.allocation.sessionId, "stopped earlier");

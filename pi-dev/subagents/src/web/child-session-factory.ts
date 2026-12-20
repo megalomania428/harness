@@ -18,6 +18,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ChildSession, ChildSessionEvent, ChildSessionFactory, ChildSessionLaunch } from "../runs/shared/child-session.ts";
+import { prunedForkRecoveryPath } from "../shared/pruned-fork.ts";
 import { piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import {
 	createWebChildAsyncReport,
@@ -28,6 +29,7 @@ import {
 	recordWebChildTombstone,
 	serializeChildRuntimeConfig,
 	updateWebChildLedger,
+	webChildFork,
 	webChildLabel,
 	writeWebChildLedger,
 	type WebChildAsyncReport,
@@ -372,6 +374,8 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 	const launchChild = async (launch: ChildSessionLaunch, start: WebAsyncStart | WebAwaitedStart, guard: LaunchGuard): Promise<WebChildSession> => {
 		const asyncStart = "task" in start ? start : undefined;
 		const awaitedStart = asyncStart === undefined ? start : undefined;
+		// A fork child takes its history before anything can wait, so a call that ends later finds it taken.
+		const fork = launch.storage.kind === "file" ? webChildFork((launch.storage as { sessionFile: string }).sessionFile) : undefined;
 		const launchError = webLaunchError(launch, options.parentCwd);
 		if (launchError) throw new Error(`PI WEB hosting: ${launchError}.`);
 		if (!fs.existsSync(options.parentSessionFile)) {
@@ -429,6 +433,7 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		const createdFile = !fs.existsSync(sessionFile);
 		let sessionRequested = false;
 		let refused = false;
+		let wroteFile = false;
 		try {
 			// The companion refuses a child without a ledger, so the ledger exists
 			// before PI WEB can open the session.
@@ -452,7 +457,10 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 				updatedAt: new Date().toISOString(),
 			});
 			if (createdFile) {
-				prepareWebChildSessionFile({ allocation, parentSessionFile: options.parentSessionFile, cwd, name, policy });
+				prepareWebChildSessionFile({ allocation, parentSessionFile: options.parentSessionFile, cwd, name, policy, ...(fork ? { inherited: fork.entries } : {}) });
+				wroteFile = true;
+				// The child takes over the pruning recovery of its fork, private to its owner as the fork's was.
+				if (fork?.recovery) fs.writeFileSync(prunedForkRecoveryPath(sessionFile), fork.recovery, { mode: 0o600 });
 				// PI WEB opens the ready file as a session of the daemon, so the child is
 				// listed under its parent at once, as a tracked child.
 				const requested = daemon.request("POST", "/sessions", {
@@ -491,14 +499,26 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			// one PI WEB may still be accepting it, with the link in the parent
 			// already written, so the child is stopped rather than left tracked.
 			// Before the request PI WEB never learned of the child either: nothing will wake the parent for it.
+			let failure = message;
 			if (!sessionRequested || refused) {
-				if (refused) fs.rmSync(sessionFile, { force: true });
+				// A file PI WEB never accepted goes, with the pruning recovery it took over; what stays is named in the error.
+				if (refused || wroteFile) {
+					const leftovers: string[] = [];
+					for (const file of [sessionFile, prunedForkRecoveryPath(sessionFile)]) {
+						try {
+							fs.rmSync(file, { force: true });
+						} catch (removeError) {
+							leftovers.push(`${file}: ${removeError instanceof Error ? removeError.message : String(removeError)}`);
+						}
+					}
+					if (leftovers.length > 0) failure = `${message}; the file PI WEB did not accept stays: ${leftovers.join("; ")}`;
+				}
 				if (awaitedStart) recordClaim(sessionId, "released");
 			} else {
 				if (awaitedStart && message === guard.message) recordClaim(sessionId, "returned");
 				throw hostingError(await endAfterCleanup(message, stopChild()));
 			}
-			throw hostingError(message);
+			throw hostingError(failure);
 		}
 
 		const listeners = new Set<(event: ChildSessionEvent) => void>();

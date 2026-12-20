@@ -94,14 +94,17 @@ function hasChildHeader(ctx: Pick<ExtensionContext, "sessionManager">): boolean 
 	} catch { return false; }
 }
 
+function hasChildLedger(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
+	try { return hasWebChildLedger(ctx.sessionManager.getSessionId()); } catch { return false; }
+}
+
+function hasChildPolicyEntry(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
+	try { return findWebChildPolicyEntry(ctx.sessionManager.getEntries()) !== undefined; } catch { return false; }
+}
+
 /** True when the session carries a pi-subagents child identity. */
 export function isWebChildSession(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
-	try {
-		return findWebChildPolicyEntry(ctx.sessionManager.getEntries()) !== undefined
-			|| hasWebChildLedger(ctx.sessionManager.getSessionId()) || hasChildHeader(ctx);
-	} catch {
-		return false;
-	}
+	return hasChildPolicyEntry(ctx) || hasChildLedger(ctx) || hasChildHeader(ctx);
 }
 
 interface CompanionClaim {
@@ -573,15 +576,17 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		run?.unobserveAbort?.();
 		if (run) disarmRunTimers(run);
 		run = undefined;
-		let data: unknown;
 		let sessionId: string;
 		try { sessionId = ctx.sessionManager.getSessionId(); } catch { return; }
-		try { data = findWebChildPolicyEntry(ctx.sessionManager.getEntries()); }
-		catch { /* a child ledger still requires a policy when the entries are damaged */ }
-		if (data === undefined && !hasWebChildLedger(sessionId) && !hasChildHeader(ctx)) return;
+		if (!isWebChildSession(ctx)) return;
 		const current: CompanionRun = { sessionId, generation: nextCompanionGeneration(), allowed: new Set(), armed: false, runOpen: false, claims: [], abortNoted: false, abortRequests: new Set(), acceptedInputs: new Map(), requestCompactionSeen: false, settleCheckScheduled: false, toolTimeouts: new Map(), toolTimeoutSequence: 0, ctx };
 		run = current;
 		try {
+			const loaded = loadWebChildLedger(sessionId);
+			if ("error" in loaded) throw new Error(loaded.error);
+			let data: unknown;
+			try { data = findWebChildPolicyEntry(ctx.sessionManager.getEntries(), loaded.ledger.digest); }
+			catch { /* a child ledger still requires a policy when the entries are damaged */ }
 			if (data === undefined) throw new Error("the child session has a ledger but its policy entry is missing or damaged");
 			await restore(current, data);
 			const daemon = detectPiWebDaemon();
