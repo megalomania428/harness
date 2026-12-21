@@ -1,1 +1,1 @@
-# Megalomania template
+# Some LLM harness tools
