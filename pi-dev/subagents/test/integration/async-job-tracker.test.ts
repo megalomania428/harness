@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
 import { getArtifactsDir } from "../../src/shared/artifacts.ts";
-import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, type ControlEvent } from "../../src/shared/types.ts";
+import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, SUBAGENT_STEERING_NOTICE_EVENT, type ControlEvent } from "../../src/shared/types.ts";
 import { ACTIVE_RUN_INDEX_DIR, updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
 import { EXTERNAL_JOB_BRIDGE_REQUEST_DIR } from "../../src/runs/shared/external-job-bridge.ts";
 import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolveSupervisorChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
@@ -1198,6 +1198,50 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 			assert.equal(ui.renderRequests, requestsAfterTerminal, "terminal-only jobs must not request cadence repaints");
 		} finally {
 			tracker?.resetJobs();
+			removeTempDir(asyncRoot);
+		}
+	});
+
+	it("marks the control and steering notices of a caller-owned run from its events file and relays none of them to intercom", async () => {
+		const asyncRoot = createTempDir("pi-async-job-tracker-caller-owned-");
+		try {
+			const recorder = createEventRecorder();
+			const state = createState();
+			const ui = createUiContext();
+			const tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 10 });
+			tracker.resetJobs(ui.ctx as never);
+			for (const [id, callerOwned] of [["run-plain", false], ["run-owned", true]] as const) {
+				const runDir = path.join(asyncRoot, id);
+				fs.mkdirSync(runDir, { recursive: true });
+				fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
+					runId: id, mode: "single", state: "running", startedAt: 1000, lastUpdate: 2000,
+					steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
+				}), "utf-8");
+				tracker.handleStarted({ id, asyncDir: runDir, agent: "worker", ...(callerOwned ? { callerOwned: true } : {}) });
+				await waitForCondition(() => state.asyncJobs.get(id)?.updatedAt === 2000, `${id} status load`);
+				fs.appendFileSync(path.join(runDir, "events.jsonl"), [
+					{
+						type: "subagent.control",
+						channels: ["event", "intercom"],
+						event: { type: "needs_attention", to: "needs_attention", ts: 1, runId: id, agent: "worker", index: 0, message: "worker needs attention", reason: "idle" },
+						intercom: { to: "orchestrator", message: "worker needs attention" },
+					},
+					{ type: "subagent.steering.notice", requestId: `steer-${id}`, runId: id, state: "failed", message: "Steering failed" },
+				].map((record) => `${JSON.stringify(record)}\n`).join(""), "utf-8");
+				await waitForCondition(() => recorder.events.some((event) => event.channel === SUBAGENT_STEERING_NOTICE_EVENT && (event.data as { runId?: string }).runId === id), `${id} steering notice`);
+			}
+			const marks = (channel: string, id: string) => recorder.events
+				.filter((event) => event.channel === channel)
+				.map((event) => event.data as { runId?: string; event?: { runId?: string }; callerOwned?: boolean })
+				.filter((data) => (data.event?.runId ?? data.runId) === id)
+				.map((data) => data.callerOwned === true);
+			assert.deepEqual(marks(SUBAGENT_CONTROL_EVENT, "run-plain"), [false]);
+			assert.deepEqual(marks(SUBAGENT_CONTROL_EVENT, "run-owned"), [true], "the control notice of a caller-owned run starts no turn");
+			assert.deepEqual(marks(SUBAGENT_CONTROL_INTERCOM_EVENT, "run-plain"), [false]);
+			assert.deepEqual(marks(SUBAGENT_CONTROL_INTERCOM_EVENT, "run-owned"), [], "nothing of a caller-owned run goes to intercom");
+			assert.deepEqual(marks(SUBAGENT_STEERING_NOTICE_EVENT, "run-plain"), [false]);
+			assert.deepEqual(marks(SUBAGENT_STEERING_NOTICE_EVENT, "run-owned"), [true], "the steering notice of a caller-owned run starts no turn");
+		} finally {
 			removeTempDir(asyncRoot);
 		}
 	});

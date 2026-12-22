@@ -165,6 +165,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			toolCallId: run.toolCallId,
 			status: run.state,
 			sessionId: run.sessionId,
+			...(run.callerOwned ? { callerOwned: true as const } : {}),
 			activityState: run.activityState,
 			lastActivityAt: run.lastActivityAt,
 			currentTool: run.currentTool,
@@ -295,7 +296,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 							if (now - seenAt > 10 * 60 * 1000 || steeringNoticeSeen.size > 200) steeringNoticeSeen.delete(seenKey);
 						}
 					}
-					pi.events.emit(SUBAGENT_STEERING_NOTICE_EVENT, { ...notice, source: "async", asyncDir: job.asyncDir, noticeText: notice.message });
+					pi.events.emit(SUBAGENT_STEERING_NOTICE_EVENT, { ...notice, source: "async", asyncDir: job.asyncDir, noticeText: notice.message, ...(job.callerOwned ? { callerOwned: true } : {}) });
 					return;
 				}
 				if ((parsed as { type?: unknown }).type !== "subagent.control") return;
@@ -316,11 +317,13 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 					asyncDir: job.asyncDir,
 					childIntercomTarget: record.childIntercomTarget,
 					noticeText: record.noticeText ?? formatControlNoticeMessage(record.event, record.childIntercomTarget),
+					...(job.callerOwned ? { callerOwned: true } : {}),
 				};
 				if (record.channels.includes("event")) {
 					pi.events.emit(SUBAGENT_CONTROL_EVENT, payload);
 				}
-				if (record.event.type !== "active_long_running" && record.channels.includes("intercom") && record.intercom?.to && record.intercom.message) {
+				// The intercom relay wakes its target: a caller-owned run reports to its code through the event alone.
+				if (!job.callerOwned && record.event.type !== "active_long_running" && record.channels.includes("intercom") && record.intercom?.to && record.intercom.message) {
 					pi.events.emit(SUBAGENT_CONTROL_INTERCOM_EVENT, {
 						...payload,
 						to: record.intercom.to,
@@ -426,6 +429,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 					pid: job.pid,
 					sessionId: job.sessionId,
 					completionOwnerId: job.completionOwnerId,
+					...(job.callerOwned ? { callerOwned: true as const } : {}),
 					mode: job.mode,
 					agents: job.agents,
 					chainStepCount: job.chainStepCount,
@@ -707,6 +711,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			pid: typeof info.pid === "number" ? info.pid : undefined,
 			...(typeof info.sessionId === "string" ? { sessionId: info.sessionId } : {}),
 			...(typeof info.completionOwnerId === "string" ? { completionOwnerId: info.completionOwnerId } : {}),
+			...(info.callerOwned === true ? { callerOwned: true as const } : {}),
 			mode: info.mode ?? (info.chain ? "chain" : "single"),
 			description: info.goal ?? info.task,
 			agents,

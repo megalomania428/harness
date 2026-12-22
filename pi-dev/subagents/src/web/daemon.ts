@@ -22,8 +22,8 @@ export const PI_WEB_OWNER_MARKER = "sessiond-owner.json";
 export const PI_WEB_SUPPORTED_PI_VERSION = "0.85.1";
 /** Capability of the PI WEB session daemon that accepts ready session files, tracked children, labels and child reports. */
 export const PI_WEB_SESSION_FILE_CAPABILITY = "sessions.create.from-file";
-/** The first @raven428/pi-web release whose session daemon announces all five capabilities. */
-export const PI_WEB_MINIMUM_RELEASE = "1.202609.0-p023";
+/** The first @raven428/pi-web release whose session daemon announces all six capabilities. */
+export const PI_WEB_MINIMUM_RELEASE = "1.202609.0-p024";
 /** Capability of the PI WEB session daemon that records a claimed work period of a tracked child. */
 export const PI_WEB_SUBSESSION_CLAIM_CAPABILITY = "subsessions.claim";
 /** Capability of the PI WEB session daemon that keeps the history a ready file brings, such as a fork of the parent, apart from the child's own. */
@@ -32,6 +32,8 @@ export const PI_WEB_SESSION_HISTORY_CAPABILITY = "sessions.create.from-file.hist
 export const PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY = "sessions.prompt.idle-only";
 /** Capability of the PI WEB session daemon that renames a tracked child by a label entry of its parent. */
 export const PI_WEB_SUBSESSION_LABEL_CAPABILITY = "subsessions.label";
+/** Capability of the PI WEB session daemon whose quiet links of tracked children never wake their parent. */
+export const PI_WEB_SUBSESSION_QUIET_CAPABILITY = "subsessions.quiet";
 const REQUEST_TIMEOUT_MS = 30_000;
 
 export type PiWebEndpoint = { kind: "socket"; socketPath: string } | { kind: "tcp"; host: string; port: number };
@@ -252,6 +254,9 @@ function createDaemon(dataDir: string, endpoint: PiWebEndpoint): PiWebDaemon {
 				}
 				if (!announced.includes(PI_WEB_SUBSESSION_LABEL_CAPABILITY)) {
 					throw new Error(`PI WEB ${runtimeVersion || "(unknown version)"} cannot rename a tracked child (${PI_WEB_SUBSESSION_LABEL_CAPABILITY}); pi-subagents PI WEB hosting requires @raven428/pi-web ${PI_WEB_MINIMUM_RELEASE} or later.`);
+				}
+				if (!announced.includes(PI_WEB_SUBSESSION_QUIET_CAPABILITY)) {
+					throw new Error(`PI WEB ${runtimeVersion || "(unknown version)"} cannot keep a tracked child from waking its parent (${PI_WEB_SUBSESSION_QUIET_CAPABILITY}); pi-subagents PI WEB hosting requires @raven428/pi-web ${PI_WEB_MINIMUM_RELEASE} or later.`);
 				}
 				return { runtimeVersion, piVersion, capabilities: announced };
 			})();

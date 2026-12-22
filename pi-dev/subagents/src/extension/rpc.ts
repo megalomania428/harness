@@ -7,6 +7,7 @@ import { deliverStopRequest } from "../runs/background/control-channel.ts";
 import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
 import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
 import { resolveCurrentSessionId } from "../shared/session-identity.ts";
+import { markCallerOwnedRequest } from "../shared/caller-owned.ts";
 import {
 	type AsyncJobStep,
 	type Details,
@@ -16,6 +17,7 @@ import {
 	SUBAGENT_ASYNC_COMPLETE_EVENT,
 	SUBAGENT_CHILD_STATUS_EVENT,
 	SUBAGENT_PROCESS_TERMINAL_EVENT,
+	SUBAGENT_SUPERVISOR_REQUEST_EVENT,
 	SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
 	type SubagentChildStatusEvent,
 } from "../shared/types.ts";
@@ -31,7 +33,7 @@ export const SUBAGENT_RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
 export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
 
-export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume"] as const;
+export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply"] as const;
 export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
 
 export interface SubagentRpcRequestEnvelope {
@@ -173,6 +175,13 @@ interface FleetCandidate {
 }
 
 type StatusRpcParams = Pick<SubagentParamsLike, "id" | "runId" | "dir" | "index" | "view" | "lines">;
+
+/** A reply of the calling code to a pending supervisor request of one of its runs. */
+export interface SupervisorReplyInput {
+	runId: string;
+	replyTo: string;
+	message: string;
+}
 
 function buildFleetStatus(
 	state: SubagentState | undefined,
@@ -317,6 +326,8 @@ interface RegisterSubagentRpcBridgeOptions {
 	now?: () => number;
 	/** Native live state, projected into the optional public fleet-status capability. */
 	state?: SubagentState;
+	/** Answers a pending supervisor request (RPC `reply`); throws when there is no such request. */
+	supervisorReply?: (input: SupervisorReplyInput) => { replyTo: string; runId: string; agent: string };
 }
 
 class SubagentRpcError extends Error {
@@ -456,6 +467,8 @@ function pingData(ctx: ExtensionContext | null) {
 			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
 			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
 			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
+			callerOwnedRuns: true,
+			supervisorReply: true,
 		},
 		events: {
 			ready: SUBAGENT_RPC_READY_EVENT,
@@ -464,6 +477,7 @@ function pingData(ctx: ExtensionContext | null) {
 			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
 			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
 			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
+			supervisorRequest: SUBAGENT_SUPERVISOR_REQUEST_EVENT,
 		},
 		session: sessionData(ctx),
 	};
@@ -511,8 +525,19 @@ function manageParams(params: unknown): SubagentParamsLike {
 	return output;
 }
 
+function callerOwnedOption(input: Record<string, unknown>, method: SubagentRpcMethod): boolean {
+	if (input.callerOwned !== undefined && typeof input.callerOwned !== "boolean") {
+		throw new SubagentRpcError("invalid_params", `RPC ${method} callerOwned must be a boolean.`);
+	}
+	return input.callerOwned === true;
+}
+
 function spawnParams(params: unknown): SubagentParamsLike {
-	const input = assertRecordParams(params, "spawn");
+	const { callerOwned: _callerOwned, ...input } = assertRecordParams(params, "spawn");
+	const callerOwned = callerOwnedOption({ callerOwned: _callerOwned }, "spawn");
+	if (callerOwned && (input.workflowScript !== undefined || input.workflowScriptPath !== undefined || input.workflow !== undefined)) {
+		throw new SubagentRpcError("invalid_params", "RPC spawn callerOwned supports single-agent runs only.");
+	}
 	const normalized = normalizePublicSubagentExecution(input);
 	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
 	if (normalized.params.action !== undefined) {
@@ -521,7 +546,8 @@ function spawnParams(params: unknown): SubagentParamsLike {
 	if (input.async === false) {
 		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
 	}
-	return { ...(normalized.params as SubagentParamsLike), async: true };
+	const output: SubagentParamsLike = { ...(normalized.params as SubagentParamsLike), async: true };
+	return callerOwned ? markCallerOwnedRequest(output) : output;
 }
 
 function steerParams(params: unknown): SubagentParamsLike {
@@ -550,12 +576,32 @@ function resumeParams(params: unknown): SubagentParamsLike {
 		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
 	if (input.outputMode !== undefined && input.outputMode !== "file-only")
 		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
-	return {
+	const callerOwned = callerOwnedOption(input, "resume");
+	const output: SubagentParamsLike = {
 		action: "resume",
 		...target,
 		message: input.message.trim(),
 		...(typeof input.output === "string" ? { output: input.output.trim(), outputMode: "file-only" } : {}),
 	};
+	return callerOwned ? markCallerOwnedRequest(output) : output;
+}
+
+function replyToSupervisor(params: unknown, options: RegisterSubagentRpcBridgeOptions): { replyTo: string; runId: string; agent: string } {
+	const input = assertRecordParams(params, "reply");
+	for (const field of ["runId", "replyTo", "message"] as const) {
+		const value = input[field];
+		if (typeof value !== "string" || !value.trim() || (field !== "message" && /[\r\n]/.test(value))) {
+			throw new SubagentRpcError("invalid_params", `RPC reply requires a non-empty ${field}.`);
+		}
+	}
+	if (!options.supervisorReply) throw new SubagentRpcError("unsupported_method", "RPC reply is not available in this runtime.");
+	try {
+		return options.supervisorReply({ runId: (input.runId as string).trim(), replyTo: (input.replyTo as string).trim(), message: (input.message as string).trim() });
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		// A missing request or a request of another run is the caller's mistake; a reply that could not be written is not.
+		throw new SubagentRpcError(/^No pending supervisor request|belongs to run/.test(message) ? "not_found" : "execution_failed", message);
+	}
 }
 
 function stopAsyncRun(
@@ -764,6 +810,9 @@ async function handleRequest(
 	}
 	if (request.method === "resume") {
 		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
+	}
+	if (request.method === "reply") {
+		return replyToSupervisor(request.params, options);
 	}
 	throw new SubagentRpcError("unsupported_method", `Unsupported subagent RPC method: ${String(request.method)}`);
 }

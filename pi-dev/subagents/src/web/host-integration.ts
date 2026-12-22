@@ -11,9 +11,12 @@ import { detectPiWebDaemon, type PiWebDaemon } from "./daemon.ts";
 import { createWebChildSessionFactory, type WebChildRecord, type WebChildSessionFactory } from "./child-session-factory.ts";
 import { allocateWebChildSessionFile, hasWebChildLedger, listWebChildLedgers, parseWebChildSessionFile, readWebChildLedger, readWebSessionHeader, recordWebChildTombstone, type WebChildLedger } from "./policy.ts";
 import { releaseWebChildChannel, webChildChannel } from "./registry.ts";
+import { createCallerOwnedWebCompletions, deliveredCallerCompletions, addCallerOwnedRun, endCallerOwnedLaunch, forgetCallerOwnedRun, type CallerOwnedWebCompletions } from "./caller-completions.ts";
 
 interface WebHostState {
 	factories: Map<string, WebChildSessionFactory>;
+	/** Per parent session file: the caller-owned runs whose completion goes to the calling code. */
+	completions: Map<string, CallerOwnedWebCompletions>;
 }
 
 const hosts = new WeakMap<object, WebHostState>();
@@ -21,7 +24,7 @@ const hosts = new WeakMap<object, WebHostState>();
 function hostState(owner: object): WebHostState {
 	let state = hosts.get(owner);
 	if (!state) {
-		state = { factories: new Map() };
+		state = { factories: new Map(), completions: new Map() };
 		hosts.set(owner, state);
 	}
 	return state;
@@ -68,8 +71,40 @@ export function webLaunchRefusal(ctx: Pick<ExtensionContext, "cwd" | "sessionMan
 	return `PI WEB hosting runs children as sessions of the PI WEB daemon in the parent's cwd; not supported here: ${unsupported.join(", ")}.`;
 }
 
+/** Writes out a parent session Pi has not written yet, as `/run` does before an export (`persistSlashSessionSnapshot`). */
+function persistParentSession(sessionManager: ExtensionContext["sessionManager"], sessionFile: string): void {
+	const manager = sessionManager as typeof sessionManager & { _rewriteFile?: () => void; flushed?: boolean };
+	if (typeof manager._rewriteFile !== "function") return;
+	fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+	manager._rewriteFile();
+	manager.flushed = true;
+}
+
+/**
+ * Appends an entry to the parent session. Pi holds an entry in memory before it writes it out, so when the write fails
+ * the entry is dropped from memory too: no reader of the parent's entries – PI WEB listing its children among them –
+ * takes a record the file never got, and the next entry does not hang under it.
+ */
+export function appendParentEntry(pi: Pick<ExtensionAPI, "appendEntry">, sessionManager: ExtensionContext["sessionManager"], customType: string, data: unknown): void {
+	const manager = sessionManager as typeof sessionManager & { fileEntries?: Array<{ id?: string; parentId?: string | null }>; byId?: Map<string, unknown>; leafId?: string | null };
+	const before = Array.isArray(manager.fileEntries) ? manager.fileEntries.length : undefined;
+	try {
+		pi.appendEntry(customType, data);
+	} catch (error) {
+		const entries = manager.fileEntries;
+		if (before !== undefined && Array.isArray(entries) && entries.length === before + 1) {
+			const [entry] = entries.splice(before, 1);
+			if (entry?.id !== undefined) {
+				manager.byId?.delete(entry.id);
+				if (manager.leafId === entry.id) manager.leafId = entry.parentId ?? null;
+			}
+		}
+		throw error;
+	}
+}
+
 /** The adapter factory of the parent session in `ctx`, or undefined outside PI WEB. */
-export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionContext, "cwd" | "sessionManager">, pi: Pick<ExtensionAPI, "appendEntry">): WebChildSessionFactory | undefined {
+export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionContext, "cwd" | "sessionManager">, pi: Pick<ExtensionAPI, "appendEntry" | "events">): WebChildSessionFactory | undefined {
 	const daemon = piWebDaemonForLaunch();
 	if (!daemon) return undefined;
 	const parentSessionFile = ctx.sessionManager.getSessionFile();
@@ -77,6 +112,8 @@ export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionCont
 	const state = hostState(owner);
 	let factory = state.factories.get(parentSessionFile);
 	if (!factory) {
+		/** The watcher of each caller-owned launch by run id until the launch ended. */
+		const launching = new Map<string, CallerOwnedWebCompletions>();
 		factory = createWebChildSessionFactory({
 			daemon,
 			parentSessionFile,
@@ -84,6 +121,36 @@ export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionCont
 			parentCwd: ctx.cwd,
 			claim: (sessionId, state) => { pi.appendEntry("pi-web.subsession.claim", { version: 1, sessionId, state }); },
 			label: (sessionId, label) => { pi.appendEntry("pi-web.subsession.label", { version: 1, sessionId, label }); },
+			quiet: (sessionId) => { appendParentEntry(pi, ctx.sessionManager, "pi-web.subsession.quiet", { version: 1, sessionId }); },
+			persistParent: () => { persistParentSession(ctx.sessionManager, parentSessionFile); },
+			callerOwnedPending: (sessionId, runId) => {
+				const completions = callerOwnedCompletionsFor(owner, ctx, pi);
+				if (!completions) throw new Error("PI WEB hosting: this parent has no session file to record caller-owned runs in.");
+				addCallerOwnedRun(sessionId, runId);
+				completions.watch(sessionId, runId);
+				launching.set(runId, completions);
+			},
+			callerOwnedForget: (sessionId, runId) => {
+				launching.delete(runId);
+				try {
+					forgetCallerOwnedRun(sessionId, runId);
+				} catch (error) {
+					console.error(`[pi-subagents] Could not take back caller-owned run ${runId} of child ${sessionId}:`, error);
+				}
+			},
+			// The record, not this parent's watcher, takes the outcome of the launch: a parent reloaded meanwhile reads it from there.
+			callerOwnedLaunchEnded: (sessionId, runId, refused) => {
+				const completions = launching.get(runId);
+				launching.delete(runId);
+				if (completions) completions.endLaunch(sessionId, runId, refused);
+				else {
+					try {
+						endCallerOwnedLaunch(sessionId, runId, refused);
+					} catch (error) {
+						console.error(`[pi-subagents] Could not record the end of the launch of caller-owned run ${runId} of child ${sessionId}:`, error);
+					}
+				}
+			},
 		});
 		state.factories.set(parentSessionFile, factory);
 	}
@@ -199,6 +266,41 @@ export function webChildOwnedByParent(ctx: Pick<ExtensionContext, "sessionManage
 	return ledgers.some((ledger) => ledger.sessionId === value || ledger.runId === value || ledger.runIds?.includes(value) === true || ledger.sessionId.startsWith(value));
 }
 
+/** The watcher of this parent's caller-owned runs; `restore` makes a new one pick up the runs whose completion was not delivered yet. */
+function callerOwnedCompletionsFor(owner: object, ctx: Pick<ExtensionContext, "sessionManager">, pi: Pick<ExtensionAPI, "appendEntry" | "events">, restore = false): CallerOwnedWebCompletions | undefined {
+	const parentSessionFile = ctx.sessionManager.getSessionFile();
+	const parentSessionId = ctx.sessionManager.getSessionId();
+	if (!parentSessionFile || !parentSessionId) return undefined;
+	const state = hostState(owner);
+	let completions = state.completions.get(parentSessionFile);
+	if (!completions) {
+		completions = createCallerOwnedWebCompletions({
+			parentSessionFile,
+			parentSessionId,
+			events: pi.events,
+			appendEntry: (customType, data) => { pi.appendEntry(customType, data); },
+			delivered: deliveredCallerCompletions(ctx.sessionManager.getEntries()),
+		}, { restore });
+		state.completions.set(parentSessionFile, completions);
+	}
+	return completions;
+}
+
+/** A PI WEB parent opened or reloaded: emit the completions of its caller-owned runs it has not delivered yet, now or once they end. */
+export function restoreCallerOwnedWebCompletions(owner: object, ctx: Pick<ExtensionContext, "sessionManager">, pi: Pick<ExtensionAPI, "appendEntry" | "events">): void {
+	try {
+		if (!piWebDaemonForLaunch() || isWebChildSession(ctx)) return;
+		callerOwnedCompletionsFor(owner, ctx, pi, true);
+	} catch (error) {
+		console.error("[pi-subagents] Could not restore the completions of caller-owned PI WEB children:", error);
+	}
+}
+
+/** Whether `runId` is a caller-owned run of a PI WEB child that this extension instance started or restored. */
+export function isCallerOwnedWebRun(owner: object, runId: string): boolean {
+	return [...hostState(owner).completions.values()].some((completions) => completions.owns(runId));
+}
+
 export function webChildLedger(sessionId: string): WebChildLedger | undefined {
 	return readWebChildLedger(sessionId);
 }
@@ -208,6 +310,8 @@ export async function disposeWebChildSessions(owner: object, ctx: Pick<Extension
 	const state = hosts.get(owner);
 	const factories = [...(state?.factories.values() ?? [])];
 	state?.factories.clear();
+	for (const completions of state?.completions.values() ?? []) completions.dispose();
+	state?.completions.clear();
 	const problems: string[] = [];
 	const results = await Promise.allSettled(factories.map((factory) => factory.dispose()));
 	for (const result of results) if (result.status === "rejected") problems.push(String(result.reason));

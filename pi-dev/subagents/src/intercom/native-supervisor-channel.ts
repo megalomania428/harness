@@ -5,7 +5,7 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
-import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
+import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
 import { writeAtomicJson } from "../shared/atomic-json.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
 import {
@@ -98,6 +98,8 @@ interface NativeSupervisorChannelDeps {
 	/** Retained scheduled states for the current runtime owner, never foreign owners. */
 	getCurrentOwnerStates?: () => Iterable<SubagentState>;
 	platform?: NodeJS.Platform;
+	/** Whether a run without a native async job (a PI WEB hosted child) is caller-owned. */
+	isCallerOwnedRun?: (runId: string) => boolean;
 	watch?: SupervisorWatch;
 	timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate">;
 }
@@ -633,6 +635,8 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	dispose: () => void;
 	pending: Map<string, PendingSupervisorRequest>;
 	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
+	/** The calling code answers a pending request (RPC `reply`); throws when there is no such request. */
+	reply: (input: { runId: string; replyTo: string; message: string }) => { replyTo: string; runId: string; agent: string };
 } {
 	const watch = deps.watch ?? fs.watch;
 	const timers = deps.timers ?? globalThis;
@@ -642,6 +646,9 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		}
 		return state;
 	};
+	/** A request of a caller-owned run goes to the calling code: a visible record without a turn and an event. */
+	const callerOwnedRun = (request: SupervisorRequest): boolean =>
+		runState(request).asyncJobs.get(request.runId)?.callerOwned === true || deps.isCallerOwnedRun?.(request.runId) === true;
 	const pending = new Map<string, PendingSupervisorRequest>();
 	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
 	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
@@ -759,6 +766,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			rememberPendingRequest(request);
 			pending.set(request.id, request);
 			markForegroundSupervisorAttention(request, state);
+			const callerOwned = callerOwnedRun(request);
 			// The ask is already queued above. A sendMessage failure (no UI, stale context) must not
 			// lose it, and must not abort the loop before the remaining asks register.
 			try {
@@ -779,9 +787,23 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 						requestBody: request.message,
 						replyHint: supervisorReplyHint(request.id),
 					},
-				}, { triggerTurn: true });
+				}, { triggerTurn: !callerOwned });
 			} catch (error) {
 				console.error(`Failed to surface supervisor request ${request.id} as a user turn:`, error);
+			}
+			if (callerOwned) {
+				(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_SUPERVISOR_REQUEST_EVENT, {
+					requestId: request.id,
+					// RPC `reply` takes this value as its `replyTo`.
+					replyTo: request.id,
+					runId: request.runId,
+					agent: request.agent,
+					childIndex: request.childIndex,
+					reason: request.reason,
+					message: request.message,
+					...(request.interview !== undefined ? { interview: request.interview } : {}),
+					expiresAt: requestExpiresAt(request, Date.now()),
+				});
 			}
 			(pi as { events?: IntercomEventBus }).events?.emit(INTERCOM_DETACH_REQUEST_EVENT, {
 				requestId: request.id,
@@ -854,6 +876,18 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 
 	return {
 		registerTools: registerParentTools,
+		reply: (input) => {
+			poll();
+			const request = pending.get(input.replyTo);
+			if (!request || !request.expectsReply) throw new Error(`No pending supervisor request found for replyTo '${input.replyTo}'.`);
+			if (request.runId !== input.runId) throw new Error(`Supervisor request ${input.replyTo} belongs to run ${request.runId}, not ${input.runId}.`);
+			const reply = writeReply(request, input.message);
+			appendSupervisorReplyEntry(pi, request, reply);
+			observeRequestLifecycle(request, "resolved");
+			pending.delete(request.id);
+			clearForegroundSupervisorAttention(request, pending, state);
+			return { replyTo: request.id, runId: request.runId, agent: request.agent };
+		},
 		activateTransport: () => {
 			if (!started) return;
 			poll();

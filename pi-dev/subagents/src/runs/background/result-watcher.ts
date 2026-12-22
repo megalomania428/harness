@@ -532,7 +532,9 @@ export function createResultWatcher(
 
 			const intercomTarget = data.intercomTarget?.trim();
 			let intercomDelivered = false;
-			if (deliverIntercomResults && intercomTarget && triggerTurn) {
+			// The calling code takes the completion of a caller-owned run: its record starts no turn.
+			const effectiveTriggerTurn = triggerTurn && data.callerOwned !== true;
+			if (deliverIntercomResults && intercomTarget && effectiveTriggerTurn) {
 				const mode = data.mode === "single" || data.mode === "parallel" || data.mode === "chain" || data.mode === "workflow"
 					? data.mode
 					: resultChildren.length > 1 ? "chain" : "single";
@@ -554,7 +556,7 @@ export function createResultWatcher(
 				...data,
 				id: data.id ?? runId,
 				runId,
-				triggerTurn,
+				triggerTurn: effectiveTriggerTurn,
 				intercomDelivered,
 				...(nestedChildren?.length ? { nestedChildren } : {}),
 				...(Array.isArray(data.results) ? {
@@ -589,7 +591,7 @@ export function createResultWatcher(
 				pi.events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, {
 					...data,
 					runId,
-					triggerTurn,
+					triggerTurn: effectiveTriggerTurn,
 					intercomDelivered,
 					...(nestedChildren?.length ? { nestedChildren } : {}),
 					...(Array.isArray(data.results) ? {

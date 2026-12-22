@@ -316,7 +316,7 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 			lines.push(`Unsupported: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		const parentFile = ctx.sessionManager.getSessionFile();
-		lines.push(parentFile && fs.existsSync(parentFile) ? `Parent session file: ${parentFile}` : "Parent session file: not written yet (send a message first)");
+		lines.push(parentFile && fs.existsSync(parentFile) ? `Parent session file: ${parentFile}` : "Parent session file: not written yet (the first message or child writes it)");
 		lines.push(`Child ledger: ${webChildLedgerDir()}`);
 		lines.push("The companion must be installed globally in the daemon's agent profile; children of a profile without it refuse to start.");
 		return lines.join("\n");

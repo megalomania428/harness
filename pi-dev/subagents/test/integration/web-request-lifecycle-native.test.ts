@@ -181,7 +181,7 @@ it("correlates delayed input and releases abandoned requests on the real Pi SDK"
 				response.end(JSON.stringify(value));
 			};
 			if (request.url === "/health") return reply({ ok: true, version: { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" } });
-			if (request.url === "/runtime") return reply({ capabilities: ["sessions.create.from-file", "subsessions.claim", "sessions.create.from-file.history", "sessions.prompt.idle-only", "subsessions.label"] });
+			if (request.url === "/runtime") return reply({ capabilities: ["sessions.create.from-file", "subsessions.claim", "sessions.create.from-file.history", "sessions.prompt.idle-only", "subsessions.label", "subsessions.quiet"] });
 			if (request.url === "/sessions" && request.method === "POST") {
 				const id = /_([0-9a-f-]{36})\.jsonl$/.exec(String(body.sessionFile))?.[1];
 				assert.ok(id);

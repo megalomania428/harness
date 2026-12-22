@@ -129,6 +129,8 @@ export interface CompletionNotification {
 	parallelHandoff?: ParallelHandoffReference;
 	scheduleOrigin?: ScheduleOrigin;
 	asyncDir?: string;
+	/** RPC `callerOwned`: a visible record that never starts a turn. */
+	callerOwned?: boolean;
 }
 
 interface NotifyTimerApi {
@@ -518,6 +520,7 @@ interface PendingCompletion {
 	sessionId: string;
 	completionOwnerId: unknown;
 	triggerTurn: boolean;
+	callerOwned?: boolean;
 	resolve(accepted: boolean): void;
 }
 
@@ -525,7 +528,8 @@ function sendCompletion(pi: Pick<ExtensionAPI, "sendMessage">, items: PendingCom
 	if (items.length === 0) return true;
 	const details = items.map((item) => item.details);
 	const content = details.length === 1 ? formatSingleCompletion(details[0]!) : formatGroupedCompletion(details);
-	const display = details.some((detail) => detail.source === "foreground" || detail.status !== "completed" || detail.scheduleOrigin !== undefined);
+	const display = items.some((item) => item.callerOwned === true)
+		|| details.some((detail) => detail.source === "foreground" || detail.status !== "completed" || detail.scheduleOrigin !== undefined);
 	try {
 		pi.sendMessage(
 			{
@@ -735,6 +739,8 @@ export default function registerSubagentNotify(
 	};
 
 	const deliver = (result: CompletionNotification): Promise<boolean> => {
+		// PI WEB already wrote the visible record of a PI WEB hosted child; the event is for the calling code only.
+		if (result.webHosted === true) return Promise.resolve(true);
 		if (disposed || typeof result.sessionId !== "string") {
 			traceNotification(disposed ? "disposed" : "missing_session", result);
 			return Promise.resolve(false);
@@ -773,7 +779,8 @@ export default function registerSubagentNotify(
 			details,
 			sessionId: result.sessionId,
 			completionOwnerId: result.completionOwnerId,
-			triggerTurn: result.triggerTurn !== false && scheduledCompletionTriggersTurn(result.scheduleOrigin, details.status),
+			triggerTurn: result.triggerTurn !== false && result.callerOwned !== true && scheduledCompletionTriggersTurn(result.scheduleOrigin, details.status),
+			...(result.callerOwned === true ? { callerOwned: true } : {}),
 			resolve,
 		};
 		if (notificationDebug.enabled) item.trace = traceIdentity(result);
@@ -782,7 +789,7 @@ export default function registerSubagentNotify(
 			return completion;
 		}
 		const batcher = getBatcher(result);
-		if (details.status !== "completed") {
+		if (details.status !== "completed" || result.callerOwned === true) {
 			batcher.flush();
 			emit([item]);
 			return completion;

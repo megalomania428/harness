@@ -26,8 +26,10 @@ import { runSync } from "../../src/runs/foreground/execution.ts";
 import type { ChildSessionLaunch } from "../../src/runs/shared/child-session.ts";
 import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR, createStructuredOutputRuntime } from "../../src/runs/shared/structured-output.ts";
 import { createWebChildSessionFactory } from "../../src/web/child-session-factory.ts";
-import { PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
-import { disposeWebChildSessions, webChildSessionFactoryFor, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
+import { addCallerOwnedRun, endCallerOwnedLaunch, readCallerOwnedRuns } from "../../src/web/caller-completions.ts";
+import { callerOwnedResumeRefusal } from "../../src/shared/caller-owned.ts";
+import { PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
+import { appendParentEntry, disposeWebChildSessions, webChildSessionFactoryFor, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
 import { WEB_CHILD_POLICY_TYPE, allocateWebChildSessionFile, createWebChildPolicy, findWebChildPolicyEntry, readWebChildLedger, registerWebChildFork, releaseWebChildFork, takeWebFork, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, webChildFork, webChildLedgerDir, type WebChildPolicy, type WebChildRequestResult } from "../../src/web/policy.ts";
 import { prunedForkRecoveryPath } from "../../src/shared/pruned-fork.ts";
 import { continueWebChild, runWebSlashCommand } from "../../src/web/slash.ts";
@@ -185,7 +187,7 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 	const sessionFiles = new Map<string, string>();
 	const daemon: ScriptedDaemon = {
 		requests: [],
-		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY],
+		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY],
 		onOpen: () => {},
 		onPrompt: () => {},
 		promptDelayMs: 0,
@@ -1232,6 +1234,148 @@ describe("PI WEB adapter contract", () => {
 			}
 		});
 
+		it("refuses a resume without callerOwned of a child with caller-owned runs before anything is sent", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+			const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+			let sessionId = "";
+			await asDaemonProcess(daemon, async () => {
+				const executor = launchingExecutor(daemon);
+				const ctx = managementContext(daemon);
+				const first = await executor.execute("first", { agent: "worker", task: "first", async: false }, undefined, undefined, ctx);
+				assert.ok(!first.isError, resultText(first));
+				sessionId = daemon.claims[0]!.sessionId;
+				const firstRunId = readWebChildLedger(sessionId)?.runId;
+				assert.ok(firstRunId);
+				// As if the calling code had started the child's run.
+				addCallerOwnedRun(sessionId, firstRunId);
+				endCallerOwnedLaunch(sessionId, firstRunId, false);
+				const requests = daemon.requests.length;
+				for (const id of [sessionId, firstRunId]) {
+					const refused = await executor.execute("resume", { action: "resume", id, message: "second", async: false }, undefined, undefined, ctx);
+					assert.equal(refused.isError, true, id);
+					assert.ok(resultText(refused).includes(callerOwnedResumeRefusal(id)), resultText(refused));
+				}
+				assert.equal(daemon.requests.length, requests, "nothing was sent to PI WEB");
+				assert.deepEqual(readCallerOwnedRuns(sessionId), [firstRunId]);
+			});
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("records the caller-owned run of a resumed child and turns its link quiet before its task, and ends the launch by its outcome", async () => {
+			const daemon = await daemonForTest();
+			const { input, sessionId } = await finishedChild(daemon);
+			const calls: string[] = [];
+			const owned = createWebChildSessionFactory({
+				daemon: createPiWebDaemonForTest(daemon.root, daemon.endpoint),
+				parentSessionFile: parentFile(daemon),
+				parentSessionId: "parent",
+				parentCwd: daemon.root,
+				timeouts: { openMs: 1000, abortMs: 1000 },
+				claim: (id, state) => { daemon.claims.push({ sessionId: id, state, requestsBefore: daemon.requests.length }); },
+				label: (id, label) => { daemon.labels.push({ sessionId: id, label }); },
+				quiet: (id) => { calls.push(`quiet ${id}`); },
+				callerOwnedPending: (id, runId) => { calls.push(`pending ${id} ${runId}`); },
+				callerOwnedForget: (id, runId) => { calls.push(`forget ${id} ${runId}`); },
+				// A parent whose write of the quiet record failed may still list the record in memory: nothing stops the next write.
+				...({ isQuiet: () => true } as object),
+				callerOwnedLaunchEnded: (id, runId, refused) => { calls.push(`${refused ? "refused" : "taken"} ${id} ${runId}`); },
+			});
+			const ready = readyOnOpen(daemon);
+			// Like the real companion, it lets a request that no claim won be cancelled, so the refused prompt fails the send.
+			daemon.onOpen = (id, file) => {
+				ready(id, file);
+				const handle = webChildChannel(id).companion;
+				if (handle) handle.cancelRequest = () => true;
+			};
+			daemon.onOpen(sessionId, readWebChildLedger(sessionId)?.sessionFile);
+			// The child is busy: PI WEB refuses the idle-only prompt.
+			daemon.onPrompt = () => {};
+			daemon.promptStatus = 409;
+			await assert.rejects(owned.startAsync(resumedLaunch(daemon, input), { task: "Task: second", report: {}, callerOwned: true }), /is running a turn/);
+			// The child is the calling code's from the first caller-owned launch on, whatever became of it.
+			assert.deepEqual(calls, [`pending ${sessionId} run-2`, `quiet ${sessionId}`, `refused ${sessionId} run-2`]);
+			daemon.promptStatus = undefined;
+			daemon.onPrompt = (id, body) => setImmediate(() => { claim(id, body.text); });
+			const started = await owned.startAsync(resumedLaunch(daemon, input), { task: "Task: second", report: {}, callerOwned: true });
+			assert.equal(started.sessionId, sessionId);
+			assert.deepEqual(calls.slice(3), [`pending ${sessionId} run-2`, `quiet ${sessionId}`, `taken ${sessionId} run-2`], "each caller-owned resume records the child quiet again");
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("keeps the claim of the call that took the result when a caller-owned resume could not record the child quiet", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+			const input = launch(daemon);
+			const calls: string[] = [];
+			const factory = createWebChildSessionFactory({
+				daemon: createPiWebDaemonForTest(daemon.root, daemon.endpoint),
+				parentSessionFile: parentFile(daemon),
+				parentSessionId: "parent",
+				parentCwd: daemon.root,
+				timeouts: { openMs: 1000, abortMs: 1000 },
+				claim: (id, state) => { daemon.claims.push({ sessionId: id, state, requestsBefore: daemon.requests.length }); },
+				label: (id, label) => { daemon.labels.push({ sessionId: id, label }); },
+				quiet: () => { throw new Error("ENOSPC"); },
+				callerOwnedPending: (id, runId) => { calls.push(`pending ${id} ${runId}`); },
+				callerOwnedForget: (id, runId) => { calls.push(`forget ${id} ${runId}`); },
+				callerOwnedLaunchEnded: (id, runId, refused) => { calls.push(`${refused ? "refused" : "taken"} ${id} ${runId}`); },
+			});
+			const child = await factory.startAwaited(input, { report: {} });
+			await child.prompt("Task: first");
+			child.awaited?.returned();
+			const { sessionId } = child;
+			await assert.rejects(factory.startAsync(resumedLaunch(daemon, input), { task: "Task: second", report: {}, callerOwned: true }), /ENOSPC/);
+			assert.deepEqual(statesOf(daemon, sessionId), ["awaiting", "returned"], "the call that took the result keeps its claim: the child is as it was");
+			assert.ok(calls.includes(`forget ${sessionId} run-2`), "the run is taken back");
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("writes out a parent that has no session file yet before its first child is listed under it", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = (id, body) => setImmediate(() => { claim(id, body.text); });
+			const parentSessionFile = path.join(daemon.root, "2026-11-09T00-00-00-000Z_fresh.jsonl");
+			const options = {
+				daemon: createPiWebDaemonForTest(daemon.root, daemon.endpoint),
+				parentSessionFile,
+				parentSessionId: "fresh",
+				parentCwd: daemon.root,
+				timeouts: { openMs: 1000, abortMs: 1000 },
+				claim: (id: string, state: "awaiting" | "returned" | "released") => { daemon.claims.push({ sessionId: id, state, requestsBefore: daemon.requests.length }); },
+			};
+			await assert.rejects(createWebChildSessionFactory(options).startAsync(launch(daemon), { task: "Task: work", report: {} }), /does not exist yet/);
+			let persisted = 0;
+			const factory = createWebChildSessionFactory({ ...options, persistParent: () => {
+				persisted += 1;
+				fs.writeFileSync(parentSessionFile, `${JSON.stringify({ type: "session", version: 3, id: "fresh", timestamp: "2026-11-09T00:00:00.000Z", cwd: daemon.root })}\n`);
+			} });
+			const started = await factory.startAsync(launch(daemon), { task: "Task: work", report: {} });
+			assert.equal(persisted, 1, "the parent is written out once, before its child is accepted");
+			assert.ok(daemon.requests.some((entry) => entry.url === "/sessions"), "the child is listed under the written parent");
+			publishWebCompanionState(started.sessionId, undefined);
+		});
+
+		it("leaves no quiet record in the parent's memory when its write failed", () => {
+			// The shape of Pi's session manager: an entry is held in memory before it is written out.
+			const first = { type: "message", id: "a", parentId: null };
+			const manager = { fileEntries: [first] as Array<Record<string, unknown>>, byId: new Map<string, unknown>([["a", first]]), leafId: "a" as string | null, failing: true };
+			const pi = { appendEntry: (customType: string, data: unknown) => {
+				const entry = { type: "custom", customType, data, id: `e${manager.fileEntries.length}`, parentId: manager.leafId };
+				manager.fileEntries.push(entry);
+				manager.byId.set(entry.id, entry);
+				manager.leafId = entry.id;
+				if (manager.failing) throw new Error("ENOSPC");
+			} };
+			assert.throws(() => appendParentEntry(pi, manager as never, "pi-web.subsession.quiet", { version: 1, sessionId: "child-1" }), /ENOSPC/);
+			assert.deepEqual([manager.fileEntries.map((entry) => entry.id), [...manager.byId.keys()], manager.leafId], [["a"], ["a"], "a"], "no reader sees the record the file never got");
+			manager.failing = false;
+			appendParentEntry(pi, manager as never, "pi-web.subsession.quiet", { version: 1, sessionId: "child-1" });
+			assert.deepEqual(manager.fileEntries.map((entry) => [entry.id, entry.parentId]), [["a", null], ["e1", "a"]], "the next record hangs under the last written one");
+		});
+
 		it("ends a resume by its run timeout while the closed child does not reopen, without stopping the child", async () => {
 			for (const kind of ["awaited", "asynchronous"]) {
 				const daemon = await daemonForTest();
@@ -2085,26 +2229,27 @@ describe("PI WEB adapter contract", () => {
 		const old = await daemonForTest();
 		old.capabilities = [];
 		const request = launch(old);
-		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p023 or later/);
+		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p024 or later/);
 		assert.ok(!fs.existsSync((request.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot accept it");
 
 		const unclaiming = await daemonForTest();
 		unclaiming.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
 		const claimless = launch(unclaiming);
-		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p023 or later/);
+		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p024 or later/);
 		assert.ok(!fs.existsSync((claimless.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot record claims");
 		assert.deepEqual(unclaiming.claims, [], "nothing is claimed either");
 
 		const historyless = await daemonForTest();
 		historyless.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
 		const mixed = launch(historyless);
-		await assert.rejects(factoryFor(historyless).create(mixed), /does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*1\.202609\.0-p023 or later/);
+		await assert.rejects(factoryFor(historyless).create(mixed), /does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*1\.202609\.0-p024 or later/);
 		assert.ok(!fs.existsSync((mixed.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot tell a child's own history");
 		assert.deepEqual(historyless.claims, [], "nothing is claimed either");
 
 		for (const [capabilities, reason] of [
-			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY], /cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*1\.202609\.0-p023 or later/],
-			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY], /cannot rename a tracked child \(subsessions\.label\).*1\.202609\.0-p023 or later/],
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY], /cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*1\.202609\.0-p024 or later/],
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY], /cannot rename a tracked child \(subsessions\.label\).*1\.202609\.0-p024 or later/],
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY], /cannot keep a tracked child from waking its parent \(subsessions\.quiet\).*1\.202609\.0-p024 or later/],
 		] as const) {
 			const older = await daemonForTest();
 			older.capabilities = [...capabilities];
@@ -2313,7 +2458,7 @@ describe("PI WEB adapter contract", () => {
 			await asDaemonProcess(daemon, async () => {
 				const result = await launchingExecutor(daemon).execute("old", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, forkingContext(daemon));
 				assert.equal(result.isError, true);
-				assert.match(resultText(result), /sessions\.create\.from-file\.history.*1\.202609\.0-p023 or later/);
+				assert.match(resultText(result), /sessions\.create\.from-file\.history.*1\.202609\.0-p024 or later/);
 			});
 			assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of a child");
 			assert.ok(!fs.existsSync(forksDirOf(daemon)), "the fork it prepared is removed");

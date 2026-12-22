@@ -70,7 +70,7 @@ import { formatSteeringNotice, handleSubagentSteeringNotice, SUBAGENT_STEERING_M
 import { SUBAGENT_CHILD_ENV, SUBAGENT_PARENT_SESSION_ENV } from "../runs/shared/child-runtime-config.ts";
 import { disposeChildSessions } from "../runs/shared/child-session.ts";
 import { registerWebChildCompanion } from "../web/companion.ts";
-import { disposeWebChildSessions } from "../web/host-integration.ts";
+import { disposeWebChildSessions, isCallerOwnedWebRun, restoreCallerOwnedWebCompletions } from "../web/host-integration.ts";
 import { registerWebSlashCommands } from "../web/slash.ts";
 import { resolveCurrentSubagentCapabilityCeiling } from "../runs/shared/capability-ceiling.ts";
 import { formatDuration, shortenPath } from "../shared/formatters.ts";
@@ -494,8 +494,9 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 
 	const supervisorChannel = createNativeSupervisorChannel(pi, state, {
 		getCurrentOwnerStates: () => executor.getCurrentSupervisorOwnerStates(),
+		isCallerOwnedRun: (runId) => isCallerOwnedWebRun(state, runId),
 	});
-	const waitSubscriptionManager = createWaitSubscriptionManager(pi, state);
+	const waitSubscriptionManager = createWaitSubscriptionManager(pi, state, { isCallerOwnedRun: (runId) => isCallerOwnedWebRun(state, runId) });
 	const mainWatchdog = registerMainWatchdog(pi);
 	const resultDeliveryOwnership = createResultDeliveryOwnership(state);
 	const completionNotifier = registerSubagentNotify(pi, state, { batchConfig: config.completionBatch, ownership: resultDeliveryOwnership });
@@ -767,6 +768,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		getContext: () => state.lastUiContext,
 		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
 		state,
+		supervisorReply: (input) => supervisorChannel.reply(input),
 	});
 
 
@@ -1154,7 +1156,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_compact", (event) => {
 		if (event.reason !== "manual") return;
-		const hasActiveAsyncWork = [...state.asyncJobs.values()].some((job) => job.status === "queued" || job.status === "running");
+		// The calling code owns its runs: they never start a turn of the parent's model, also not after a compaction.
+		const hasActiveAsyncWork = [...state.asyncJobs.values()].some((job) => !job.callerOwned && (job.status === "queued" || job.status === "running"));
 		if (!hasActiveAsyncWork || !withLastUiContext(() => true)) return;
 		pi.sendMessage(
 			{
@@ -1191,6 +1194,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			runs: activeHerdrRuns(),
 		});
 		rpcBridge.emitReady(ctx);
+		restoreCallerOwnedWebCompletions(state, ctx, pi);
 		supervisorChannel.start();
 		supervisorChannel.activateTransport();
 	});

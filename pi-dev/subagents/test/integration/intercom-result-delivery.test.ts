@@ -12,6 +12,7 @@ import { externalJobFollowUpRequestDigest, externalJobFollowUpRunId, externalJob
 import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
 import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
 import { acquireSessionLease, sessionLeaseDir } from "../../src/runs/shared/session-lease.ts";
+import { markCallerOwnedRequest } from "../../src/shared/caller-owned.ts";
 import type { MockPi } from "../support/helpers.ts";
 import {
 	createMockPi,
@@ -600,6 +601,66 @@ describe("intercom result delivery cutover", { skip: !available ? "executor not 
 			fs.rmSync(sourceAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 			fs.rmSync(continuationAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 			fs.rmSync(path.join(RESULTS_DIR, `${expectedRunId}.json`), { force: true });
+		}
+	});
+
+	it("resume action keeps callerOwned for a completed external-job follow-up", async () => {
+		const sourceRunId = `resume-external-job-owned-${Date.now()}`;
+		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
+		const followUpMessage = "Continue for the calling code";
+		const requestDigest = externalJobFollowUpRequestDigest({
+			provider: "surf-oracle",
+			parentProviderJobId: "job-parent",
+			promptDigest: externalJobPromptDigest(followUpMessage),
+			options: { tier: "pro" },
+		});
+		const expectedRunId = externalJobFollowUpRunId(requestDigest);
+		const continuationAsyncDir = path.join(ASYNC_DIR, expectedRunId);
+		const resultPath = path.join(RESULTS_DIR, `${expectedRunId}.json`);
+		registerExternalJobProvider({
+			name: "surf-oracle",
+			start: () => { throw new Error("start must not be called"); },
+			followUp: () => ({ providerJobId: "job-child", state: "completed" }),
+			status: (providerJobId) => ({ providerJobId, state: "completed" }),
+			reattach: (providerJobId) => ({ providerJobId, state: "completed" }),
+			result: (providerJobId) => ({ providerJobId, state: "completed", output: "follow-up answer" }),
+		});
+		try {
+			fs.mkdirSync(sourceAsyncDir, { recursive: true });
+			fs.writeFileSync(path.join(sourceAsyncDir, "status.json"), JSON.stringify({
+				runId: sourceRunId,
+				sessionId: "session-123",
+				mode: "single",
+				state: "complete",
+				startedAt: 100,
+				lastUpdate: 200,
+				cwd: tempDir,
+				callerOwned: true,
+				steps: [{
+					agent: "gpt-pro",
+					status: "complete",
+					runner: { type: "external-job", provider: "surf-oracle", options: { tier: "pro" }, capabilities: { stop: false, steer: false, resume: false, structuredOutput: false, toolEvents: false } },
+					externalJob: { provider: "surf-oracle", providerJobId: "job-parent", promptDigest: externalJobPromptDigest("original prompt"), options: { tier: "pro" }, state: "completed" },
+				}],
+			}, null, 2), "utf-8");
+			const { executor } = makeExecutor({ agents: [makeAgent("gpt-pro", { runner: { type: "external-job", provider: "surf-oracle", options: { tier: "pro" } } })] });
+			const request = markCallerOwnedRequest({ action: "resume", id: sourceRunId, message: followUpMessage });
+			const started = await executor.executePublic("resume-external-job-owned", request, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+			assert.equal(started.isError, undefined, started.content[0]?.text ?? "follow-up failed");
+			assert.equal(started.details?.asyncId, expectedRunId);
+			const deadline = Date.now() + 10_000;
+			while (!fs.existsSync(resultPath)) {
+				if (Date.now() >= deadline) assert.fail("Timed out waiting for the caller-owned external-job follow-up result");
+				serviceExternalJobBridgeRequests(continuationAsyncDir);
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			const status = JSON.parse(fs.readFileSync(path.join(continuationAsyncDir, "status.json"), "utf-8")) as { callerOwned?: boolean };
+			assert.equal(status.callerOwned, true, "the follow-up is the calling code's");
+			assert.equal((JSON.parse(fs.readFileSync(resultPath, "utf-8")) as { callerOwned?: boolean }).callerOwned, true, "its completion starts no turn of the parent");
+		} finally {
+			fs.rmSync(sourceAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+			fs.rmSync(continuationAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+			fs.rmSync(resultPath, { force: true });
 		}
 	});
 

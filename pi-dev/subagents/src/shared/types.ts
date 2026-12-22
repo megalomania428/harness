@@ -806,6 +806,8 @@ export interface SteeringRecoveryDescriptor {
 	/** Captured response identity authority; absence means no declared aliases on revival. */
 	modelResponseAliases?: Record<string, string[]>;
 	version: 1;
+	/** RPC `callerOwned`: the calling code takes the run's completion; resumes need the option again. */
+	callerOwned?: true;
 	launchContractDigest?: string;
 	extensionBindings?: ExtensionBindings;
 	requiredExtensions?: RequiredChildExtensionSnapshot;
@@ -1689,6 +1691,7 @@ export interface AsyncStartedEvent {
 	pid?: number;
 	sessionId?: string;
 	completionOwnerId?: string;
+	callerOwned?: true;
 	mode?: SubagentRunMode;
 	agent?: string;
 	agents?: string[];
@@ -1853,6 +1856,8 @@ export interface AsyncStatus {
 	runId: string;
 	/** Parent Pi process/window that owns local completion delivery. */
 	completionOwnerId?: string;
+	/** RPC `callerOwned`: no outcome or control event of the run starts a turn of the parent's model. */
+	callerOwned?: true;
 	/** Host tool-call id retained when it differs from the internal run id. */
 	toolCallId?: string;
 	sessionId?: string;
@@ -2028,6 +2033,7 @@ export interface AsyncJobState {
 	pid?: number;
 	sessionId?: string;
 	completionOwnerId?: string;
+	callerOwned?: true;
 	activityState?: ActivityState;
 	lastActivityAt?: number;
 	currentTool?: string;
@@ -2244,6 +2250,8 @@ export interface WaitSubscriptionRecord {
 	requestedId: string;
 	createdAt: number;
 	expiresAt: number;
+	/** The target is a caller-owned run: the subscription fires without a turn, also once the run is gone. */
+	callerOwned?: true;
 }
 
 export interface ActiveAsyncCapacitySnapshot {
@@ -2366,6 +2374,8 @@ export const INTERCOM_DETACH_REQUEST_EVENT = "pi-intercom:detach-request";
 export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
 export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
 export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
+/** A supervisor request of a caller-owned run that waits for a reply, for the calling code (RPC `reply` answers it). */
+export const SUBAGENT_SUPERVISOR_REQUEST_EVENT = "subagent:supervisor-request";
 export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
 export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
 export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
@@ -2410,6 +2420,8 @@ export interface RunSyncOptions {
 	childSessionFactory?: import("../runs/shared/child-session.ts").ChildSessionFactory;
 	/** PI WEB only: start the child as a tracked session of the daemon and return once it accepted the task. */
 	webAsync?: boolean;
+	/** PI WEB only, with `webAsync`: RPC `callerOwned`; the child's link is quiet and its completion goes to the calling code. */
+	callerOwned?: boolean;
 	/** Set by the run itself in PI WEB: what the companion of the child needs to write its report and the result of its request. */
 	webAsyncReport?: import("../web/policy.ts").WebChildReportInput;
 	/** Invoking parent registry inherited only by its local foreground launch. */

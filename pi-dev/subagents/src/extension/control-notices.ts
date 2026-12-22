@@ -10,6 +10,8 @@ export interface SubagentControlMessageDetails {
 	asyncDir?: string;
 	childIntercomTarget?: string;
 	noticeText?: string;
+	/** RPC `callerOwned`: a visible notice that never starts a turn. */
+	callerOwned?: boolean;
 }
 
 export function controlNoticeTarget(details: SubagentControlMessageDetails): string | undefined {
@@ -37,7 +39,7 @@ function deliverControlNotice(input: {
 			display: true,
 			details: { ...input.details, childIntercomTarget, noticeText },
 		},
-		{ triggerTurn: input.details.source === "async" },
+		{ triggerTurn: input.details.source === "async" && input.details.callerOwned !== true },
 	);
 }
 

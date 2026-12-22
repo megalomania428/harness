@@ -7,6 +7,8 @@ export interface SubagentSteeringMessageDetails extends SteeringNotice {
 	source?: "async";
 	asyncDir?: string;
 	noticeText?: string;
+	/** RPC `callerOwned`: a visible notice that never starts a turn. */
+	callerOwned?: boolean;
 }
 
 export function formatSteeringNotice(details: Pick<SubagentSteeringMessageDetails, "runId" | "requestId" | "state" | "message">): string {
@@ -31,5 +33,5 @@ export function handleSubagentSteeringNotice(input: {
 		content: noticeText,
 		display: true,
 		details: { ...input.details, noticeText },
-	}, { triggerTurn: true });
+	}, { triggerTurn: input.details.callerOwned !== true });
 }

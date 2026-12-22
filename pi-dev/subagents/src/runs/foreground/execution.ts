@@ -598,6 +598,7 @@ async function runSingleAttempt(
 				task: `Task: ${task}`,
 				report: options.webAsyncReport ?? {},
 				...(options.signal ? { signal: options.signal } : {}),
+				...(options.callerOwned ? { callerOwned: true } : {}),
 			});
 			webAsyncStartedByResult.set(result, started);
 			result.finalOutput = "";

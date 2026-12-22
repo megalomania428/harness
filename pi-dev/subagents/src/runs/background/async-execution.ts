@@ -324,6 +324,8 @@ interface AsyncSingleParams {
 	workflowKey?: string;
 	lane?: WorkflowLaneMetadata;
 	workflowAwaitAsync?: boolean;
+	/** RPC `callerOwned`: recorded in the status, the runner config, the results and the recovery descriptor. */
+	callerOwned?: boolean;
 	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
 	externalJobFollowUp?: {
 		sourceRunId: string;
@@ -2045,6 +2047,7 @@ export function executeAsyncSingle(
 		...(artifactsDir ? { artifactsDir } : {}),
 		artifactConfig,
 		...(capabilityCeiling ? { capabilityCeiling } : {}),
+		...(params.callerOwned ? { callerOwned: true as const } : {}),
 	};
 	if (!externalRunner) {
 		try {
@@ -2154,6 +2157,7 @@ export function executeAsyncSingle(
 				controlIntercomTarget,
 				childIntercomTargets: childIntercomTarget ? [childIntercomTarget(agent, 0)] : undefined,
 				resultMode: "single",
+				...(params.callerOwned ? { callerOwned: true as const } : {}),
 				launchContractDigest,
 				launchResolvedExtensions,
 				runFanoutBudget,
@@ -2177,6 +2181,7 @@ export function executeAsyncSingle(
 				runId: id,
 				...(ctx.currentSessionId ? { sessionId: ctx.currentSessionId } : {}),
 				...(initialCompletionOwnerId ? { completionOwnerId: initialCompletionOwnerId } : {}),
+				...(params.callerOwned ? { callerOwned: true as const } : {}),
 				mode: "single",
 				state: "running",
 				startedAt: initialStatusAt,
@@ -2251,6 +2256,7 @@ export function executeAsyncSingle(
 			pid: spawnResult.pid,
 			sessionId: ctx.currentSessionId,
 			completionOwnerId: ctx.completionOwnerId ?? currentCompletionOwnerId(),
+			...(params.callerOwned ? { callerOwned: true as const } : {}),
 			mode: "single",
 			agent,
 			task: task?.trim() ? PROMPT_REDACTED : undefined,

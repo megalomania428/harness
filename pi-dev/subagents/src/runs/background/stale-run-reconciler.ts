@@ -20,6 +20,7 @@ interface StartedRunMetadata {
 	pid?: number;
 	sessionId?: string;
 	completionOwnerId?: string;
+	callerOwned?: true;
 	mode?: SubagentRunMode;
 	agents?: string[];
 	chainStepCount?: number;
@@ -207,6 +208,7 @@ function buildStartedStatus(asyncDir: string, startedRun: StartedRunMetadata, no
 		runId: startedRun.runId || path.basename(asyncDir),
 		...(startedRun.sessionId ? { sessionId: startedRun.sessionId } : {}),
 		...(startedRun.completionOwnerId ? { completionOwnerId: startedRun.completionOwnerId } : {}),
+		...(startedRun.callerOwned ? { callerOwned: true as const } : {}),
 		mode: startedRun.mode ?? "single",
 		state: "running",
 		pid: startedRun.pid,
@@ -262,6 +264,7 @@ function buildFailedRepair(status: AsyncStatus, asyncDir: string, now: number, r
 			agent: resultAgent,
 			mode: status.mode,
 			...(status.completionOwnerId ? { completionOwnerId: status.completionOwnerId } : {}),
+			...(status.callerOwned ? { callerOwned: true } : {}),
 			success: false,
 			state: "failed",
 			summary: message,

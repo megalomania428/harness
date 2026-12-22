@@ -58,6 +58,8 @@ interface WaitSubscriptionManagerOptions {
 	now?: () => number;
 	pollIntervalMs?: number;
 	kill?: (pid: number, signal?: NodeJS.Signals | 0) => boolean;
+	/** Caller-owned runs that live outside `asyncJobs` and the async status, such as PI WEB children. */
+	isCallerOwnedRun?: (runId: string) => boolean;
 }
 
 function isNotFound(error: unknown): boolean {
@@ -179,8 +181,14 @@ export function createWaitSubscriptionManager(
 		unresolvedRestoredForegroundTokens.delete(record.token);
 	};
 
-	const settle = (record: WaitSubscriptionRecord, outcome: string, detail: string, completion?: WaitCompletion) => {
+	/** What this parent knows of `runId` without its status; the subscription keeps it from when it was armed. */
+	const knownCallerOwnedRun = (runId: string): boolean =>
+		state.asyncJobs.get(runId)?.callerOwned === true || options.isCallerOwnedRun?.(runId) === true;
+	const settle = (record: WaitSubscriptionRecord, outcome: string, detail: string, completion?: WaitCompletion, run?: AsyncRunSummary) => {
 		if (disposed || state.currentSessionId !== record.sessionId) return;
+		// The calling code owns a caller-owned run: a subscription of the model to it fires as a record without a turn,
+		// also when it times out or the run can no longer be reconciled.
+		const callerOwned = record.callerOwned === true || run?.callerOwned === true || knownCallerOwnedRun(record.runId);
 		try {
 			remove(record);
 		} catch (error) {
@@ -198,7 +206,7 @@ export function createWaitSubscriptionManager(
 					outcome,
 					...(completion ? { completions: [completion] } : {}),
 				},
-			}, { triggerTurn: true });
+			}, { triggerTurn: !callerOwned });
 		} catch (error) {
 			console.error(`Failed to deliver wait subscription '${record.token}' after clearing it:`, error);
 		}
@@ -244,7 +252,7 @@ export function createWaitSubscriptionManager(
 			return;
 		}
 		if (needsAttention(run)) {
-			settle(record, "needs attention", "Inspect the run status and answer any pending supervisor request.");
+			settle(record, "needs attention", "Inspect the run status and answer any pending supervisor request.", undefined, run);
 			return;
 		}
 		if (run.state !== "queued" && run.state !== "running") {
@@ -256,7 +264,7 @@ export function createWaitSubscriptionManager(
 			}
 			const detail = formatResumeFirstFailedRunDetail(run) ?? "Inspect the run status for its final output.";
 			const archiveDetail = completion?.archivePath ? ` Completion archive: ${completion.archivePath}.` : "";
-			settle(record, run.state === "complete" ? "completed" : run.state, `${detail}${archiveDetail}`, completion);
+			settle(record, run.state === "complete" ? "completed" : run.state, `${detail}${archiveDetail}`, completion, run);
 		}
 	};
 
@@ -305,6 +313,7 @@ export function createWaitSubscriptionManager(
 				requestedId: input.requestedId,
 				createdAt,
 				expiresAt: createdAt + input.timeoutMs,
+				...(knownCallerOwnedRun(input.runId) ? { callerOwned: true as const } : {}),
 			};
 			fs.mkdirSync(subscriptionsDir, { recursive: true });
 			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);

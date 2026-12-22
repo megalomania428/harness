@@ -96,6 +96,8 @@ export interface WebAsyncStart {
 	/** What the companion needs to write the report of the finished work. */
 	report: WebChildReportInput;
 	signal?: AbortSignal;
+	/** RPC `callerOwned`: the child's link is quiet in PI WEB and the completion goes to the calling code. */
+	callerOwned?: boolean;
 }
 
 /** What a launch whose call waits for the result needs besides the launch itself. */
@@ -143,6 +145,16 @@ export interface WebChildSessionFactoryOptions {
 	claim(childSessionId: string, state: "awaiting" | "returned" | "released"): void;
 	/** Records the label of a resumed child's new launch in the parent session (`pi-web.subsession.label`). */
 	label?(childSessionId: string, label: string): void;
+	/** Records in the parent session that PI WEB never wakes the parent for the child (`pi-web.subsession.quiet`). */
+	quiet?(childSessionId: string): void;
+	/** A caller-owned run is about to be sent to a child: record it before the task, so the run is the calling code's at once. */
+	callerOwnedPending?(childSessionId: string, runId: string): void;
+	/** Writes out the parent session when Pi has not written its file yet: Pi writes it only with the first answer of the model. */
+	persistParent?(): void;
+	/** The caller-owned run of a resumed child whose link could not turn quiet: take it back before its task. */
+	callerOwnedForget?(childSessionId: string, runId: string): void;
+	/** The launch of the caller-owned run ended: the child took the task, or, when `refused`, it never will. */
+	callerOwnedLaunchEnded?(childSessionId: string, runId: string, refused: boolean): void;
 	/** Called for every child the factory created, so management commands can find it. */
 	onChild?: (record: WebChildRecord) => void;
 	/** Overrides for contract tests. */
@@ -355,6 +367,8 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 	const children = new Map<string, WebChildRecord>();
 	/** The claims of this runtime that PI WEB has not spent on the end of a work period yet. */
 	const openClaims = new Map<string, "awaiting" | "returned">();
+	/** The child of each caller-owned launch by run id, from its record until the child took the task or the launch ended. */
+	const callerOwnedSessions = new Map<string, string>();
 	const writeClaim = (sessionId: string, state: "awaiting" | "returned" | "released"): void => {
 		options.claim(sessionId, state);
 		if (state === "released") openClaims.delete(sessionId);
@@ -387,6 +401,8 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		const fork = launch.storage.kind === "file" ? webChildFork((launch.storage as { sessionFile: string }).sessionFile) : undefined;
 		const launchError = webLaunchError(launch, options.parentCwd);
 		if (launchError) throw new Error(`PI WEB hosting: ${launchError}.`);
+		// A parent whose code launches before any answer of its model has no file yet: it is written out first.
+		if (!fs.existsSync(options.parentSessionFile)) options.persistParent?.();
 		if (!fs.existsSync(options.parentSessionFile)) {
 			throw new Error(`PI WEB hosting: the parent session file ${options.parentSessionFile} does not exist yet, so the child cannot be listed under it.`);
 		}
@@ -431,7 +447,31 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		const policy = revived ?? webPolicyForLaunch(launch, options, asyncReport);
 		const label = webChildLabel(policy.agent, policy.runId);
 		const name = launch.runtime.sessionName ?? policy.agent;
-		// The earlier call that took the result of a resumed child gives its claim up first, as for a continuation.
+		if (asyncStart?.callerOwned) {
+			if (!options.callerOwnedPending) throw new Error("PI WEB hosting: this parent cannot watch caller-owned runs.");
+			// Each caller-owned resume records the child quiet again, so a record PI WEB never got – also one the parent's
+			// session keeps in memory after its write failed – is made good by the next one. A spawned child is quiet from its session.
+			const turnQuiet = revived !== undefined;
+			if (turnQuiet && (!options.quiet || !options.callerOwnedForget)) throw new Error("PI WEB hosting: this parent cannot record a quiet child.");
+			// The run is recorded before its task is sent: the companion records the runs it takes and their results by
+			// run id, and a supervisor request of its first turn already goes to the calling code. From here on the child
+			// stays the calling code's whatever becomes of the launch.
+			options.callerOwnedPending(sessionId, policy.runId);
+			if (turnQuiet) {
+				// A resumed child turns quiet before the task is sent, as a spawned one does with the session, so no end of
+				// its work wakes the parent, also after a reload of the parent. When it could not, the run is taken back and
+				// the resume fails before its task; the next caller-owned resume tries again.
+				try {
+					options.quiet!(sessionId);
+				} catch (error) {
+					options.callerOwnedForget!(sessionId, policy.runId);
+					throw error;
+				}
+			}
+			callerOwnedSessions.set(policy.runId, sessionId);
+		}
+		// The earlier call that took the result of a resumed child gives its claim up first, as for a continuation; a
+		// caller-owned resume that failed before its task leaves the child as it was, with that claim.
 		if (revived) recordClaim(sessionId, "released", "returned");
 		// The claim comes before PI WEB can know the child, so no work period of it is told to the parent as unclaimed.
 		// A resumed child is known and may run a turn of the browser while it opens: it is claimed with its task.
@@ -502,6 +542,7 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 					sessionFile,
 					tracked: true,
 					label,
+					...(asyncStart?.callerOwned ? { quiet: true } : {}),
 				});
 				sessionRequested = true;
 				let accepted: Awaited<typeof requested>;
@@ -596,6 +637,12 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 				if (claimed.requestIds.includes(launchRequestId)) {
 					guard.clear();
 					writeLabel();
+					// The child took the task: the record of the caller-owned run no longer waits for the launch.
+					const ownedRunId = launch.runtime.runId ?? "";
+					if (callerOwnedSessions.get(ownedRunId) === sessionId) {
+						callerOwnedSessions.delete(ownedRunId);
+						options.callerOwnedLaunchEnded?.(sessionId, ownedRunId, false);
+					}
 				}
 				if (run && claimed.requestIds.includes(run.id)) {
 					run.claimed = true;
@@ -931,7 +978,19 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		create: () => { throw new Error("PI WEB children start through startAsync or startAwaited."); },
 		startAwaited: (launch, start) => createChild(launch, start),
 		async startAsync(launch, start) {
-			const session = await createChild(launch, start);
+			const runId = launch.runtime.runId ?? "";
+			let session: Awaited<ReturnType<typeof createChild>>;
+			try {
+				session = await createChild(launch, start);
+			} catch (error) {
+				// A launch that fails before the child took the task cancelled or never sent it: the child never runs it. A
+				// closing parent does not cancel the launch, which goes on and ends here, so its record ends too.
+				const childSessionId = callerOwnedSessions.get(runId);
+				if (childSessionId) options.callerOwnedLaunchEnded?.(childSessionId, runId, true);
+				throw error;
+			} finally {
+				callerOwnedSessions.delete(runId);
+			}
 			const policyAgent = launch.runtime.agent ?? "subagent";
 			return {
 				sessionId: session.sessionId,

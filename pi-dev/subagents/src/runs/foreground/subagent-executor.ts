@@ -66,6 +66,7 @@ import { formatSpawnBudget, getSpawnBudgetSnapshot, grantSpawnBudget, preflightS
 import { claimRunFanoutBatch, claimRunFanoutBatchWithCommit, createRunFanoutBudget, formatRunFanoutBudget, getRunFanoutBudgetSnapshot, readRunFanoutBudgetDescriptor, RunFanoutLimitError, writeRunFanoutBudgetDescriptor } from "../shared/run-fanout-budget.ts";
 import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
 import { hasWebChildCompanionForRun } from "../../web/registry.ts";
+import { readCallerOwnedRuns } from "../../web/caller-completions.ts";
 import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
 import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatusText } from "../../web/slash.ts";
 import { listWebChildLedgers, matchWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
@@ -79,6 +80,7 @@ import { resolveRequiredChildExtensions } from "../../shared/required-child-exte
 import { finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
 import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
 import { compactForegroundDetails, getSingleResultOutput, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage } from "../../shared/utils.ts";
+import { callerOwnedResumeRefusal, takeCallerOwnedRequest } from "../../shared/caller-owned.ts";
 import { createTaskMutationArbiter } from "../shared/llm-intent-arbiter.ts";
 import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
 import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
@@ -538,6 +540,8 @@ interface ExecutionContextData {
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	runFanoutBudget: RunFanoutBudgetDescriptor;
 	topLevelAsyncCapacityEligible: boolean;
+	/** RPC `callerOwned`: the calling code takes the completion of this run. */
+	callerOwned?: boolean;
 	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
 	webAsync?: boolean;
 	/** The signal of the parent's tool call; a `workflowScript` step has its own `signal` as well. */
@@ -1689,6 +1693,8 @@ async function resumeExternalJobFollowUp(input: {
 	intercomBridge: IntercomBridgeState;
 	parentSessionFile: string | null;
 	absoluteDeadlineAt?: number;
+	/** RPC `callerOwned`: the follow-up is the calling code's as well. */
+	callerOwned?: boolean;
 }): Promise<AgentToolResult<Details>> {
 	if (input.target.kind === "live" || input.target.state === "running" || input.target.state === "queued") {
 		return { content: [{ type: "text", text: `External-job run '${input.target.runId}' is still running. Wait for completion, then use subagent({ action: "resume", id: "${input.target.runId}", message: "..." }).` }], isError: true, details: { mode: "management", results: [] } };
@@ -1782,6 +1788,7 @@ async function resumeExternalJobFollowUp(input: {
 		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(currentSessionId),
 		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
 		activeAsyncCapacity,
+		...(input.callerOwned ? { callerOwned: true } : {}),
 		externalJobFollowUp: { sourceRunId: input.target.runId, sourceStepIndex: input.target.index, parentProviderJobId: externalJob.providerJobId, requestId, requestDigest },
 	}));
 	if (result.isError) {
@@ -1817,7 +1824,7 @@ function resolveRequestedResumeTarget(params: SubagentParamsLike, deps: Executor
  * A resume of a PI WEB child of this parent as the launch of its agent in the child's own session: the stored
  * contract of the child decides model, tools, prompt and runtime, the call its task, limits and output.
  */
-function prepareWebResume(ctx: ExtensionContext, params: SubagentParamsLike): { params: SubagentParamsLike; sessionFile: string; agent: AgentConfig; fileGuard: boolean } | { error: string } {
+function prepareWebResume(ctx: ExtensionContext, params: SubagentParamsLike, callerOwned = false): { params: SubagentParamsLike; sessionFile: string; agent: AgentConfig; fileGuard: boolean } | { error: string } {
 	const message = (params.message ?? params.task ?? "").trim();
 	if ((params.chain?.length ?? 0) > 0) return { error: "action='resume' with chain is not available for PI WEB hosted children." };
 	if (!message) return { error: "action='resume' requires message." };
@@ -1829,6 +1836,8 @@ function prepareWebResume(ctx: ExtensionContext, params: SubagentParamsLike): { 
 	let stored: ReturnType<typeof readWebChildPolicy>;
 	try {
 		ledger = resolveLedger(ctx, reference);
+		// A damaged record throws into the catch below: the child might be the calling code's.
+		if (!callerOwned && readCallerOwnedRuns(ledger.sessionId).length > 0) return { error: callerOwnedResumeRefusal(reference) };
 		const refusal = webChildResumeRefusal(ledger);
 		if (refusal) return { error: refusal };
 		stored = readWebChildPolicy(ledger);
@@ -1865,6 +1874,7 @@ function prepareWebResume(ctx: ExtensionContext, params: SubagentParamsLike): { 
 		mission: params.mission,
 		lane: params.lane,
 	};
+	if (callerOwned && next.async === false) return { error: "action='resume' with callerOwned starts an asynchronous run; omit async or set async: true." };
 	// The agent of the stored contract, used in place of its file: the contract decides what the launch takes from an agent.
 	const guard = report?.completionGuard;
 	const agent: AgentConfig = {
@@ -1895,6 +1905,8 @@ async function resumeAsyncRun(input: {
 	parentModel?: ParentModel;
 	absoluteDeadlineAt?: number;
 	signal?: AbortSignal;
+	/** RPC `callerOwned`: the revived run is the calling code's as well. */
+	callerOwned?: boolean;
 }): Promise<AgentToolResult<Details>> {
 	const followUp = (input.params.message ?? input.params.task ?? "").trim();
 	const attachChain = (input.params.chain?.length ?? 0) > 0 ? input.params.chain as ChainStep[] : undefined;
@@ -1931,6 +1943,12 @@ async function resumeAsyncRun(input: {
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
+	}
+
+	// The owner is named before the state of the run: a running caller-owned run is refused as owned, not as running.
+	if (input.callerOwned !== true && target.source === "async" && target.callerOwned === true) {
+		const requested = input.params.id ?? input.params.runId ?? input.params.dir ?? target.runId;
+		return { content: [{ type: "text", text: callerOwnedResumeRefusal(requested) }], isError: true, details: { mode: "management", results: [] } };
 	}
 
 	if (target.kind === "live" && !attachChain) {
@@ -2017,6 +2035,7 @@ async function resumeAsyncRun(input: {
 			intercomBridge,
 			parentSessionFile,
 			absoluteDeadlineAt: input.absoluteDeadlineAt,
+			...(input.callerOwned ? { callerOwned: true } : {}),
 		});
 	}
 
@@ -2221,6 +2240,7 @@ async function resumeAsyncRun(input: {
 		sessionRoot: input.deps.getSubagentSessionRoot(parentSessionFile ?? revivalSessionFile),
 		...(recoveryDescriptor?.sessionDir ? { sessionDir: recoveryDescriptor.sessionDir } : {}),
 		sessionFile: revivalSessionFile,
+		...(input.callerOwned ? { callerOwned: true } : {}),
 		revivalLease: {
 			sessionFile: revivalSessionFile,
 			runId,
@@ -3518,6 +3538,7 @@ async function runAsyncPath(data: ExecutionContextData, deps: ExecutorDeps): Pro
 			workflowKey: params.workflowKey,
 			lane: params.lane,
 			workflowAwaitAsync: params.workflowAwaitAsync,
+			...(data.callerOwned ? { callerOwned: true } : {}),
 		}));
 		return waitForWorkflowAsyncSingleResult(params, asyncResult, { runId: id, task: params.task ?? "", signal: data.signal, state: deps.state, kill: deps.kill });
 	}
@@ -4106,6 +4127,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			parentProviderRegistry: ctx.modelRegistry,
 			childSessionFactory: data.webChildSessionFactory,
 			...(data.webAsync ? { webAsync: true } : {}),
+			...(data.webAsync && data.callerOwned ? { callerOwned: true } : {}),
 			parentSignal: data.parentSignal,
 			checkpointBeforeDeadlineMs: params.checkpointBeforeDeadlineMs ?? deps.config.checkpointBeforeDeadlineMs,
 			remoteReads: foregroundMachine ? readsOverride : undefined,
@@ -5148,6 +5170,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 	const delegatedZeroToolBudgets = new WeakSet<object>();
 	const delegatedExecutions = new WeakSet<object>();
 	const publicExecutions = new WeakSet<object>();
+	/** Requests the RPC bridge marked `callerOwned`; the model's tool never reaches this set. */
+	const callerOwnedExecutions = new WeakSet<object>();
 	const workflowResourcePermits = new WeakMap<object, WorkflowResourcePermit>();
 	const workflowPermitContexts = new WeakMap<object, { root: WorkflowChildPermit } | { child: WorkflowChildPermitContext }>();
 	const warnedArtifactPackageDirs = new Set<string>();
@@ -5168,6 +5192,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const allowZeroToolBudget = delegatedZeroToolBudgets.has(params);
 		const delegatedExecution = delegatedExecutions.has(params);
 		const publicExecution = publicExecutions.has(params);
+		const callerOwned = callerOwnedExecutions.has(params);
 		const workflowResourcePermit = workflowResourcePermits.get(params);
 		const workflowPermitContext = workflowPermitContexts.get(params);
 		const webResumeSessionFile = webResumeSessionFiles.get(params);
@@ -6760,7 +6785,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				if (webForegroundByDefault(ctx)) {
 					// A PI WEB child is resumed in its own session: a launch of its agent under its stored contract,
 					// which the launch path starts in the child's session file.
-					const prepared = prepareWebResume(ctx, paramsWithResolvedCwd);
+					const prepared = prepareWebResume(ctx, paramsWithResolvedCwd, callerOwned);
 					if ("error" in prepared) return { content: [{ type: "text", text: prepared.error }], isError: true, details: { mode: "management", results: [] } };
 					const next = prepared.params;
 					webResumeSessionFiles.set(next, prepared.sessionFile);
@@ -6774,11 +6799,12 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					if (allowZeroToolBudget) delegatedZeroToolBudgets.add(next);
 					if (delegatedExecution) delegatedExecutions.add(next);
 					if (publicExecution) publicExecutions.add(next);
+					if (callerOwned) callerOwnedExecutions.add(next);
 					if (workflowResourcePermit) workflowResourcePermits.set(next, workflowResourcePermit);
 					if (workflowPermitContext) workflowPermitContexts.set(next, workflowPermitContext);
 					return execute(_id, next, signal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
 				}
-				return resumeAsyncRun(omitUndefinedProperties({ params: paramsWithResolvedCwd, requestCwd, ctx, deps, parentModel: requestParentModel, signal }));
+				return resumeAsyncRun(omitUndefinedProperties({ params: paramsWithResolvedCwd, requestCwd, ctx, deps, parentModel: requestParentModel, signal, ...(callerOwned ? { callerOwned: true } : {}) }));
 			}
 			if (action === "steer") {
 				if (paramsWithResolvedCwd.mode !== undefined && resolveSteerDeliveryMode(paramsWithResolvedCwd.mode) === undefined) {
@@ -7618,6 +7644,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			effectiveAsync: effectiveAsync && !webAsync,
 			...(webAsync ? { webAsync } : {}),
 			parentSignal: workflowParentSignal ?? signal,
+			...(callerOwned ? { callerOwned: true } : {}),
 			asyncRunId,
 			controlConfig,
 			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),
@@ -7862,6 +7889,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 	): Promise<AgentToolResult<Details>> => {
 		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
 		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
+		if (requestParams !== params && callerOwnedExecutions.has(params)) callerOwnedExecutions.add(requestParams);
 		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
 		// Same PI WEB default as in execute, decided before the foreground guard.
 		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
@@ -7885,6 +7913,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		onUpdate: ((r: AgentToolResult<Details>) => void) | undefined,
 		ctx: ExtensionContext,
 	): Promise<AgentToolResult<Details>> => {
+		// Only the RPC bridge marks a request; a `callerOwned` field the model passes to the tool is never read.
+		const callerOwned = takeCallerOwnedRequest(params);
 		const normalized = normalizePublicSubagentExecution(params);
 		if (!normalized.ok) {
 			return Promise.resolve({ content: [{ type: "text", text: normalized.error }], isError: true, details: { mode: normalized.mode, results: [] } });
@@ -7906,6 +7936,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			return Promise.resolve({ content: [{ type: "text", text: loaded.error }], isError: true, details: { mode: publicParams.action ? "management" : "workflow", results: [] } });
 		}
 		publicExecutions.add(loaded.params!);
+		if (callerOwned) callerOwnedExecutions.add(loaded.params!);
 		return executeWithSingleDispatchGuard(id, loaded.params!, signal, onUpdate, ctx);
 	};
 

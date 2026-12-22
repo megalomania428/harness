@@ -32,6 +32,7 @@ import { getFinalOutput } from "../shared/utils.ts";
 import type { AcceptanceLedger, ResolvedAcceptanceConfig, ResolvedToolBudget } from "../shared/types.ts";
 import { detectPiWebDaemon, PI_WEB_SUPPORTED_PI_VERSION, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { applyWebChildLaunchIdentity, deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, WEB_CHILD_POLICY_TYPE, type WebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "./policy.ts";
+import { callerOwnedRunTakenBy, readCallerOwnedRuns, recordCallerOwnedResult, recordCallerOwnedTaken } from "./caller-completions.ts";
 import { renderWebChildSystemPrompt } from "./prompt.ts";
 import type { BuildSystemPromptOptions } from "./system-prompt.ts";
 import {
@@ -361,13 +362,25 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			}
 			launchResult = { ...draft, outcome, ...(error ? { error } : {}) };
 		}
-		const problem = recordLedger(current, {
+		// A caller-owned run keeps its own result, written before the ledger can move on to a later run.
+		let resultProblem: string | undefined;
+		const ownRunId = current.policy?.runId;
+		if (launchResult && ownRunId) {
+			try {
+				if (readCallerOwnedRuns(current.sessionId).includes(ownRunId)) recordCallerOwnedResult(current.sessionId, ownRunId, launchResult);
+			} catch (resultError) {
+				resultProblem = `the result of caller-owned run ${ownRunId} could not be recorded: ${resultError instanceof Error ? resultError.message : String(resultError)}`;
+				logFailure(resultProblem, resultError);
+			}
+		}
+		const ledgerProblem = recordLedger(current, {
 			state: current.runOpen && claims.every((claim) => !claim.started)
 				? "running" : outcome === "completed" ? "settled" : outcome,
 			...(error ? { error } : {}),
 			lastTurn: { requestIds, outcome, at: new Date().toISOString(), ...(error ? { error } : {}) },
 			...(launchResult ? { launchResult } : {}),
 		});
+		const problem = ledgerProblem ?? resultProblem;
 		// An outcome nobody can read back after a reconnect is reported as a failure.
 		const reported = problem === undefined ? { outcome, error } : { outcome: "failed" as const, error: problem };
 		publishWebChildEvent(current.sessionId, { type: "pi_subagents_turn_settled", requestIds, outcome: reported.outcome, ...(reported.error ? { error: reported.error } : {}) });
@@ -688,7 +701,15 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		if (request) {
 			// This is an admission hint, not evidence of delivery to that turn.
 			const queued = event.streamingBehavior !== undefined;
-			const problem = recordLedger(current, { state: "running" });
+			let problem = recordLedger(current, { state: "running" });
+			// The parent learns from this record, not from its own launch, that the child took a caller-owned run.
+			const ownRunId = current.policy?.runId;
+			try {
+				const taken = problem === undefined ? callerOwnedRunTakenBy(current.policy, request.id, current.sessionId) : undefined;
+				if (taken) recordCallerOwnedTaken(current.sessionId, taken);
+			} catch (error) {
+				problem = `caller-owned run ${ownRunId} could not be recorded as taken: ${error instanceof Error ? error.message : String(error)}`;
+			}
 			if (problem !== undefined) {
 				publishWebChildEvent(current.sessionId, { type: "pi_subagents_turn_settled", requestIds: [request.id], outcome: "failed", error: problem });
 				try { ctx.ui.notify(lockedText(problem), "error"); } catch { /* the notification is advisory */ }
