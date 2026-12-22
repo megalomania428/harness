@@ -76,5 +76,6 @@ The subshell stops at the first failed command, so the check passes only when it
 
 - TypeScript is checked by `ts-standard` and `tsc` of the package; lines are up to 90 characters, indented with two spaces.
 - Comments and documentation are in US English. A comment explains why, not what the code does.
+- Role templates under `pi-dev/mega-slam/src/templates/` and the rule texts of its `trace.json` are in Russian, like the skill they come from.
 - The main Git branch is `master`.
 - Words unknown to cspell in new file names go to `words` in `.megalinter/.cspell.json`; words in file content go to a `cspell:ignore` comment in that file.

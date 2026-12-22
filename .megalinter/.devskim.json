@@ -1,0 +1,9 @@
+{
+  "Globs": [
+    "**/.git/**",
+    "**/megalinter-reports/**",
+    "**/*_test.go",
+    "**/*.test.ts",
+    "**/pi-dev/mega-slam/src/templates/trace.json"
+  ]
+}

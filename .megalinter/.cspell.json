@@ -1,4 +1,5 @@
 {
   "version": "0.2",
-  "import": [".cspell-action.json"]
+  "import": [".cspell-action.json"],
+  "ignorePaths": ["pi-dev/mega-slam/src/templates/trace.json"]
 }

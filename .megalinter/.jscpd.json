@@ -1,5 +1,10 @@
 {
   "threshold": 0,
   "reporters": ["html", "markdown"],
-  "ignore": ["**/*.test.ts", ".megalinter/**", "AGENTS.md"]
+  "ignore": [
+    "**/*.test.ts",
+    ".megalinter/**",
+    "AGENTS.md",
+    "pi-dev/mega-slam/src/templates/trace.json"
+  ]
 }
