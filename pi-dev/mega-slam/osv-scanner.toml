@@ -1,0 +1,4 @@
+# cspell:ignore Vulns
+[[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+reason = "glob 7.2.3 comes only from devDependencies of ts-standard, not the tarball"

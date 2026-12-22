@@ -24,6 +24,8 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
+      - name: check
+        run: pi-dev/mega-slam/scripts/check.sh
   linters:
     name: linters
     timeout-minutes: 11

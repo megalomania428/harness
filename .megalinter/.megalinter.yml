@@ -1,0 +1,39 @@
+---
+# cspell:ignore tstand
+EXTENDS: .megalinter-action.yml
+# ts-standard lints from the repository root, where no package has installed its
+# dependencies, so the types the packages import come from these pins. They follow
+# package.json of pi-dev/mega-slam: change a pin there and here together.
+TYPESCRIPT_STANDARD_PRE_COMMANDS:
+  - command: |
+      set -e
+      stock='/node-deps/node_modules'
+      root='/node-tstand'
+      packages=(@types/node@24.10.0 diff@9.0.0)
+      for name in ts-standard typescript; do
+        version="$(node -p "require('${stock}/${name}/package.json').version")"
+        [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || exit 1
+        packages+=("${name}@${version}")
+      done
+      mkdir -p "${root}"
+      npm install --prefix "${root}" --no-save --global=false --workspaces=false \
+        --package-lock=false --ignore-scripts --no-audit --no-fund "${packages[@]}"
+    cwd: root
+    continue_if_failed: false
+  # TypeScript ignores NODE_PATH and searches node_modules up to the container root.
+  - command: |
+      target='/node-tstand/node_modules'
+      [[ ! -L /node_modules ]] || exit 1
+      mkdir -p /node_modules/@types
+      for name in @types/node diff; do
+        source="$target/$name"
+        destination="/node_modules/$name"
+        if [[ ! -e "$destination" && ! -L "$destination" ]]; then
+          ln -s "$source" "$destination"
+        fi
+        [[ "$destination" -ef "$source" ]] || exit 1
+      done
+    cwd: root
+    continue_if_failed: false
+TYPESCRIPT_STANDARD_CLI_EXECUTABLE:
+  - /node-tstand/node_modules/.bin/ts-standard
