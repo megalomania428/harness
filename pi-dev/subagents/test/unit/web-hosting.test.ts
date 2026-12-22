@@ -8,9 +8,11 @@ import * as path from "node:path";
 import { after, describe, it } from "node:test";
 import { isWebChildSession, parseWebChildModel } from "../../src/web/companion.ts";
 import {
+	PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY,
 	PI_WEB_SESSION_FILE_CAPABILITY,
 	PI_WEB_SESSION_HISTORY_CAPABILITY,
 	PI_WEB_SUBSESSION_CLAIM_CAPABILITY,
+	PI_WEB_SUBSESSION_LABEL_CAPABILITY,
 	createPiWebDaemonForTest,
 	detectPiWebDaemon,
 	isPiWebSessiondEntrypoint,
@@ -26,16 +28,24 @@ import {
 	deserializeChildRuntimeConfig,
 	findWebChildPolicyEntry,
 	loadWebChildLedger,
+	matchWebChildLedgers,
 	parseWebChildSessionFile,
 	prepareWebChildSessionFile,
 	readWebChildLedger,
+	applyWebChildLaunchIdentity,
+	reviveWebChildPolicy,
 	serializeChildRuntimeConfig,
 	updateWebChildLedger,
+	webChildContractDigest,
 	webChildLedgerDir,
 	verifyWebChildPolicy,
 	writeWebChildLedger,
 	WEB_CHILD_POLICY_TYPE,
+	type WebChildLedger,
 } from "../../src/web/policy.ts";
+import { publishWebCompanionState } from "../../src/web/registry.ts";
+import { webChildResumeRefusal, webChildrenListText } from "../../src/web/slash.ts";
+import { childSupervisorMetadata, type ChildRuntimeConfig } from "../../src/runs/shared/child-runtime-config.ts";
 import { renderWebChildSystemPrompt, splitPiWebHostSections, webChildPromptOptions } from "../../src/web/prompt.ts";
 import { buildSystemPrompt } from "../../src/web/system-prompt.ts";
 
@@ -288,6 +298,97 @@ describe("PI WEB child policy and session file", () => {
 		assert.equal(isWebChildSession(session({ ...healthy, getSessionId: failure, getSessionFile: () => markedFile })), true);
 	});
 
+	it("names a resumed launch by the stored contract with its own run id, report and launch fields of the runtime", () => {
+		const storedConfig = { runId: "run-1", agent: "worker", depth: 1, fanoutChild: false, fast: false, waitTool: { enabled: false }, supervisorChannelDir: "/tmp/sup/run-1-worker-0", childWatchdog: { runId: "run-1", agent: "worker" } };
+		const storedAcceptance = { level: "checked", explicit: true, inferredReason: [], criteria: [], evidence: ["tests"], verify: [], stopRules: [] };
+		const stored = policy({ asyncReport: { launchRequestId: "first", outputPath: "/work/out.md", acceptance: storedAcceptance, acceptanceReportOptional: true }, runtime: { config: storedConfig, bindings: ["watchdogStatus"] } });
+		// The new launch was built from a changed agent file: only what names the launch is taken from it.
+		const launchConfig = { runId: "run-2", agent: "worker", depth: 1, fanoutChild: false, fast: true, waitTool: { enabled: true }, supervisorChannelDir: "/tmp/sup/run-2-worker-0", childWatchdog: { runId: "run-2", agent: "worker", idleMs: 5 } };
+		// The acceptance computed anew for the new task is not the one the stored agent prompt asks for.
+		const launchReport = { launchRequestId: "second", acceptance: { level: "attested", explicit: false, inferredReason: ["default"], criteria: [], evidence: [], verify: [], stopRules: [] }, acceptanceReportOptional: false, unserializable: ["stagedIndexBaseline"] };
+		const revived = reviveWebChildPolicy(stored, { runId: "run-2", runtime: { config: launchConfig, bindings: [] }, asyncReport: launchReport });
+		assert.equal(revived.runId, "run-2");
+		assert.deepEqual(revived.asyncReport, { launchRequestId: "second", acceptance: storedAcceptance, acceptanceReportOptional: true, unserializable: ["stagedIndexBaseline"] });
+		assert.deepEqual(revived.runtime, { config: { ...storedConfig, runId: "run-2", supervisorChannelDir: "/tmp/sup/run-2-worker-0", childWatchdog: { runId: "run-2", agent: "worker" } }, bindings: ["watchdogStatus"] });
+		const { runId: _runId, asyncReport: _report, digest: _digest, runtime: _runtime, ...contract } = revived;
+		const { runId: _storedRunId, asyncReport: _storedReport, digest: _storedDigest, runtime: _storedRuntime, ...storedContract } = stored;
+		assert.deepEqual(contract, storedContract);
+		assert.ok("policy" in verifyWebChildPolicy(revived));
+		assert.notEqual(revived.digest, stored.digest);
+		assert.equal(webChildContractDigest(revived), webChildContractDigest(stored));
+		// A child launched under the Pi of an earlier release resumes under the Pi of this one.
+		const earlier = { ...stored, piVersion: "0.84.0" };
+		assert.equal(webChildContractDigest(reviveWebChildPolicy(earlier, { runId: "run-2", runtime: { config: launchConfig, bindings: [] }, asyncReport: {} })), webChildContractDigest(earlier));
+		assert.notEqual(webChildContractDigest(policy({ tools: ["read", "bash"] })), webChildContractDigest(stored));
+	});
+
+	it("moves the config the hooks of an open child read to the launch of its resumed policy, the watchdog object in place", () => {
+		const storedConfig = { runId: "run-1", agent: "worker", childIndex: 0, depth: 1, fanoutChild: false, fast: false, waitTool: { enabled: false }, orchestratorSessionId: "parent", supervisorChannelDir: "/tmp/sup/run-1-worker-0", childWatchdog: { runId: "run-1", agent: "worker" } };
+		const stored = policy({ runtime: { config: storedConfig, bindings: [] } });
+		const revived = reviveWebChildPolicy(stored, { runId: "run-2", runtime: { config: { ...storedConfig, runId: "run-2", supervisorChannelDir: "/tmp/sup/run-2-worker-0" }, bindings: [] }, asyncReport: {} });
+		const hooksConfig: Record<string, unknown> = structuredClone(storedConfig);
+		const watchdog = hooksConfig.childWatchdog;
+		// The hooks read through an object whose prototype is this config, as createChildHooks builds it.
+		const runtime = Object.create(hooksConfig) as ChildRuntimeConfig;
+		applyWebChildLaunchIdentity(hooksConfig, revived);
+		assert.equal(hooksConfig.childWatchdog, watchdog, "the watchdog keeps the object it holds");
+		assert.deepEqual(watchdog, { runId: "run-2", agent: "worker" });
+		assert.deepEqual(childSupervisorMetadata(runtime), { channelDir: "/tmp/sup/run-2-worker-0", runId: "run-2", agent: "worker", childIndex: 0, orchestratorSessionId: "parent" });
+	});
+
+	it("finds a child by its session id, any of its run ids or a unique session id prefix", () => {
+		const ledger = (sessionId: string, runId: string, runIds?: string[]): WebChildLedger => ({ schemaVersion: 1, sessionId, sessionFile: `/work/${sessionId}.jsonl`, cwd: "/work", parentSessionFile: "/work/parent.jsonl", runId, agent: "worker", digest: "d", state: "settled", updatedAt: "2026-12-21T00:00:00.000Z", ...(runIds ? { runIds } : {}) });
+		const ledgers = [ledger("aaaa-1", "run-3", ["run-1", "run-2"]), ledger("aaab-2", "run-9")];
+		const ids = (reference: string) => matchWebChildLedgers(ledgers, reference).map((item) => item.sessionId);
+		assert.deepEqual(ids("run-1"), ["aaaa-1"], "an earlier run id");
+		assert.deepEqual(ids("run-3"), ["aaaa-1"], "the latest run id");
+		assert.deepEqual(ids("aaab-2"), ["aaab-2"]);
+		assert.deepEqual(ids("aaab"), ["aaab-2"]);
+		assert.deepEqual(ids("aaa"), ["aaaa-1", "aaab-2"], "an ambiguous prefix names both");
+		assert.deepEqual(ids("  "), []);
+	});
+
+	it("lists the PI WEB children of a parent, latest updated first, with why one cannot be resumed", () => {
+		const dir = tempDir();
+		const parent = path.join(dir, "parent.jsonl");
+		const ctx = { sessionManager: { getSessionFile: () => parent } } as never;
+		const child = (sessionId: string, at: string, extra: Partial<WebChildLedger> = {}): WebChildLedger => {
+			const sessionFile = path.join(dir, `${sessionId}.jsonl`);
+			fs.writeFileSync(sessionFile, "{}\n");
+			const ledger: WebChildLedger = { schemaVersion: 1, sessionId, sessionFile, cwd: dir, parentSessionFile: parent, runId: `run-${sessionId}`, agent: "worker", digest: "d", state: "settled", updatedAt: at, ...extra };
+			writeWebChildLedger(ledger);
+			return ledger;
+		};
+		const idle = child("list-idle", "2026-12-21T00:00:01.000Z");
+		const stopped = child("list-stopped", "2026-12-21T00:00:02.000Z", { state: "stopped", terminated: { at: "2026-12-21T00:00:02.000Z", reason: "by test" } });
+		const gone = child("list-gone", "2026-12-21T00:00:03.000Z");
+		fs.rmSync(gone.sessionFile);
+		const busy = child("list-busy", "2026-12-21T00:00:04.000Z");
+		publishWebCompanionState(busy.sessionId, { generation: 1, state: { kind: "ready", digest: "d" }, isIdle: () => false, hasPendingMessages: () => false, terminate: () => {}, currentRequestIds: () => [], noteAbort: () => {}, releaseRequest: () => {} });
+		try {
+			const lines = webChildrenListText(ctx).split("\n");
+			assert.match(lines[0]!, /^PI WEB children \(up to 10; latest updated first/);
+			assert.deepEqual(lines.filter((line) => line.startsWith("- ")).map((line) => line.split(" | ")[0]), ["- list-busy", "- list-gone", "- list-stopped", "- list-idle"]);
+			assert.ok(lines.includes("  resumability: not resumable (running – use steer)"));
+			assert.ok(lines.includes(`  resumability: not resumable (session file is missing: ${gone.sessionFile})`));
+			assert.ok(lines.includes("  resumability: not resumable (stopped (by test))"));
+			assert.ok(lines.includes("  resume: subagent({ action: \"resume\", id: \"list-idle\", message: \"...\" })"));
+			assert.equal(lines.filter((line) => line.startsWith("  resume: ")).length, 1, "only the idle child is offered for resume");
+			assert.match(webChildResumeRefusal(busy) ?? "", /list-busy is running a turn; action='resume' only revives an idle child\. Send live input with subagent\(\{ action: "steer"/);
+			assert.equal(webChildResumeRefusal(stopped), "Child list-stopped cannot be resumed: stopped (by test).");
+			assert.equal(webChildResumeRefusal(idle), undefined);
+			// Ten newer children that cannot be resumed: the last place of the list goes to the resumable one.
+			for (let index = 0; index < 10; index++) child(`list-new-${index}`, `2026-12-21T00:01:${String(index).padStart(2, "0")}.000Z`, { state: "stopped", terminated: { at: "2026-12-21T00:01:00.000Z", reason: "by test" } });
+			const limited = webChildrenListText(ctx).split("\n").filter((line) => line.startsWith("- ")).map((line) => line.split(" | ")[0]);
+			assert.equal(limited.length, 10);
+			assert.deepEqual(limited.slice(0, 9), ["- list-new-9", "- list-new-8", "- list-new-7", "- list-new-6", "- list-new-5", "- list-new-4", "- list-new-3", "- list-new-2", "- list-new-1"]);
+			assert.equal(limited[9], "- list-idle");
+		} finally {
+			publishWebCompanionState(busy.sessionId, undefined);
+		}
+		assert.equal(webChildrenListText({ sessionManager: { getSessionFile: () => path.join(dir, "other.jsonl") } } as never), "No PI WEB children in the active parent session.");
+	});
+
 	it("parses agent model references with and without a thinking suffix", () => {
 		assert.deepEqual(parseWebChildModel("faux/worker:low"), { provider: "faux", id: "worker", thinking: "low" });
 		assert.deepEqual(parseWebChildModel("openrouter/vendor/model:free"), { provider: "openrouter", id: "vendor/model:free" });
@@ -348,8 +449,9 @@ describe("PI WEB daemon detection", () => {
 	it("accepts a daemon by the capability it announces and by the Pi version the adapter implements", async () => {
 		const dir = tempDir();
 		const socketPath = path.join(dir, "d.sock");
-		let health = { runtimeVersion: "1.202609.0-p022", piVersion: "0.85.1" };
-		let capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, "x"];
+		const all = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY];
+		let health = { runtimeVersion: "1.202609.0-p023", piVersion: "0.85.1" };
+		let capabilities = [...all, "x"];
 		const server = http.createServer((request, response) => {
 			response.setHeader("content-type", "application/json");
 			if (request.url === "/health") response.end(JSON.stringify({ ok: true, version: health }));
@@ -358,18 +460,23 @@ describe("PI WEB daemon detection", () => {
 		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 		try {
 			assert.deepEqual(await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), { ...health, capabilities });
-			health = { runtimeVersion: "1.202609.0-p022.dev.100.1", piVersion: "0.85.1" };
-			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p022.dev.100.1");
+			health = { runtimeVersion: "1.202609.0-p023.dev.100.1", piVersion: "0.85.1" };
+			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p023.dev.100.1");
 			capabilities = ["x"];
 			health = { runtimeVersion: "1.202609.0-p019", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p022 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p023 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
 			health = { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p020 cannot record a claimed work period of a child \(subsessions\.claim\).*@raven428\/pi-web 1\.202609\.0-p022 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p020 cannot record a claimed work period of a child \(subsessions\.claim\).*@raven428\/pi-web 1\.202609\.0-p023 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
 			health = { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p021 does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*@raven428\/pi-web 1\.202609\.0-p022 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p021 does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*@raven428\/pi-web 1\.202609\.0-p023 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY];
+			health = { runtimeVersion: "1.202609.0-p022", piVersion: "0.85.1" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*@raven428\/pi-web 1\.202609\.0-p023 or later/);
+			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY];
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot rename a tracked child \(subsessions\.label\).*@raven428\/pi-web 1\.202609\.0-p023 or later/);
+			capabilities = all;
 			health = { runtimeVersion: "2.0.0", piVersion: "0.86.0" };
 			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /requires Pi 0\.85\.1/);
 		} finally {
@@ -391,6 +498,7 @@ describe("PI WEB daemon detection", () => {
 			const ctx = { cwd: "/work", sessionManager: { getEntries: () => [], getSessionId: () => "parent", getSessionFile: () => undefined } } as never;
 			const shape = { async: false, chain: false, tasks: false, worktree: false, cwd: "/work" };
 			assert.equal(webLaunchRefusal(ctx, { ...shape, async: true }), undefined, "a single asynchronous launch is hosted");
+			assert.equal(webLaunchRefusal(ctx, { ...shape, action: "resume" }), undefined, "a resume is hosted");
 			assert.equal(webLaunchRefusal(ctx, { ...shape, async: true, workflowStep: false }), undefined);
 			assert.equal(webLaunchRefusal(ctx, { ...shape, async: false, workflowStep: true }), undefined);
 			assert.match(webLaunchRefusal(ctx, { ...shape, async: true, workflowStep: true }) ?? "", /not supported here: async workflow steps \(pass async:false\)/);

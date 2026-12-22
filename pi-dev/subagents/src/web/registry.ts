@@ -12,6 +12,8 @@
  * registers the request before posting it, the companion claims it on the
  * matching `input` and reports the outcome of the turn that carried it.
  */
+import type { WebChildPolicy } from "./policy.ts";
+
 export const WEB_CHILD_REGISTRY_KEY = "pi-subagents/web-child-registry/v1";
 
 export interface WebChildEvent {
@@ -29,6 +31,8 @@ export interface WebChildPendingRequest {
 	text: string;
 	/** Cancelled after POST: consume the delayed input without starting a turn. */
 	cancelled?: boolean;
+	/** A resume: the policy of the new launch that the companion takes on when an idle child accepts this request. */
+	revive?: WebChildPolicy;
 }
 
 export type WebChildTurnOutcome = "completed" | "aborted" | "failed";
@@ -191,6 +195,11 @@ export function webChildRequestId(text: string, requests: readonly { id: string 
 
 export function webChildInputText(text: string): string {
 	return text.replace(/\n?<!-- pi-subagents-request:[a-zA-Z0-9-]+ -->/g, "");
+}
+
+/** Why a resume of a working child does not start: a working child takes live input through steer. */
+export function webChildBusyText(sessionId: string): string {
+	return `Child ${sessionId} is running a turn; action='resume' only revives an idle child. Send live input with subagent({ action: "steer", id: "${sessionId}", message: "..." }).`;
 }
 
 /** Claim the registered envelope, allowing surrounding input transformations. */

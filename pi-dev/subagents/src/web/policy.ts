@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ChildRuntimeConfig } from "../runs/shared/child-runtime-config.ts";
 import { prunedForkRecoveryPath } from "../shared/pruned-fork.ts";
+import type { AcceptanceRole } from "../shared/types.ts";
 import { getAgentDir } from "../shared/utils.ts";
 import { PI_WEB_SUPPORTED_PI_VERSION } from "./daemon.ts";
 import type { WebChildTurnOutcome } from "./registry.ts";
@@ -76,6 +77,21 @@ export interface WebChildAsyncReport {
 	acceptanceReportOptional?: boolean;
 	artifactsDir?: string;
 	unserializable?: string[];
+	/** What the parent checks the launch with, from its agent; absent in children launched before release p005. */
+	completionGuard?: WebChildCompletionGuard;
+}
+
+/**
+ * What the parent checks a launch with, which a resume of the child applies again: the tool contract of the agent
+ * before the launch and its completion guard after its turns.
+ */
+export interface WebChildCompletionGuard {
+	enabled?: boolean;
+	mutationTools?: string[];
+	acceptanceRole?: AcceptanceRole;
+	tools?: string[];
+	excludeTools?: string[];
+	mcpDirectTools?: string[];
 }
 
 function isLosslessJson(value: unknown): boolean {
@@ -90,7 +106,7 @@ function isLosslessJson(value: unknown): boolean {
 }
 
 /** The report description for a launch; values that do not survive JSON are named, not stored. */
-export function createWebChildAsyncReport(input: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number; toolTimeoutMs?: number; checkpointBeforeDeadlineMs?: number; launchRequestId?: string; outputClaimPath?: string; outputMode?: "inline" | "file-only"; acceptanceReportOptional?: boolean; artifactsDir?: string }): WebChildAsyncReport {
+export function createWebChildAsyncReport(input: { outputPath?: string; acceptance?: unknown; stagedIndexBaseline?: unknown; timeoutMs?: number; deadlineAt?: number; toolTimeoutMs?: number; checkpointBeforeDeadlineMs?: number; launchRequestId?: string; outputClaimPath?: string; outputMode?: "inline" | "file-only"; acceptanceReportOptional?: boolean; artifactsDir?: string; completionGuard?: WebChildCompletionGuard }): WebChildAsyncReport {
 	const unserializable: string[] = [];
 	const report: WebChildAsyncReport = {};
 	if (input.outputPath !== undefined) report.outputPath = input.outputPath;
@@ -100,6 +116,7 @@ export function createWebChildAsyncReport(input: { outputPath?: string; acceptan
 	if (input.outputMode !== undefined) report.outputMode = input.outputMode;
 	if (input.acceptanceReportOptional !== undefined) report.acceptanceReportOptional = input.acceptanceReportOptional;
 	if (input.artifactsDir !== undefined) report.artifactsDir = input.artifactsDir;
+	if (input.completionGuard !== undefined) report.completionGuard = JSON.parse(JSON.stringify(input.completionGuard));
 	if (input.timeoutMs !== undefined && input.deadlineAt !== undefined) {
 		report.timeoutMs = input.timeoutMs;
 		report.deadlineAt = input.deadlineAt;
@@ -242,6 +259,95 @@ export function findWebChildPolicyEntry(entries: readonly unknown[], digest?: st
 		if (digest === undefined || (record.data as { digest?: unknown } | null)?.digest === digest) return record.data ?? null;
 	}
 	return undefined;
+}
+
+/** Fields of the runtime config that name one launch – its run, supervisor channel and place among nested runs – not the contract a child restores. */
+const WEB_CHILD_LAUNCH_RUNTIME_KEYS: ReadonlySet<string> = new Set(["runId", "supervisorChannelDir", "nestedRoute", "nestedParent", "runFanoutBudget"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The runtime config of a policy without what names its launch, the run id of its watchdog included. */
+function webChildRuntimeContract(runtime: SerializedChildRuntimeConfig): SerializedChildRuntimeConfig {
+	const config = Object.fromEntries(Object.entries(runtime.config).filter(([key]) => !WEB_CHILD_LAUNCH_RUNTIME_KEYS.has(key)));
+	if (isPlainRecord(config.childWatchdog)) {
+		const { runId: _runId, ...watchdog } = config.childWatchdog;
+		config.childWatchdog = watchdog;
+	}
+	return { config, bindings: runtime.bindings };
+}
+
+/**
+ * The digest of the contract a policy restores: everything but what names one launch – its run id, report and launch
+ * fields of the runtime – and the versions of the release that wrote it, which a resume after an update writes anew.
+ */
+export function webChildContractDigest(policy: WebChildPolicy): string {
+	const { digest: _digest, schemaVersion: _schemaVersion, piVersion: _piVersion, runId: _runId, asyncReport: _asyncReport, runtime, ...contract } = policy;
+	return createHash("sha256").update(canonicalJson({ ...contract, runtime: webChildRuntimeContract(runtime) })).digest("hex");
+}
+
+/**
+ * The policy of a new launch in the session of a child: its stored contract, with the run id, report and
+ * launch fields of the runtime of that launch, as a fresh launch would record them.
+ */
+export function reviveWebChildPolicy(stored: WebChildPolicy, launch: { runId: string; runtime: SerializedChildRuntimeConfig; asyncReport: WebChildAsyncReport }): WebChildPolicy {
+	const { digest: _digest, schemaVersion: _schemaVersion, piVersion: _piVersion, runId: _runId, asyncReport: _asyncReport, ...contract } = stored;
+	const config = webChildRuntimeContract(stored.runtime).config;
+	for (const [key, value] of Object.entries(launch.runtime.config)) {
+		if (WEB_CHILD_LAUNCH_RUNTIME_KEYS.has(key) && value !== undefined) config[key] = value;
+	}
+	const storedWatchdog = stored.runtime.config.childWatchdog;
+	if (isPlainRecord(storedWatchdog) && storedWatchdog.runId !== undefined && isPlainRecord(config.childWatchdog)) {
+		config.childWatchdog = { ...config.childWatchdog, runId: launch.runId };
+	}
+	return createWebChildPolicy({ ...contract, runId: launch.runId, runtime: { config, bindings: stored.runtime.bindings }, asyncReport: webChildRevivedReport(stored.asyncReport, launch.asyncReport) });
+}
+
+/**
+ * The report of a resumed launch: its own, with the acceptance of the launch the child restored, which the
+ * stored agent prompt asks for, rather than one computed anew for the new task.
+ */
+function webChildRevivedReport(stored: WebChildAsyncReport | undefined, launch: WebChildAsyncReport): WebChildAsyncReport {
+	const { acceptance: _acceptance, acceptanceReportOptional: _optional, unserializable, ...report } = launch;
+	const kept = (unserializable ?? []).filter((key) => key !== "acceptance");
+	if (stored?.unserializable?.includes("acceptance")) kept.push("acceptance");
+	return {
+		...report,
+		...(stored?.acceptance !== undefined ? { acceptance: stored.acceptance } : {}),
+		...(stored?.acceptanceReportOptional !== undefined ? { acceptanceReportOptional: stored.acceptanceReportOptional } : {}),
+		...(kept.length > 0 ? { unserializable: kept } : {}),
+	};
+}
+
+/**
+ * Moves the runtime config the hooks of an open child read from to the launch of a policy, in place: the launch
+ * fields, and the run id of the watchdog, whose object the watchdog holds and reads for every status it writes.
+ */
+export function applyWebChildLaunchIdentity(config: Record<string, unknown>, policy: WebChildPolicy): void {
+	for (const key of WEB_CHILD_LAUNCH_RUNTIME_KEYS) config[key] = policy.runtime.config[key];
+	if (isPlainRecord(config.childWatchdog) && config.childWatchdog.runId !== undefined) config.childWatchdog.runId = policy.runId;
+}
+
+/** The verified policy its ledger names, read from the child's session file; throws why there is none. */
+export function readWebChildPolicy(ledger: WebChildLedger): WebChildPolicy {
+	let text: string;
+	try {
+		text = fs.readFileSync(ledger.sessionFile, "utf8");
+	} catch (error) {
+		throw new Error(`the session file of child ${ledger.sessionId} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	for (const line of text.split("\n")) {
+		if (!line.trim()) continue;
+		let entry: unknown;
+		try { entry = JSON.parse(line); } catch { continue; }
+		const data = findWebChildPolicyEntry([entry], ledger.digest);
+		if (data === undefined) continue;
+		const verified = verifyWebChildPolicy(data);
+		if ("error" in verified) throw new Error(`the policy of child ${ledger.sessionId} is damaged: ${verified.error}`);
+		return verified.policy;
+	}
+	throw new Error(`the session file of child ${ledger.sessionId} has no policy for its ledger`);
 }
 
 export interface WebChildSessionAllocation {
@@ -418,6 +524,8 @@ export interface WebChildLedger {
 	cwd: string;
 	parentSessionFile: string;
 	runId: string;
+	/** Run ids of the earlier launches in this session, oldest first; `runId` is the latest. */
+	runIds?: string[];
 	agent: string;
 	digest: string;
 	/** `async`: a tracked child of the parent's PI WEB session (every child since p003); absent in old records means an untracked `sync` child of p002. */
@@ -481,6 +589,7 @@ export function loadWebChildLedger(sessionId: string): { ledger: WebChildLedger 
 		|| (terminated !== undefined && (typeof terminated !== "object" || terminated === null || typeof terminated.reason !== "string" || typeof terminated.at !== "string"))
 		|| (parsed.state === "stopped" && terminated === undefined)
 		|| (parsed.toolBudgetUsed !== undefined && !(Number.isSafeInteger(parsed.toolBudgetUsed) && parsed.toolBudgetUsed >= 0))
+		|| (parsed.runIds !== undefined && !(Array.isArray(parsed.runIds) && parsed.runIds.every((id) => typeof id === "string")))
 	) {
 		return { error: `the pi-subagents ledger ${target} is incomplete or damaged` };
 	}
@@ -599,4 +708,12 @@ export function listWebChildLedgers(parentSessionFile?: string, problems?: strin
 		})
 		.filter((ledger): ledger is WebChildLedger => ledger !== undefined && (parentSessionFile === undefined || ledger.parentSessionFile === parentSessionFile))
 		.sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
+}
+
+/** The children `reference` names: by session id or any run id of the child, otherwise by a session id prefix. */
+export function matchWebChildLedgers(ledgers: readonly WebChildLedger[], reference: string): WebChildLedger[] {
+	const value = reference.trim();
+	if (!value) return [];
+	const exact = ledgers.filter((ledger) => ledger.sessionId === value || ledger.runId === value || ledger.runIds?.includes(value) === true);
+	return exact.length > 0 ? exact : ledgers.filter((ledger) => ledger.sessionId.startsWith(value));
 }

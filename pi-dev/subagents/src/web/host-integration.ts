@@ -59,7 +59,6 @@ export function webLaunchRefusal(ctx: Pick<ExtensionContext, "cwd" | "sessionMan
 	if (isWebChildSession(ctx)) return "Nested subagent launches from a PI WEB hosted child are not supported.";
 	if (!piWebDaemonForLaunch()) return undefined;
 	const unsupported: string[] = [];
-	if (shape.action === "resume") unsupported.push("resume");
 	if (shape.async && shape.workflowStep) unsupported.push("async workflow steps (pass async:false)");
 	if (shape.chain) unsupported.push("chain");
 	if (shape.tasks) unsupported.push("tasks");
@@ -84,6 +83,7 @@ export function webChildSessionFactoryFor(owner: object, ctx: Pick<ExtensionCont
 			parentSessionId: ctx.sessionManager.getSessionId(),
 			parentCwd: ctx.cwd,
 			claim: (sessionId, state) => { pi.appendEntry("pi-web.subsession.claim", { version: 1, sessionId, state }); },
+			label: (sessionId, label) => { pi.appendEntry("pi-web.subsession.label", { version: 1, sessionId, label }); },
 		});
 		state.factories.set(parentSessionFile, factory);
 	}
@@ -154,7 +154,7 @@ export function webChildStopAddresses(ctx: Pick<ExtensionContext, "sessionManage
 export function findWebChildStopAddresses(ctx: Pick<ExtensionContext, "sessionManager">, reference: string): WebChildStopAddress[] {
 	const problems: string[] = [];
 	const addresses = webChildStopAddresses(ctx, problems);
-	const runIds = new Set(webChildLedgersForParent(ctx).filter((child) => child.runId === reference).map((child) => child.sessionId));
+	const runIds = new Set(webChildLedgersForParent(ctx).filter((child) => child.runId === reference || child.runIds?.includes(reference) === true).map((child) => child.sessionId));
 	const exact = addresses.filter((child) => child.sessionId === reference || runIds.has(child.sessionId) || webChildChannel(child.sessionId).companion?.runId === reference);
 	if (exact.length) return exact;
 	const prefixes = addresses.filter((child) => child.sessionId.startsWith(reference));
@@ -196,7 +196,7 @@ export function webChildOwnedByParent(ctx: Pick<ExtensionContext, "sessionManage
 	const value = reference.trim();
 	if (!value) return false;
 	const ledgers = webChildLedgersForParent(ctx);
-	return ledgers.some((ledger) => ledger.sessionId === value || ledger.runId === value || ledger.sessionId.startsWith(value));
+	return ledgers.some((ledger) => ledger.sessionId === value || ledger.runId === value || ledger.runIds?.includes(value) === true || ledger.sessionId.startsWith(value));
 }
 
 export function webChildLedger(sessionId: string): WebChildLedger | undefined {

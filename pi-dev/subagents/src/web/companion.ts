@@ -31,7 +31,7 @@ import { acceptChildWatchdogEvent } from "../watchdog/child-status.ts";
 import { getFinalOutput } from "../shared/utils.ts";
 import type { AcceptanceLedger, ResolvedAcceptanceConfig, ResolvedToolBudget } from "../shared/types.ts";
 import { detectPiWebDaemon, PI_WEB_SUPPORTED_PI_VERSION, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
-import { deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, type WebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "./policy.ts";
+import { applyWebChildLaunchIdentity, deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, WEB_CHILD_POLICY_TYPE, type WebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "./policy.ts";
 import { renderWebChildSystemPrompt } from "./prompt.ts";
 import type { BuildSystemPromptOptions } from "./system-prompt.ts";
 import {
@@ -39,6 +39,7 @@ import {
 	nextCompanionGeneration,
 	publishWebChildEvent,
 	publishWebCompanionState,
+	webChildBusyText,
 	webChildChannel,
 	webChildInputText,
 	type WebChildEvent,
@@ -124,6 +125,8 @@ interface CompanionRun {
 	sessionId: string;
 	generation: number;
 	policy?: WebChildPolicy;
+	/** The runtime config the hooks of this open read their launch from; a resume moves it to the new launch. */
+	hooksConfig?: Record<string, unknown>;
 	failure?: string;
 	ready?: boolean;
 	allowed: Set<string>;
@@ -480,6 +483,39 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		current.forcedAbort ??= reason;
 		try { ctx.abort(); } catch { /* the session is already gone */ }
 	};
+	/**
+	 * A resume starts a new launch in this session: only an idle child takes it, under the contract it restored,
+	 * with the run id, report and limits of the new launch. The policy entry goes first, so a reopen after a failed
+	 * ledger write still finds the policy its ledger names. Returns why the child refused the launch.
+	 */
+	const reviveLaunch = (current: CompanionRun, next: WebChildPolicy, ctx: ExtensionContext): string | undefined => {
+		let idle = false;
+		try { idle = ctx.isIdle() && !ctx.hasPendingMessages(); } catch { /* the session is gone */ }
+		if (!idle || current.runOpen || current.claims.length > 0 || current.deferred !== undefined) return webChildBusyText(current.sessionId);
+		const previous = current.policy;
+		const verified = verifyWebChildPolicy(next);
+		if ("error" in verified) return `the policy of the resumed launch is invalid: ${verified.error}`;
+		if (!previous || webChildContractDigest(verified.policy) !== webChildContractDigest(previous)) return "the resumed launch does not carry the contract this child restored";
+		const loaded = loadWebChildLedger(current.sessionId);
+		if (!("ledger" in loaded)) return loaded.error;
+		try {
+			pi.appendEntry(WEB_CHILD_POLICY_TYPE, verified.policy);
+		} catch (error) {
+			return `the policy of the resumed launch could not be recorded: ${error instanceof Error ? error.message : String(error)}`;
+		}
+		const runIds = [...(loaded.ledger.runIds ?? []), loaded.ledger.runId].filter((id, index, all) => id !== verified.policy.runId && all.indexOf(id) === index);
+		const problem = recordLedger(current, { digest: verified.policy.digest, runId: verified.policy.runId, runIds, state: "running", error: undefined, launchResult: undefined, structuredOutput: undefined, watchdog: undefined });
+		if (problem !== undefined) return problem;
+		disarmAsyncTimeout(current);
+		current.policy = verified.policy;
+		// The hooks were built from the policy this session opened with: they move to the new launch with it.
+		if (current.hooksConfig) applyWebChildLaunchIdentity(current.hooksConfig, verified.policy);
+		current.asyncTimeoutArmed = false;
+		current.launchTimedOut = undefined;
+		current.launchDraft = undefined;
+		publish(current);
+		return undefined;
+	};
 
 	const restore = async (current: CompanionRun, data: unknown): Promise<void> => {
 		if (String((piCodingAgent as { VERSION?: unknown }).VERSION) !== PI_WEB_SUPPORTED_PI_VERSION) {
@@ -521,7 +557,9 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 				throw new Error(`the agent's tool budget is used up (${budgetUsed} of ${budget.hard} tool calls)`);
 			}
 		}
-		for (const hook of createChildHooks({ ...restored, toolBudget })) hook.factory(pi);
+		const hooksConfig = { ...restored, toolBudget };
+		current.hooksConfig = hooksConfig as unknown as Record<string, unknown>;
+		for (const hook of createChildHooks(hooksConfig)) hook.factory(pi);
 		// The trusted child hooks may prepend their own boundary instructions.
 		// Seal their final prompt, then detect rewrites by later ambient extensions.
 		on("before_agent_start", (event) => {
@@ -637,6 +675,15 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			settleClaims(current, [{ id: request.id, queued: false, started: false }], "aborted");
 			try { ctx.ui.notify("pi-subagents: cancelled input was discarded before its turn.", "info"); } catch { /* advisory */ }
 			return { action: "handled" };
+		}
+		if (request?.revive) {
+			const refusal = reviveLaunch(current, request.revive, ctx);
+			if (refusal !== undefined) {
+				// The ledger keeps the outcome of the child's own work: only the sender learns of the refusal.
+				publishWebChildEvent(current.sessionId, { type: "pi_subagents_turn_settled", requestIds: [request.id], outcome: "failed", error: refusal });
+				try { ctx.ui.notify(`pi-subagents: ${refusal}`, "info"); } catch { /* advisory */ }
+				return { action: "handled" };
+			}
 		}
 		if (request) {
 			// This is an admission hint, not evidence of delivery to that turn.

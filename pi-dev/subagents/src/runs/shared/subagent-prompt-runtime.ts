@@ -474,7 +474,7 @@ export default function registerSubagentPromptRuntime(pi: ExtensionAPI, config?:
 	const registerNativeSupervisorClientOnce = (): void => {
 		if (nativeSupervisorClientRegistered) return;
 		nativeSupervisorClientRegistered = true;
-		registerNativeSupervisorClient(pi, supervisorMetadata);
+		registerNativeSupervisorClient(pi, supervisorMetadata, () => childSupervisorMetadata(config));
 	};
 	const onRuntimeEvent = pi.on as unknown as (event: string, handler: (event: unknown, ctx?: ExtensionContext) => unknown) => void;
 	onRuntimeEvent("session_start", (_event: unknown, ctx?: ExtensionContext) => {

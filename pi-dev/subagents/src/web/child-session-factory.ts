@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { captureStagedIndexBaseline } from "../runs/shared/acceptance.ts";
 import type { ChildSession, ChildSessionEvent, ChildSessionFactory, ChildSessionLaunch } from "../runs/shared/child-session.ts";
 import { prunedForkRecoveryPath } from "../shared/pruned-fork.ts";
 import { piWebErrorText, type PiWebDaemon } from "./daemon.ts";
@@ -26,7 +27,9 @@ import {
 	parseWebChildSessionFile,
 	prepareWebChildSessionFile,
 	loadWebChildLedger,
+	readWebChildPolicy,
 	recordWebChildTombstone,
+	reviveWebChildPolicy,
 	serializeChildRuntimeConfig,
 	updateWebChildLedger,
 	webChildFork,
@@ -44,6 +47,7 @@ import {
 	postWebChildRequest,
 	publishWebCompanionState,
 	releaseWebChildChannel,
+	webChildBusyText,
 	webChildChannel,
 	webChildRequestText,
 	type WebChildEvent,
@@ -137,6 +141,8 @@ export interface WebChildSessionFactoryOptions {
 	parentCwd: string;
 	/** Records the claim of a child's work period in the parent session (`pi-web.subsession.claim`). */
 	claim(childSessionId: string, state: "awaiting" | "returned" | "released"): void;
+	/** Records the label of a resumed child's new launch in the parent session (`pi-web.subsession.label`). */
+	label?(childSessionId: string, label: string): void;
 	/** Called for every child the factory created, so management commands can find it. */
 	onChild?: (record: WebChildRecord) => void;
 	/** Overrides for contract tests. */
@@ -267,7 +273,7 @@ function logLatePromptFailure(sessionId: string, error: unknown): void {
 }
 
 /** Deliver correlated input; PI WEB atomically queues if busy or starts if idle. */
-export async function queueWebChildInput(daemon: PiWebDaemon, sessionId: string, cwd: string, text: string, streamingBehavior: "steer" | "followUp", signal?: AbortSignal, requestId?: string, returnOnClaim = false): Promise<void> {
+export async function queueWebChildInput(daemon: PiWebDaemon, sessionId: string, cwd: string, text: string, streamingBehavior: "steer" | "followUp", signal?: AbortSignal, requestId?: string, returnOnClaim = false, revive?: WebChildPolicy): Promise<void> {
 	if (signal?.aborted) throw new Error("The input was cancelled before it started.");
 	const channel = webChildChannel(sessionId);
 	// A locked child answers every input itself; the message would never reach
@@ -275,7 +281,8 @@ export async function queueWebChildInput(daemon: PiWebDaemon, sessionId: string,
 	const companion = channel.companion?.state;
 	if (companion?.kind === "failed") throw new Error(`The child session is locked: ${companion.reason}`);
 	const id = requestId ?? randomUUID();
-	const pending = { id, text: webChildRequestText(id, text), cancelled: false };
+	// A resume carries the policy of its new launch, and only an idle child takes it.
+	const pending = { id, text: webChildRequestText(id, text), cancelled: false, ...(revive ? { revive } : {}) };
 	const withdraw = addWebChildPendingRequest(sessionId, pending);
 	let listener!: (event: WebChildEvent) => void;
 	let taken = false;
@@ -318,7 +325,9 @@ export async function queueWebChildInput(daemon: PiWebDaemon, sessionId: string,
 	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		if (signal?.aborted) throw new Error("The input was cancelled before it started.");
-		const sending = postWebChildRequest(sessionId, id, () => daemon.request("POST", sessionRoute(sessionId, "prompt"), { cwd, text: pending.text, streamingBehavior }).then((response) => {
+		const body = revive ? { cwd, text: pending.text, idleOnly: true } : { cwd, text: pending.text, streamingBehavior };
+		const sending = postWebChildRequest(sessionId, id, () => daemon.request("POST", sessionRoute(sessionId, "prompt"), body).then((response) => {
+			if (response.status === 409 && revive) throw new Error(webChildBusyText(sessionId));
 			if (response.status !== 200) throw new Error(`PI WEB prompt failed: ${piWebErrorText(response)}`);
 		}).catch((error: unknown) => {
 			if (returnOnClaim && taken) logLatePromptFailure(sessionId, error);
@@ -388,20 +397,45 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		}
 		const { sessionId, sessionFile } = allocation;
 		const cwd = path.resolve(launch.cwd);
-		const label = webChildLabel(launch.runtime.agent ?? "subagent", launch.runtime.runId ?? "");
 		// The request that carries the task is named in the policy, so the companion
 		// recognizes it by id and not by what the ledger lacks after a restart.
 		const launchRequestId = randomUUID();
-		const policy = webPolicyForLaunch(launch, options, createWebChildAsyncReport({ ...start.report, launchRequestId }));
-		const name = launch.runtime.sessionName ?? policy.agent;
+		const asyncReport = createWebChildAsyncReport({ ...start.report, launchRequestId });
 		const loaded = loadWebChildLedger(sessionId);
 		if ("error" in loaded && !loaded.missing) {
 			throw new Error(`PI WEB hosting: refusing to replace the child ledger: ${loaded.error}`);
 		}
 		const existing = "ledger" in loaded ? loaded.ledger : undefined;
 		if (existing?.terminated) throw new Error(`PI WEB hosting: child ${sessionId} was stopped (${existing.terminated.reason}).`);
+		// A launch in the session of an existing child (resume) runs under the contract the child restored;
+		// only the run id and the report are the new launch's. The companion takes the new policy with the task.
+		const createdFile = !fs.existsSync(sessionFile);
+		let revived: WebChildPolicy | undefined;
+		if (!createdFile) {
+			if (!existing || existing.sessionFile !== sessionFile || existing.parentSessionFile !== options.parentSessionFile) {
+				throw new Error(`PI WEB hosting: ${sessionFile} is not the session of a child of this parent.`);
+			}
+			try {
+				const stored = readWebChildPolicy(existing);
+				// The stored acceptance may keep the staged index, which the parent of a resume does not snapshot: the
+				// baseline is taken here, before the launch, as a fresh launch takes it.
+				const keepsIndex = (stored.asyncReport?.acceptance as { preserveStagedIndex?: unknown } | undefined)?.preserveStagedIndex === true;
+				const report = keepsIndex && asyncReport.stagedIndexBaseline === undefined
+					? createWebChildAsyncReport({ ...start.report, launchRequestId, stagedIndexBaseline: captureStagedIndexBaseline(cwd) })
+					: asyncReport;
+				revived = reviveWebChildPolicy(stored, { runId: launch.runtime.runId ?? "", runtime: serializeChildRuntimeConfig(launch.runtime), asyncReport: report });
+			} catch (error) {
+				throw new Error(`PI WEB hosting: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+		const policy = revived ?? webPolicyForLaunch(launch, options, asyncReport);
+		const label = webChildLabel(policy.agent, policy.runId);
+		const name = launch.runtime.sessionName ?? policy.agent;
+		// The earlier call that took the result of a resumed child gives its claim up first, as for a continuation.
+		if (revived) recordClaim(sessionId, "released", "returned");
 		// The claim comes before PI WEB can know the child, so no work period of it is told to the parent as unclaimed.
-		if (awaitedStart) writeClaim(sessionId, "awaiting");
+		// A resumed child is known and may run a turn of the browser while it opens: it is claimed with its task.
+		if (awaitedStart && !revived) writeClaim(sessionId, "awaiting");
 		const setLedgerState = (state: WebChildLedgerState, error?: string): void => {
 			try {
 				updateWebChildLedger(sessionId, { state, ...(error ? { error } : {}) });
@@ -430,14 +464,14 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		/** The text of the run limit stands as it is, so the caller recognizes it; any other failure is named as PI WEB hosting's. */
 		const hostingError = (message: string): Error => new Error(message === guard.message ? message : `PI WEB hosting: ${message}`);
 		const channel = webChildChannel(sessionId);
-		const createdFile = !fs.existsSync(sessionFile);
 		let sessionRequested = false;
 		let refused = false;
 		let wroteFile = false;
 		try {
 			// The companion refuses a child without a ledger, so the ledger exists
-			// before PI WEB can open the session.
-			writeWebChildLedger({
+			// before PI WEB can open the session. A resumed child keeps its ledger: its companion moves it
+			// to the new launch when it accepts the task.
+			if (!revived) writeWebChildLedger({
 				schemaVersion: 1,
 				sessionId,
 				sessionFile,
@@ -544,11 +578,25 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		let abandoned = false;
 		let cancelledBeforeClaim = false;
 		let launchPromptSent = false;
+		let labelled = false;
+		/** A resumed child is named after its new launch once it took the task, so a refused resume renames nothing. */
+		const writeLabel = (): void => {
+			if (!revived || labelled || !options.label) return;
+			labelled = true;
+			try {
+				options.label(sessionId, label);
+			} catch (error) {
+				console.error(`[pi-subagents] Could not record the label of child ${sessionId}:`, error);
+			}
+		};
 		const onEvent = (event: WebChildEvent): void => {
 			const run = currentRun;
 			if (event.type === "pi_subagents_turn_claimed") {
 				const claimed = event as WebChildTurnClaimedEvent;
-				if (claimed.requestIds.includes(launchRequestId)) guard.clear();
+				if (claimed.requestIds.includes(launchRequestId)) {
+					guard.clear();
+					writeLabel();
+				}
 				if (run && claimed.requestIds.includes(run.id)) {
 					run.claimed = true;
 					run.queued = claimed.queued;
@@ -590,6 +638,12 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		};
 		const setState = setLedgerState;
 		const failUnaccepted = async (message: string): Promise<string> => {
+			if (revived) {
+				// A resumed child stays as it is: it may work for the browser, and its ledger still names its earlier launch.
+				const reason = await endAfterCleanup(message, Promise.resolve());
+				if (awaitedStart && reason === message) recordClaim(sessionId, "released");
+				return reason;
+			}
 			setState("failed", message);
 			return endAfterCleanup(message, stopChild());
 		};
@@ -599,17 +653,18 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 				const opened = await guard.race(daemon.request("GET", `${sessionRoute(sessionId, "status")}?cwd=${encodeURIComponent(cwd)}`));
 				if (opened.status !== 200) throw new Error(`PI WEB could not open the child session: ${piWebErrorText(opened)}`);
 			}
-			await guard.race(waitForCompanion(sessionId, policy.digest, openTimeoutMs, guard.signal));
+			// A resumed child opens with the policy its ledger names; it takes the new one with the task.
+			await guard.race(waitForCompanion(sessionId, revived && existing ? existing.digest : policy.digest, openTimeoutMs, guard.signal));
 		} catch (error) {
 			release(false);
 			const message = error instanceof Error ? error.message : String(error);
-			setState("failed", message);
 			if (awaitedStart && message === guard.message) recordClaim(sessionId, "returned");
-			throw hostingError(await endAfterCleanup(message, stopChild()));
+			throw hostingError(await failUnaccepted(message));
 		}
 
 		const post = async (action: string, body: Record<string, unknown>, timeoutMs?: number): Promise<void> => {
 			const response = await daemon.request("POST", sessionRoute(sessionId, action), { cwd, ...body }, timeoutMs);
+			if (response.status === 409 && body.idleOnly === true) throw new Error(webChildBusyText(sessionId));
 			if (response.status !== 200) throw new Error(`PI WEB ${action} failed: ${piWebErrorText(response)}`);
 		};
 		const childIsStreaming = (): boolean => {
@@ -668,7 +723,8 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			// A stop or shutdown can reject the run while the prompt is still being
 			// posted; the rejection is observed below, never left unhandled.
 			settled.catch(() => undefined);
-			const pending = { id, text: webChildRequestText(id, text), cancelled: false };
+			// The request that carries the task of a resumed child moves the child to the policy of its launch.
+			const pending = { id, text: webChildRequestText(id, text), cancelled: false, ...(launch && revived ? { revive: revived } : {}) };
 			const withdraw = addWebChildPendingRequest(sessionId, pending);
 			let unobserve: (() => void) | undefined;
 			let failure: string | undefined;
@@ -681,7 +737,10 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 						return;
 					}
 					unobserve = stopObserving;
-					await postWebChildRequest(sessionId, id, () => post("prompt", { text: pending.text }).catch((error: unknown) => {
+					// A Stop of the parent aborts a claimed child: a resumed one is claimed only now, right before its
+					// idle-only prompt, so a turn of the browser that ran while it opened is left alone.
+					if (launch && revived) writeClaim(sessionId, "awaiting");
+					await postWebChildRequest(sessionId, id, () => post("prompt", launch && revived ? { text: pending.text, idleOnly: true } : { text: pending.text }).catch((error: unknown) => {
 						if (launch && (run.claimed || closed)) logLatePromptFailure(sessionId, error);
 						// A task that never reached the child leaves it open and idle: the launch is cancelled.
 						else if (launch) cancelledBeforeClaim = true;
@@ -698,7 +757,8 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 				failure = error instanceof Error ? error.message : String(error);
 				if (!abandoned) {
 					cancelWebChildRequest(sessionId, id);
-					if (cancelledBeforeClaim) {
+					// A resumed child that refused the task before taking it stays as it is, as for any failure before the claim.
+					if (cancelledBeforeClaim || (launch && revived && !run.claimed)) {
 						// The result of the limit reaches the call itself, so PI WEB must not wake the parent for the stop.
 						if (failure === guard.message) recordClaim(sessionId, "returned");
 						const reason = await failUnaccepted(failure);
@@ -844,7 +904,7 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 				}
 				// The request is the child's own from here: only its claim is awaited and
 				// nothing releases it, so detaching cannot cancel the accepted work.
-				const queued = queueWebChildInput(daemon, sessionId, cwd, asyncStart.task, "followUp", signal, launchRequestId, true);
+				const queued = queueWebChildInput(daemon, sessionId, cwd, asyncStart.task, "followUp", signal, launchRequestId, true, revived);
 				// Past the limit the input loses the race, but its cancellation goes on and may fail.
 				queued.catch((error: unknown) => {
 					if (guard.message !== undefined && error instanceof Error && error.message.startsWith(INPUT_CANCELLATION_FAILED)) logCleanupFailure("abort", error);
@@ -853,8 +913,7 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			} catch (error) {
 				const message = guard.message ?? (error instanceof Error ? error.message : String(error));
 				session.detach();
-				setState("failed", message);
-				throw hostingError(await endAfterCleanup(message, stopChild()));
+				throw hostingError(await failUnaccepted(message));
 			}
 			asyncLaunching = false;
 			guard.clear();

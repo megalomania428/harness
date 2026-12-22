@@ -12,8 +12,8 @@ import { isWebChildSession } from "./companion.ts";
 import { queueWebChildInput } from "./child-session-factory.ts";
 import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { findWebChildren, releaseWebChildClaim, stopWebChildByLedger, webChildLedger, webChildLedgersForParent, webChildStopAddresses } from "./host-integration.ts";
-import { findWebChildPolicyEntry, verifyWebChildPolicy, webChildLedgerDir, type WebChildLedger } from "./policy.ts";
-import { addWebChildPendingRequest, cancelWebChildRequest, postWebChildRequest, releaseWebChildChannel, webChildChannel, webChildRequestText, type WebChildEvent, type WebChildPendingRequest, type WebChildTurnOutcome, type WebChildTurnSettledEvent } from "./registry.ts";
+import { findWebChildPolicyEntry, matchWebChildLedgers, verifyWebChildPolicy, webChildLedgerDir, type WebChildLedger } from "./policy.ts";
+import { addWebChildPendingRequest, cancelWebChildRequest, postWebChildRequest, releaseWebChildChannel, webChildBusyText, webChildChannel, webChildRequestText, type WebChildEvent, type WebChildPendingRequest, type WebChildTurnOutcome, type WebChildTurnSettledEvent } from "./registry.ts";
 
 export const WEB_SLASH_USAGE = [
 	"Usage: /subagents-web <command> [arguments]",
@@ -32,11 +32,10 @@ function send(pi: ExtensionAPI, text: string): void {
 	pi.sendMessage({ customType: SLASH_TEXT_RESULT_TYPE, content: text, display: true });
 }
 
-function resolveLedger(ctx: ExtensionContext, reference: string): WebChildLedger {
+/** The child of this parent `reference` names: its session id, any of its run ids or a unique session id prefix. */
+export function resolveLedger(ctx: Pick<ExtensionContext, "sessionManager">, reference: string): WebChildLedger {
 	const value = reference.trim();
-	const ledgers = webChildLedgersForParent(ctx);
-	const exact = ledgers.filter((ledger) => ledger.sessionId === value || ledger.runId === value);
-	const matches = exact.length > 0 ? exact : ledgers.filter((ledger) => ledger.sessionId.startsWith(value));
+	const matches = matchWebChildLedgers(webChildLedgersForParent(ctx), value);
 	if (matches.length === 0) throw new Error(`No PI WEB child of this session matches '${value}'.`);
 	if (matches.length > 1) throw new Error(`'${value}' matches several children: ${matches.map((ledger) => ledger.sessionId).join(", ")}.`);
 	return matches[0]!;
@@ -210,10 +209,7 @@ async function childStatus(daemon: PiWebDaemon, ledger: WebChildLedger): Promise
 }
 
 function matchingLedgers(ctx: ExtensionContext, reference: string): WebChildLedger[] {
-	const value = reference.trim();
-	const ledgers = webChildLedgersForParent(ctx);
-	const exact = ledgers.filter((ledger) => ledger.sessionId === value || ledger.runId === value);
-	return exact.length > 0 ? exact : ledgers.filter((ledger) => ledger.sessionId.startsWith(value));
+	return matchWebChildLedgers(webChildLedgersForParent(ctx), reference);
 }
 
 /** The `/subagents-web status` text of the PI WEB child of this parent that `reference` names; undefined when it names none. */
@@ -228,6 +224,54 @@ export async function webChildrenStatusLines(ctx: ExtensionContext): Promise<str
 	const daemon = detectPiWebDaemon();
 	if (!daemon) return [];
 	return Promise.all(webChildLedgersForParent(ctx).map((ledger) => childStatus(daemon, ledger)));
+}
+
+const WEB_CHILDREN_LIST_LIMIT = 10;
+
+type WebChildResumability = { state: "resumable" } | { state: "not-resumable"; reason: string; running?: boolean };
+
+/** Whether a child of this parent takes a resume, judged without opening its session: a closed child is idle. */
+export function webChildResumability(ledger: WebChildLedger): WebChildResumability {
+	if (ledger.terminated) return { state: "not-resumable", reason: `stopped (${ledger.terminated.reason})` };
+	try {
+		if (!fs.lstatSync(ledger.sessionFile).isFile()) return { state: "not-resumable", reason: `session file is not a regular file: ${ledger.sessionFile}` };
+	} catch (error) {
+		return {
+			state: "not-resumable",
+			reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? `session file is missing: ${ledger.sessionFile}` : `session file cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+	const companion = webChildChannel(ledger.sessionId).companion;
+	releaseWebChildChannel(ledger.sessionId);
+	if (companion?.state.kind === "failed") return { state: "not-resumable", reason: `locked (${companion.state.reason})` };
+	if (companion && (!companion.isIdle() || companion.hasPendingMessages())) return { state: "not-resumable", reason: "running – use steer", running: true };
+	return { state: "resumable" };
+}
+
+/** Why `action: "resume"` refuses a child of this parent, or undefined when the child takes it. */
+export function webChildResumeRefusal(ledger: WebChildLedger): string | undefined {
+	const resumability = webChildResumability(ledger);
+	if (resumability.state === "resumable") return undefined;
+	return resumability.running ? webChildBusyText(ledger.sessionId) : `Child ${ledger.sessionId} cannot be resumed: ${resumability.reason}.`;
+}
+
+/** `children.list` of a PI WEB parent: its children, the latest updated first, each resumable or not with the reason. */
+export function webChildrenListText(ctx: Pick<ExtensionContext, "sessionManager">): string {
+	const children = webChildLedgersForParent(ctx).reverse().map((ledger) => ({ ledger, resumability: webChildResumability(ledger) }));
+	if (children.length === 0) return "No PI WEB children in the active parent session.";
+	const listed = children.slice(0, WEB_CHILDREN_LIST_LIMIT);
+	if (!listed.some((child) => child.resumability.state === "resumable")) {
+		const resumable = children.slice(WEB_CHILDREN_LIST_LIMIT).find((child) => child.resumability.state === "resumable");
+		if (resumable) listed[WEB_CHILDREN_LIST_LIMIT - 1] = resumable;
+	}
+	return [
+		`PI WEB children (up to ${WEB_CHILDREN_LIST_LIMIT}; latest updated first, with a resumable child kept when available):`,
+		...listed.flatMap(({ ledger, resumability }) => [
+			`- ${ledger.sessionId} | ${ledger.agent} | run ${ledger.runId} | ${ledger.state} | ${ledger.updatedAt}`,
+			resumability.state === "resumable" ? "  resumability: resumable" : `  resumability: not resumable (${resumability.reason})`,
+			...(resumability.state === "resumable" ? [`  resume: subagent({ action: "resume", id: "${ledger.sessionId}", message: "..." })`] : []),
+		]),
+	].join("\n");
 }
 
 async function abortChildTurn(daemon: PiWebDaemon, ledger: WebChildLedger): Promise<void> {

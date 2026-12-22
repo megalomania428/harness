@@ -67,8 +67,8 @@ import { claimRunFanoutBatch, claimRunFanoutBatchWithCommit, createRunFanoutBudg
 import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
 import { hasWebChildCompanionForRun } from "../../web/registry.ts";
 import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
-import { abortWebChildTurn, continueWebChild, webChildrenStatusLines, webChildStatusText } from "../../web/slash.ts";
-import { registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
+import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatusText } from "../../web/slash.ts";
+import { listWebChildLedgers, matchWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
 import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
 import { usageBudgetExceededMessage, usageBudgetState, validateUsageBudgetConfig } from "../shared/usage-budget.ts";
@@ -1813,6 +1813,80 @@ function resolveRequestedResumeTarget(params: SubagentParamsLike, deps: Executor
 	return resolveResumeTarget(params, deps.state, { asyncRequireSessionFile: false });
 }
 
+/**
+ * A resume of a PI WEB child of this parent as the launch of its agent in the child's own session: the stored
+ * contract of the child decides model, tools, prompt and runtime, the call its task, limits and output.
+ */
+function prepareWebResume(ctx: ExtensionContext, params: SubagentParamsLike): { params: SubagentParamsLike; sessionFile: string; agent: AgentConfig; fileGuard: boolean } | { error: string } {
+	const message = (params.message ?? params.task ?? "").trim();
+	if ((params.chain?.length ?? 0) > 0) return { error: "action='resume' with chain is not available for PI WEB hosted children." };
+	if (!message) return { error: "action='resume' requires message." };
+	if (params.model !== undefined) return { error: "action='resume' reuses the persisted child model and does not accept a model override." };
+	if (params.dir) return { error: "action='resume' addresses a PI WEB hosted child by its session id or run id, not by dir." };
+	const reference = (params.runId ?? params.id ?? "").trim();
+	if (!reference) return { error: "action='resume' requires id." };
+	let ledger: ReturnType<typeof resolveLedger>;
+	let stored: ReturnType<typeof readWebChildPolicy>;
+	try {
+		ledger = resolveLedger(ctx, reference);
+		const refusal = webChildResumeRefusal(ledger);
+		if (refusal) return { error: refusal };
+		stored = readWebChildPolicy(ledger);
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+	const report = stored.asyncReport;
+	// `output: true` asks for the output of the launch, which for a resumed child is the file of its stored launch.
+	const output = params.output === undefined || params.output === true || params.output === "true" ? report?.outputPath ?? false : params.output;
+	const next: SubagentParamsLike = {
+		agent: ledger.agent,
+		task: message,
+		cwd: ledger.cwd,
+		context: "fresh",
+		// A top-level resume is asynchronous by default, as upstream's; a workflow step waits for its child.
+		async: params.workflowParentRunId ? false : params.async ?? true,
+		output,
+		outputMode: params.outputMode ?? (output === report?.outputPath ? report?.outputMode : undefined),
+		// The stored agent prompt carries the acceptance of the stored launch, which the factory keeps; the parent
+		// handles the result under the contract and output schema of that launch, as upstream's resume.
+		agentContract: report?.acceptanceReportOptional === true ? { version: 1 } : undefined,
+		outputSchema: (stored.runtime.config as { structuredOutput?: { schema?: SubagentParamsLike["outputSchema"] } }).structuredOutput?.schema,
+		timeoutMs: params.timeoutMs,
+		maxRuntimeMs: params.maxRuntimeMs,
+		toolTimeoutMs: params.toolTimeoutMs,
+		checkpointBeforeDeadlineMs: params.checkpointBeforeDeadlineMs,
+		worktree: params.worktree,
+		workflowParentRunId: params.workflowParentRunId,
+		workflowKey: params.workflowKey,
+		workflowOutputClaimPath: params.workflowOutputClaimPath,
+		runFanoutBudget: params.runFanoutBudget,
+		// A workflow step was charged to the run's fan-out budget on admission, as a fresh step is.
+		runFanoutAdmitted: params.runFanoutAdmitted,
+		mission: params.mission,
+		lane: params.lane,
+	};
+	// The agent of the stored contract, used in place of its file: the contract decides what the launch takes from an agent.
+	const guard = report?.completionGuard;
+	const agent: AgentConfig = {
+		name: ledger.agent,
+		description: "Persisted PI WEB child contract",
+		systemPrompt: "",
+		systemPromptMode: stored.systemPromptMode,
+		inheritProjectContext: !stored.noContextFiles,
+		inheritGlobalContext: !stored.noContextFiles,
+		inheritSkills: !stored.noSkills,
+		...(guard?.enabled !== undefined ? { completionGuard: guard.enabled } : {}),
+		...(guard?.mutationTools ? { mutationTools: [...guard.mutationTools] } : {}),
+		...(guard?.acceptanceRole ? { acceptanceRole: guard.acceptanceRole } : {}),
+		...(guard?.tools ? { tools: [...guard.tools] } : {}),
+		...(guard?.excludeTools ? { excludeTools: [...guard.excludeTools] } : {}),
+		...(guard?.mcpDirectTools ? { mcpDirectTools: [...guard.mcpDirectTools] } : {}),
+		source: "project",
+		filePath: path.join(getProjectSubagentsDir(ledger.cwd), "recovery-agent"),
+	};
+	return { params: omitUndefinedProperties(next) as SubagentParamsLike, sessionFile: ledger.sessionFile, agent, fileGuard: guard === undefined };
+}
+
 async function resumeAsyncRun(input: {
 	params: SubagentParamsLike;
 	requestCwd: string;
@@ -2794,14 +2868,14 @@ function buildRequestedModeError(params: SubagentParamsLike, message: string): A
 	);
 }
 
-function applySingleAgentLaunchDefaults(params: SubagentParamsLike, agents: AgentConfig[]): SubagentParamsLike {
+function applySingleAgentLaunchDefaults(params: SubagentParamsLike, agents: AgentConfig[], resumed = false): SubagentParamsLike {
 	if ((params.chain?.length ?? 0) > 0 || (params.tasks?.length ?? 0) > 0 || !params.agent) return params;
 	const agent = agents.find((candidate) => candidate.name === params.agent);
 	if (!agent) return params;
 	const parentTimeoutMs = params.timeoutMs === undefined && params.maxRuntimeMs === undefined && agent.defaultTimeoutMs === undefined && params.workflowParentDeadlineAt !== undefined
 		? Math.max(1, params.workflowParentDeadlineAt - Date.now())
 		: undefined;
-	const outputSchema = params.outputSchema === false ? false : resolveEffectiveOutputSchema(agent, params.outputSchema);
+	const outputSchema = resumed ? undefined : params.outputSchema === false ? false : resolveEffectiveOutputSchema(agent, params.outputSchema);
 	return {
 		...params,
 		...(params.async === undefined && agent.defaultAsync !== undefined ? { async: agent.defaultAsync } : {}),
@@ -2809,7 +2883,7 @@ function applySingleAgentLaunchDefaults(params: SubagentParamsLike, agents: Agen
 			? { timeoutMs: agent.defaultTimeoutMs }
 			: {}),
 		...(parentTimeoutMs !== undefined ? { timeoutMs: parentTimeoutMs } : {}),
-		...(params.acceptance === undefined && agent.defaultAcceptance !== undefined
+		...(!resumed && params.acceptance === undefined && agent.defaultAcceptance !== undefined
 			? { acceptance: agent.defaultAcceptance }
 			: {}),
 		...(outputSchema !== undefined ? { outputSchema } : {}),
@@ -3583,6 +3657,8 @@ function resolveWorkflowChildOutputPath(input: {
 	agents: AgentConfig[];
 	workflowAgentScope?: unknown;
 	state?: SubagentState;
+	/** The parent session, whose PI WEB children a resume may name. */
+	parentSessionFile?: string | null;
 	key: string;
 	params: Record<string, unknown>;
 }): { path?: string; inherited: boolean } {
@@ -3590,6 +3666,9 @@ function resolveWorkflowChildOutputPath(input: {
 	const hasExplicitOutput = typeof rawOutput === "string" || typeof rawOutput === "boolean";
 	if (typeof input.params.resume === "string" && (!hasExplicitOutput || rawOutput === true || rawOutput === "true")) {
 		if (!input.state) return { path: undefined, inherited: false };
+		// A PI WEB child writes the output file of its stored launch again.
+		const webChildren = input.parentSessionFile ? matchWebChildLedgers(listWebChildLedgers(input.parentSessionFile), input.params.resume) : [];
+		if (webChildren.length === 1) return { path: readWebChildPolicy(webChildren[0]!).asyncReport?.outputPath, inherited: false };
 		const index = input.params.index;
 		const target = resolveResumeTarget({
 			id: input.params.resume.trim(),
@@ -3631,6 +3710,7 @@ function workflowChildOutputClaims(input: {
 	agents: AgentConfig[];
 	workflowAgentScope?: unknown;
 	state: SubagentState;
+	parentSessionFile?: string | null;
 	claimedOutputPaths: Map<string, string>;
 	entries: Array<{ key: string; params: Record<string, unknown> }>;
 }): { error?: string; claims?: Map<string, string>; childClaims?: Map<string, string>; overrides?: Map<string, string> } {
@@ -4274,6 +4354,12 @@ const workflowLaunchObservers = new WeakMap<object, (launch: { agent: string; se
 const workflowOwnedUsageBudgets = new WeakMap<object, UsageBudgetConfig>();
 /** The signal of the tool call that runs a `workflowScript`, by the request of each of its steps. */
 const workflowParentSignals = new WeakMap<object, AbortSignal>();
+/** The session file of the PI WEB child a resume launches its agent in, by the request of that launch. */
+const webResumeSessionFiles = new WeakMap<object, string>();
+/** The agent of the stored contract of that child, by the request of that launch. */
+const webResumeAgents = new WeakMap<object, AgentConfig>();
+/** Requests of resumes of children launched before their completion guard was stored, which take it from the agent file. */
+const webResumeFileGuards = new WeakSet<object>();
 
 /**
  * Terminal-mission retention can remove a mission while its children still
@@ -4578,6 +4664,13 @@ function resolveWorkflowResume(
 ): string | { runId: string; runIds: string[] } {
 	const state = deps.state;
 	if (typeof reference === "string") {
+		// A PI WEB child of this parent, by its session id or any run id: one child, one session, its run ids the lineage.
+		const webChildren = parentSessionFile ? matchWebChildLedgers(listWebChildLedgers(parentSessionFile), reference) : [];
+		if (webChildren.length > 1) throw new Error(`'${reference.trim()}' matches several PI WEB children: ${webChildren.map((child) => child.sessionId).join(", ")}.`);
+		if (webChildren.length === 1) {
+			const child = webChildren[0]!;
+			return { runId: child.runId, runIds: [...(child.runIds ?? []), child.runId] };
+		}
 		const target = resolveRequestedResumeTarget({ id: reference.trim(), ...(index !== undefined ? { index } : {}) }, deps, parentSessionFile);
 		// Live routing stays with action=resume and does not claim retained lineage.
 		if (target.kind !== "revive") return reference.trim();
@@ -4768,6 +4861,8 @@ export function prepareWorkflowLaunchParams(
 			throw new Error("gate is not supported with retained resume; resume uses the retained child contract.");
 		}
 		const timeoutMs = childParams.timeoutMs ?? childParams.maxRuntimeMs ?? workflowDefaults.timeoutMs ?? workflowDefaults.maxRuntimeMs;
+		const toolTimeoutMs = childParams.toolTimeoutMs ?? workflowDefaults.toolTimeoutMs;
+		const checkpointBeforeDeadlineMs = childParams.checkpointBeforeDeadlineMs ?? workflowDefaults.checkpointBeforeDeadlineMs;
 		const toolBudget = childParams.toolBudget ?? workflowDefaults.toolBudget;
 		const intercomBridge = childParams.intercomBridge ?? workflowDefaults.intercomBridge;
 		const worktree = childParams.worktree ?? workflowDefaults.worktree;
@@ -4801,6 +4896,8 @@ export function prepareWorkflowLaunchParams(
 			...(options.runFanoutBudget ? { runFanoutBudget: { ...options.runFanoutBudget, parentPath: `${options.runFanoutBudget.parentPath ? `${options.runFanoutBudget.parentPath}/` : ""}workflow[${workflowKey}]` } } : {}),
 			...(options.missionDetached ? { mission: false } : {}),
 			...(timeoutMs !== undefined ? { timeoutMs: timeoutMs as number } : {}),
+			...(toolTimeoutMs !== undefined ? { toolTimeoutMs: toolTimeoutMs as number } : {}),
+			...(checkpointBeforeDeadlineMs !== undefined ? { checkpointBeforeDeadlineMs: checkpointBeforeDeadlineMs as number } : {}),
 			...(toolBudget !== undefined ? { toolBudget: toolBudget as ToolBudgetConfig } : {}),
 			...(control !== undefined ? { control } : {}),
 			...(intercomBridge !== undefined ? { intercomBridge: intercomBridge as IntercomBridgeConfig } : {}),
@@ -5073,6 +5170,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const publicExecution = publicExecutions.has(params);
 		const workflowResourcePermit = workflowResourcePermits.get(params);
 		const workflowPermitContext = workflowPermitContexts.get(params);
+		const webResumeSessionFile = webResumeSessionFiles.get(params);
 		const delegatedWorkflowPermit = workflowPermitContext && "root" in workflowPermitContext ? workflowPermitContext.root : undefined;
 		const workflowChildPermitLaunch = workflowPermitContext && "child" in workflowPermitContext ? workflowPermitContext.child : undefined;
 		if (!preserveActiveSession) deps.state.baseCwd = ctx.cwd;
@@ -5830,7 +5928,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 							},
 							admit: async (calls, admissionSignal) => {
 								await preflightWorkflowWorktrees({ workflowDefaults: workflowChildDefaults, defaultWorktree: deps.config.worktree, calls, ctxCwd: parentCwd, signal: admissionSignal, deadlineAt: workflowDeadlineAt });
-								const outputClaims = workflowChildOutputClaims({ ctxCwd: parentCwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
+								const outputClaims = workflowChildOutputClaims({ ctxCwd: parentCwd, parentSessionFile: ctx.sessionManager.getSessionFile() ?? null, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
 								if (outputClaims.error) throw new Error(outputClaims.error);
 								status.runFanoutBudget = claimRunFanoutBatch(workflowFanoutBudget, calls.map(({ key }) => `workflow[${key}]`));
 								if (outputClaims.claims) applyWorkflowChildOutputClaims(claimedOutputPaths, outputClaims.claims);
@@ -6099,7 +6197,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					},
 					admit: async (calls, admissionSignal) => {
 						await preflightWorkflowWorktrees({ workflowDefaults: workflowChildDefaults, defaultWorktree: deps.config.worktree, calls, ctxCwd: ctx.cwd, signal: admissionSignal, deadlineAt: workflowDeadlineAt });
-						const outputClaims = workflowChildOutputClaims({ ctxCwd: ctx.cwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId: foregroundWorkflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
+						const outputClaims = workflowChildOutputClaims({ ctxCwd: ctx.cwd, parentSessionFile: ctx.sessionManager.getSessionFile() ?? null, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId: foregroundWorkflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
 						if (outputClaims.error) throw new Error(outputClaims.error);
 						claimRunFanoutBatch(workflowFanoutBudget, calls.map(({ key }) => `workflow[${key}]`));
 						if (outputClaims.claims) applyWorkflowChildOutputClaims(claimedOutputPaths, outputClaims.claims);
@@ -6539,6 +6637,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}
 			}
 			if (action === "children.list") {
+				// In PI WEB the children of this parent are its PI WEB sessions, listed from their ledgers.
+				if (webForegroundByDefault(ctx)) return { content: [{ type: "text", text: webChildrenListText(ctx) }], details: { mode: "management", results: [] } };
 				deps.state.currentSessionId = resolveCurrentSessionId(ctx.sessionManager);
 				const children = listRetainedChildren(DIRS.async, deps.state.currentSessionId);
 				return {
@@ -6657,6 +6757,27 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (action === "resume") {
 				const webRefusal = webLaunchRefusal(ctx, { action, async: false, chain: false, tasks: false, worktree: false, cwd: ctx.cwd });
 				if (webRefusal) return { content: [{ type: "text", text: webRefusal }], isError: true, details: { mode: "management", results: [] } };
+				if (webForegroundByDefault(ctx)) {
+					// A PI WEB child is resumed in its own session: a launch of its agent under its stored contract,
+					// which the launch path starts in the child's session file.
+					const prepared = prepareWebResume(ctx, paramsWithResolvedCwd);
+					if ("error" in prepared) return { content: [{ type: "text", text: prepared.error }], isError: true, details: { mode: "management", results: [] } };
+					const next = prepared.params;
+					webResumeSessionFiles.set(next, prepared.sessionFile);
+					webResumeAgents.set(next, prepared.agent);
+					if (prepared.fileGuard) webResumeFileGuards.add(next);
+					// The launch keeps what the call carried for the request it was made from.
+					if (workflowLaunchObserver) workflowLaunchObservers.set(next, workflowLaunchObserver);
+					if (workflowParentSignal) workflowParentSignals.set(next, workflowParentSignal);
+					if (inheritedUsageBudget) workflowOwnedUsageBudgets.set(next, inheritedUsageBudget);
+					if (delegatedThinkingOverride !== undefined) delegatedThinkingOverrides.set(next, delegatedThinkingOverride);
+					if (allowZeroToolBudget) delegatedZeroToolBudgets.add(next);
+					if (delegatedExecution) delegatedExecutions.add(next);
+					if (publicExecution) publicExecutions.add(next);
+					if (workflowResourcePermit) workflowResourcePermits.set(next, workflowResourcePermit);
+					if (workflowPermitContext) workflowPermitContexts.set(next, workflowPermitContext);
+					return execute(_id, next, signal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
+				}
 				return resumeAsyncRun(omitUndefinedProperties({ params: paramsWithResolvedCwd, requestCwd, ctx, deps, parentModel: requestParentModel, signal }));
 			}
 			if (action === "steer") {
@@ -7041,7 +7162,27 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const effectiveCwd = effectiveParams.cwd ?? ctx.cwd;
 		const parentSessionFile = ctx.sessionManager.getSessionFile() ?? null;
 		const discovered = deps.discoverAgents(effectiveCwd, scope, requestParentModel?.provider);
-		const discoveredAgents = discovered.agents;
+		// A resumed PI WEB child runs under its stored contract, not under its agent file as it is now: a file renamed,
+		// deleted or changed since neither stops nor changes it, as upstream's recovery descriptor does not. Only the
+		// default run and tool timeouts of the file apply, as to a fresh launch, and the tool contract and completion guard
+		// of a child launched before they were stored.
+		const webResumeAgent = webResumeAgents.get(params);
+		const webResumeFileAgent = webResumeAgent && discovered.agents.find((agent) => agent.name === webResumeAgent.name);
+		const webResumeFileFields: Partial<AgentConfig> = {
+			...(webResumeFileAgent?.defaultTimeoutMs !== undefined ? { defaultTimeoutMs: webResumeFileAgent.defaultTimeoutMs } : {}),
+			...(webResumeFileAgent?.defaultToolTimeoutMs !== undefined ? { defaultToolTimeoutMs: webResumeFileAgent.defaultToolTimeoutMs } : {}),
+			...(webResumeFileAgent && webResumeFileGuards.has(params) ? {
+				...(webResumeFileAgent.completionGuard !== undefined ? { completionGuard: webResumeFileAgent.completionGuard } : {}),
+				...(webResumeFileAgent.mutationTools ? { mutationTools: [...webResumeFileAgent.mutationTools] } : {}),
+				...(webResumeFileAgent.acceptanceRole ? { acceptanceRole: webResumeFileAgent.acceptanceRole } : {}),
+				...(webResumeFileAgent.tools ? { tools: [...webResumeFileAgent.tools] } : {}),
+				...(webResumeFileAgent.excludeTools ? { excludeTools: [...webResumeFileAgent.excludeTools] } : {}),
+				...(webResumeFileAgent.mcpDirectTools ? { mcpDirectTools: [...webResumeFileAgent.mcpDirectTools] } : {}),
+			} : {}),
+		};
+		const discoveredAgents = webResumeAgent
+			? [...discovered.agents.filter((agent) => agent !== webResumeFileAgent), { ...webResumeAgent, ...webResumeFileFields }]
+			: discovered.agents;
 		const unknownAgentDiagnosticContext = diagnosticContextFromDiscovery(discovered, effectiveCwd, scope);
 		const canonicalParams = canonicalizeExecutionParams(effectiveParams, discoveredAgents, discovered.agentDiagnostics, unknownAgentDiagnosticContext);
 		if (canonicalParams.error) return buildRequestedModeError(effectiveParams, canonicalParams.error);
@@ -7050,7 +7191,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			effectiveParams = { ...effectiveParams, worktree: deps.config.worktree };
 		}
 		const modelScope = discovered.modelScope;
-		effectiveParams = applySingleAgentLaunchDefaults(effectiveParams, discoveredAgents);
+		effectiveParams = applySingleAgentLaunchDefaults(effectiveParams, discoveredAgents, webResumeAgent !== undefined);
 		// The gate shorthand, an explicit acceptance.verify list, and an agent's
 		// defaultAcceptance all normalize to verify commands, and the agent's
 		// frontmatter outputSchema has been merged by now, so this one check keeps
@@ -7328,6 +7469,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const webChildSessionFiles = new Map<number, string>();
 		const childSessionFileForTask: ForkSessionFileForTask = (agentName, idx, modelOverride, modelOverrideFromParent, modelOrigin) => {
 			if (webChildSessionFactory) {
+				// A resume launches its agent in the session of the child it resumes.
+				if (webResumeSessionFile) return webResumeSessionFile;
 				// One prepared PI WEB session per child index, reused by retried attempts.
 				const key = idx ?? 0;
 				let file = webChildSessionFiles.get(key);

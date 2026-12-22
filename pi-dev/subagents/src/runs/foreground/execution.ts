@@ -2064,6 +2064,15 @@ async function runSyncCompletionInner(
 			...(options.outputMode ? { outputMode: options.outputMode } : {}),
 			acceptanceReportOptional: isAgentContract(options.agentContract),
 			...(options.artifactsDir ? { artifactsDir: options.artifactsDir } : {}),
+			// A resume of the child applies the checks of this launch again, whatever its agent file says by then.
+			completionGuard: {
+				...(agent.completionGuard !== undefined ? { enabled: agent.completionGuard } : {}),
+				...(agent.mutationTools ? { mutationTools: [...agent.mutationTools] } : {}),
+				...(agent.acceptanceRole ? { acceptanceRole: agent.acceptanceRole } : {}),
+				...(agent.tools ? { tools: [...agent.tools] } : {}),
+				...(agent.excludeTools ? { excludeTools: [...agent.excludeTools] } : {}),
+				...(agent.mcpDirectTools ? { mcpDirectTools: [...agent.mcpDirectTools] } : {}),
+			},
 		};
 	}
 	for (let attemptIndex = 0; attemptIndex < 2; attemptIndex++) {

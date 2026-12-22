@@ -10,6 +10,7 @@
  * claims and settles requests through the registry like the real one.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Socket } from "node:net";
 import fsDefault, * as fs from "node:fs";
@@ -25,9 +26,9 @@ import { runSync } from "../../src/runs/foreground/execution.ts";
 import type { ChildSessionLaunch } from "../../src/runs/shared/child-session.ts";
 import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR, createStructuredOutputRuntime } from "../../src/runs/shared/structured-output.ts";
 import { createWebChildSessionFactory } from "../../src/web/child-session-factory.ts";
-import { PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
+import { PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
 import { disposeWebChildSessions, webChildSessionFactoryFor, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
-import { WEB_CHILD_POLICY_TYPE, allocateWebChildSessionFile, createWebChildPolicy, findWebChildPolicyEntry, readWebChildLedger, registerWebChildFork, releaseWebChildFork, takeWebFork, updateWebChildLedger, verifyWebChildPolicy, webChildFork, webChildLedgerDir, type WebChildRequestResult } from "../../src/web/policy.ts";
+import { WEB_CHILD_POLICY_TYPE, allocateWebChildSessionFile, createWebChildPolicy, findWebChildPolicyEntry, readWebChildLedger, registerWebChildFork, releaseWebChildFork, takeWebFork, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, webChildFork, webChildLedgerDir, type WebChildPolicy, type WebChildRequestResult } from "../../src/web/policy.ts";
 import { prunedForkRecoveryPath } from "../../src/shared/pruned-fork.ts";
 import { continueWebChild, runWebSlashCommand } from "../../src/web/slash.ts";
 import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
@@ -56,6 +57,8 @@ interface ScriptedDaemon {
 	openBeforeReply: boolean;
 	/** The claims of work periods the parent recorded, with the number of requests the daemon had seen by then. */
 	claims: { sessionId: string; state: string; requestsBefore: number }[];
+	/** The labels the parent recorded for the new launches of its resumed children. */
+	labels: { sessionId: string; label: string }[];
 	/** Make the parent's record of a claim fail. */
 	failClaim?: (state: string) => Error | undefined;
 	/** Answer `POST /sessions` with this instead of accepting the file. */
@@ -114,7 +117,7 @@ function launchRequestIdOf(sessionId: string): string | undefined {
 	const ledger = readWebChildLedger(sessionId);
 	if (!ledger) return undefined;
 	const entries = fs.readFileSync(ledger.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-	const verified = verifyWebChildPolicy(findWebChildPolicyEntry(entries));
+	const verified = verifyWebChildPolicy(findWebChildPolicyEntry(entries, ledger.digest));
 	return "policy" in verified ? verified.policy.asyncReport?.launchRequestId : undefined;
 }
 
@@ -127,9 +130,13 @@ function settle(sessionId: string, requestId: string | undefined, outcome: WebCh
 	publishWebChildEvent(sessionId, { type: "pi_subagents_turn_settled", requestIds: [requestId], outcome, ...(error ? { error } : {}) });
 }
 
-function turn(daemon: ScriptedDaemon, sessionId: string, answer: string): void {
+function turn(daemon: ScriptedDaemon, sessionId: string, answer: string, editedPath?: string, editTool = "edit"): void {
 	daemon.streaming.set(sessionId, true);
 	publishWebChildEvent(sessionId, { type: "agent_start" });
+	if (editedPath) {
+		publishWebChildEvent(sessionId, { type: "tool_execution_start", toolCallId: "edit-1", toolName: editTool, args: { path: editedPath } });
+		publishWebChildEvent(sessionId, { type: "tool_execution_end", toolCallId: "edit-1", toolName: editTool, result: { content: [{ type: "text", text: "edited" }] }, isError: false });
+	}
 	publishWebChildEvent(sessionId, { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: answer }], stopReason: "stop" } });
 	daemon.streaming.set(sessionId, false);
 	publishWebChildEvent(sessionId, { type: "agent_settled" });
@@ -138,7 +145,7 @@ function turn(daemon: ScriptedDaemon, sessionId: string, answer: string): void {
 function readyOnOpen(daemon: ScriptedDaemon) {
 	return (sessionId: string, sessionFile: string | undefined) => {
 		const entries = fs.readFileSync(sessionFile!, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-		const verified = verifyWebChildPolicy(findWebChildPolicyEntry(entries));
+		const verified = verifyWebChildPolicy(findWebChildPolicyEntry(entries, readWebChildLedger(sessionId)?.digest));
 		assert.ok("policy" in verified);
 		publishWebCompanionState(sessionId, companion(daemon, sessionId, { kind: "ready", digest: verified.policy.digest }));
 	};
@@ -154,6 +161,23 @@ function settleOnPrompt(daemon: ScriptedDaemon, answer: string) {
 	};
 }
 
+/** What the real companion does for a resume it accepts: the policy of the new launch goes to the session and the ledger, then the request runs. */
+function reviveOnPrompt(daemon: ScriptedDaemon, answer: string, editedPath?: string, editTool?: string) {
+	return (sessionId: string, body: Record<string, unknown>) => {
+		setImmediate(() => {
+			const revive = webChildChannel(sessionId).pending.find((request) => request.text === body.text)?.revive;
+			const ledger = readWebChildLedger(sessionId);
+			if (revive && ledger) {
+				fs.appendFileSync(ledger.sessionFile, `${JSON.stringify({ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: revive })}\n`);
+				updateWebChildLedger(sessionId, { digest: revive.digest, runId: revive.runId, runIds: [...(ledger.runIds ?? []), ledger.runId], launchResult: undefined });
+			}
+			const requestId = claim(sessionId, body.text);
+			turn(daemon, sessionId, answer, editedPath, editTool);
+			settle(sessionId, requestId, "completed");
+		});
+	};
+}
+
 async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-web-contract-"));
 	roots.push(root);
@@ -161,12 +185,13 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 	const sessionFiles = new Map<string, string>();
 	const daemon: ScriptedDaemon = {
 		requests: [],
-		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY],
+		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY],
 		onOpen: () => {},
 		onPrompt: () => {},
 		promptDelayMs: 0,
 		openBeforeReply: false,
 		claims: [],
+		labels: [],
 		endpoint: { kind: "socket", socketPath },
 		disconnect: (id) => { for (const socket of sockets.get(id) ?? []) socket.destroy(); },
 		emitError: (id, message) => {
@@ -312,6 +337,7 @@ function factoryFor(daemon: ScriptedDaemon) {
 			if (failure) throw failure;
 			daemon.claims.push({ sessionId, state, requestsBefore: daemon.requests.length });
 		},
+		label: (sessionId, label) => { daemon.labels.push({ sessionId, label }); },
 	});
 	// A child whose call waits for its result: its first prompt carries the task.
 	return { ...factory, create: (input: ChildSessionLaunch) => factory.startAwaited(input, { report: {} }) };
@@ -378,8 +404,9 @@ function launchingExecutor(daemon: ScriptedDaemon, options: { agents?: ReturnTyp
 	return createSubagentExecutor({
 		pi: {
 			events: { emit() {}, on() { return () => {}; } }, getSessionName: () => "parent",
-			appendEntry: (customType: string, data: { sessionId: string; state: string }) => {
+			appendEntry: (customType: string, data: { sessionId: string; state: string; label: string }) => {
 				if (customType === "pi-web.subsession.claim") daemon.claims.push({ sessionId: data.sessionId, state: data.state, requestsBefore: daemon.requests.length });
+				if (customType === "pi-web.subsession.label") daemon.labels.push({ sessionId: data.sessionId, label: data.label });
 			},
 		} as never,
 		state: state as never, config: { maxSubagentDepth: 2, control: {}, intercomBridge: {}, ...options.config } as never,
@@ -1068,16 +1095,390 @@ describe("PI WEB adapter contract", () => {
 		}
 	});
 
-	it("refuses to recreate an accepted child with another launch, as its policy differs", async () => {
-		const daemon = await daemonForTest();
-		daemon.onOpen = readyOnOpen(daemon);
-		const input = launch(daemon);
-		const factory = factoryFor(daemon);
-		const child = await factory.create(input);
-		const accepted = daemon.requests.filter((entry) => entry.url === "/sessions").length;
-		await assert.rejects(factory.create(input), /restored a different policy/);
-		assert.equal(daemon.requests.filter((entry) => entry.url === "/sessions").length, accepted, "the existing file is opened by a status request, not accepted again");
-		publishWebCompanionState(child.sessionId, undefined);
+	describe("a launch in the session of an existing child resumes it", () => {
+		/** A child whose first launch finished and whose result reached the waiting call. */
+		const finishedChild = async (daemon: ScriptedDaemon) => {
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+			const input = launch(daemon);
+			const factory = factoryFor(daemon);
+			const child = await factory.create(input);
+			await child.prompt("Task: first");
+			child.awaited?.returned();
+			return { input, factory, sessionId: child.sessionId };
+		};
+		/** The second launch names another model and tool set, which the stored contract overrides. */
+		const resumedLaunch = (daemon: ScriptedDaemon, input: ChildSessionLaunch) => launch(daemon, { storage: input.storage, model: "faux/other", tools: ["read", "bash"], runtime: { ...input.runtime, runId: "run-2" } });
+		const statesOf = (daemon: ScriptedDaemon, sessionId: string) => daemon.claims.filter((entry) => entry.sessionId === sessionId).map((entry) => entry.state);
+		const promptsOf = (daemon: ScriptedDaemon, sessionId: string) => daemon.requests.filter((entry) => entry.url === `/sessions/${sessionId}/prompt`);
+
+		it("reopens the child, sends the task as an idle-only prompt with the new policy and names the new launch once the child took it", async () => {
+			const daemon = await daemonForTest();
+			const { input, factory, sessionId } = await finishedChild(daemon);
+			const ledger = readWebChildLedger(sessionId);
+			assert.ok(ledger);
+			const stored = verifyWebChildPolicy(findWebChildPolicyEntry(fs.readFileSync(ledger.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line)), ledger.digest));
+			assert.ok("policy" in stored);
+			const accepted = daemon.requests.filter((entry) => entry.url === "/sessions").length;
+			let revive: WebChildPolicy | undefined;
+			daemon.onPrompt = (id, body) => setImmediate(() => {
+				revive = webChildChannel(id).pending.find((request) => String(body.text).includes(request.text))?.revive;
+				const requestId = claim(id, body.text);
+				turn(daemon, id, "second answer");
+				settle(id, requestId, "completed");
+			});
+			const resumed = await factory.create(resumedLaunch(daemon, input));
+			assert.equal(daemon.requests.filter((entry) => entry.url === "/sessions").length, accepted, "the existing session is not accepted again");
+			assert.ok(daemon.requests.some((entry) => entry.url.startsWith(`/sessions/${sessionId}/status?`)), "the session is opened by a status request");
+			assert.equal(resumed.modelId, "faux/worker", "the stored contract decides the model");
+			assert.deepEqual(daemon.labels, [], "nothing is renamed before the child took the task");
+			await resumed.prompt("Task: second");
+			const prompt = promptsOf(daemon, sessionId).at(-1);
+			assert.equal(prompt?.body?.idleOnly, true);
+			assert.equal(prompt?.body?.streamingBehavior, undefined);
+			assert.ok(revive, "the request carries the policy of the new launch");
+			assert.equal(revive.runId, "run-2");
+			assert.deepEqual(revive.tools, ["read"]);
+			assert.equal(webChildContractDigest(revive), webChildContractDigest(stored.policy));
+			assert.equal(typeof revive.asyncReport?.launchRequestId, "string");
+			assert.notEqual(revive.asyncReport?.launchRequestId, stored.policy.asyncReport?.launchRequestId);
+			assert.deepEqual(daemon.labels, [{ sessionId, label: "worker, pi-subagents run run-2" }]);
+			assert.deepEqual(statesOf(daemon, sessionId), ["awaiting", "returned", "released", "awaiting"], "the claim of the earlier call is released before the new one");
+			assert.equal(readWebChildLedger(sessionId)?.digest, ledger.digest, "the companion, not the parent, moves the ledger to the new launch");
+			await resumed.dispose();
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("claims a resumed child only once it is open, right before its idle-only prompt, open or closed", async () => {
+			for (const open of [true, false]) {
+				const daemon = await daemonForTest();
+				const { input, factory, sessionId } = await finishedChild(daemon);
+				if (open) daemon.onOpen(sessionId, readWebChildLedger(sessionId)?.sessionFile);
+				else publishWebCompanionState(sessionId, undefined);
+				// While the child opens, a turn of the browser may run in it, which a Stop of the parent must leave alone.
+				let atStatus: string[] | undefined;
+				daemon.onStatus = () => { atStatus ??= statesOf(daemon, sessionId); };
+				daemon.onPrompt = (id, body) => setImmediate(() => {
+					const requestId = claim(id, body.text);
+					turn(daemon, id, "second answer");
+					settle(id, requestId, "completed");
+				});
+				const resumed = await factory.create(resumedLaunch(daemon, input));
+				await resumed.prompt("Task: second");
+				assert.deepEqual(atStatus, ["awaiting", "returned", "released"], `open ${open}: nothing claims the child while it opens`);
+				assert.deepEqual(statesOf(daemon, sessionId), ["awaiting", "returned", "released", "awaiting"], `open ${open}`);
+				const awaiting = daemon.claims.filter((entry) => entry.sessionId === sessionId).at(-1);
+				assert.equal(daemon.requests[awaiting?.requestsBefore ?? -1]?.url, `/sessions/${sessionId}/prompt`, `open ${open}: the claim comes right before the prompt`);
+				await resumed.dispose();
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
+
+		it("refuses a working child with the advice to steer and leaves it and its ledger alone, waiting or not", async () => {
+			for (const kind of ["awaited", "asynchronous"]) {
+				const daemon = await daemonForTest();
+				const { input, factory, sessionId } = await finishedChild(daemon);
+				const ready = readyOnOpen(daemon);
+				// Like the real companion, it lets a request that no claim won be cancelled, so the refused prompt fails the send.
+				daemon.onOpen = (id, file) => {
+					ready(id, file);
+					const handle = webChildChannel(id).companion;
+					if (handle) handle.cancelRequest = () => true;
+				};
+				daemon.onOpen(sessionId, readWebChildLedger(sessionId)?.sessionFile);
+				// The refused prompt reaches no companion.
+				daemon.onPrompt = () => {};
+				const ledger = readWebChildLedger(sessionId);
+				const prompts = promptsOf(daemon, sessionId).length;
+				daemon.promptStatus = 409;
+				const request = resumedLaunch(daemon, input);
+				await assert.rejects(async () => {
+					if (kind === "awaited") await (await factory.startAwaited(request, { report: {} })).prompt("Task: second");
+					else await factory.startAsync(request, { task: "Task: second", report: {} });
+				}, (error: Error) => /is running a turn; action='resume' only revives an idle child\. Send live input with subagent\(\{ action: "steer"/.test(error.message), kind);
+				assert.equal(promptsOf(daemon, sessionId).length, prompts + 1, `${kind}: one idle-only prompt was sent`);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.ok(!daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/stop` || entry.url === `/sessions/${sessionId}/abort`), `${kind}: the working child is neither stopped nor aborted`);
+				assert.deepEqual(readWebChildLedger(sessionId), ledger, `${kind}: the ledger still describes the earlier launch`);
+				assert.deepEqual(daemon.labels, [], `${kind}: a refused resume renames nothing`);
+				assert.deepEqual(statesOf(daemon, sessionId), kind === "awaited" ? ["awaiting", "returned", "released", "awaiting", "released"] : ["awaiting", "returned", "released"], kind);
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
+
+		it("leaves a child that refused the resume before taking it and its ledger alone, waiting or not", async () => {
+			for (const kind of ["awaited", "asynchronous"]) {
+				const daemon = await daemonForTest();
+				const { input, factory, sessionId } = await finishedChild(daemon);
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.onOpen(sessionId, readWebChildLedger(sessionId)?.sessionFile);
+				// Like the companion's reviveLaunch refusal: the sender alone learns of it, nothing claims the task.
+				daemon.onPrompt = (id, body) => setImmediate(() => {
+					const request = webChildChannel(id).pending.find((pending) => String(body.text).includes(pending.text));
+					publishWebChildEvent(id, { type: "pi_subagents_turn_settled", requestIds: [request?.id ?? ""], outcome: "failed", error: "the resumed launch does not carry the contract this child restored" });
+				});
+				const ledger = readWebChildLedger(sessionId);
+				const request = resumedLaunch(daemon, input);
+				await assert.rejects(async () => {
+					if (kind === "awaited") await (await factory.startAwaited(request, { report: {} })).prompt("Task: second");
+					else await factory.startAsync(request, { task: "Task: second", report: {} });
+				}, (error: Error) => /does not carry the contract this child restored/.test(error.message), kind);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.ok(!daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/stop` || entry.url === `/sessions/${sessionId}/abort`), `${kind}: the child is neither stopped nor aborted`);
+				assert.deepEqual(readWebChildLedger(sessionId), ledger, `${kind}: the ledger still describes the earlier launch`);
+				assert.deepEqual(daemon.labels, [], `${kind}: a refused resume renames nothing`);
+				assert.deepEqual(statesOf(daemon, sessionId), kind === "awaited" ? ["awaiting", "returned", "released", "awaiting", "released"] : ["awaiting", "returned", "released"], kind);
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
+
+		it("ends a resume by its run timeout while the closed child does not reopen, without stopping the child", async () => {
+			for (const kind of ["awaited", "asynchronous"]) {
+				const daemon = await daemonForTest();
+				const { input, factory, sessionId } = await finishedChild(daemon);
+				// The child is closed, and its reopen hangs: no companion confirms the contract.
+				publishWebCompanionState(sessionId, undefined);
+				daemon.onOpen = () => {};
+				const ledger = readWebChildLedger(sessionId);
+				const prompts = promptsOf(daemon, sessionId).length;
+				const request = resumedLaunch(daemon, input);
+				const report = { timeoutMs: 200, deadlineAt: Date.now() + 200 };
+				await assert.rejects(async () => {
+					if (kind === "awaited") await (await factory.startAwaited(request, { report })).prompt("Task: second");
+					else await factory.startAsync(request, { task: "Task: second", report });
+				}, (error: Error) => error.message === "Subagent timed out after 200ms.", kind);
+				assert.ok(daemon.requests.some((entry) => entry.url.startsWith(`/sessions/${sessionId}/status?`)), `${kind}: the closed child was being reopened`);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.equal(promptsOf(daemon, sessionId).length, prompts, `${kind}: the task never went out`);
+				assert.ok(!daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/stop` || entry.url === `/sessions/${sessionId}/abort`), `${kind}: the child is neither stopped nor aborted`);
+				assert.deepEqual(readWebChildLedger(sessionId), ledger, `${kind}: the ledger still describes the earlier launch`);
+				// The task never went out, so the child was never claimed for it; the result of the limit still goes to the call.
+				assert.deepEqual(statesOf(daemon, sessionId), kind === "awaited" ? ["awaiting", "returned", "released", "returned"] : ["awaiting", "returned", "released"], `${kind}: the limit returns its result to the waiting call`);
+			}
+		});
+
+		it("resumes a child by the tool and by a workflowScript step in its own session, by its session id or an earlier run id", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+			const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+			let sessionId = "";
+			await asDaemonProcess(daemon, async () => {
+				const executor = launchingExecutor(daemon);
+				const ctx = managementContext(daemon);
+				const first = await executor.execute("first", { agent: "worker", task: "first", async: false }, undefined, undefined, ctx);
+				assert.ok(!first.isError, resultText(first));
+				sessionId = daemon.claims[0]!.sessionId;
+				const firstRunId = readWebChildLedger(sessionId)?.runId;
+				assert.ok(firstRunId);
+
+				daemon.onPrompt = reviveOnPrompt(daemon, "second answer");
+				const resumed = await executor.execute("resume", { action: "resume", id: sessionId, message: "second", async: false }, undefined, undefined, ctx);
+				assert.ok(!resumed.isError, resultText(resumed));
+				assert.match(resultText(resumed), /second answer/);
+				const second = readWebChildLedger(sessionId);
+				assert.ok(second && second.runId !== firstRunId, "the resume is a new launch");
+				assert.deepEqual(second.runIds, [firstRunId]);
+
+				// A workflow step names the child by the run id of its first launch.
+				daemon.onPrompt = reviveOnPrompt(daemon, "third answer");
+				const scripted = await executor.execute("script", { workflowScript: `return runs.run("again", { resume: ${JSON.stringify(firstRunId)}, task: "third", output: false });`, async: false }, undefined, undefined, ctx);
+				assert.ok(!scripted.isError, resultText(scripted));
+				assert.match(resultText(scripted), /third answer/);
+				const third = readWebChildLedger(sessionId);
+				assert.ok(third && third.runId !== second.runId, "the step is a new launch too");
+				assert.deepEqual(third.runIds, [firstRunId, second.runId]);
+
+				assert.equal(daemon.requests.filter((entry) => entry.url === "/sessions").length, 1, "every launch went on in the one session of the child");
+				const prompts = promptsOf(daemon, sessionId);
+				assert.equal(prompts.length, 3);
+				assert.ok(String(prompts[1]?.body?.text).includes("second") && String(prompts[2]?.body?.text).includes("third"));
+				assert.deepEqual(prompts.map((entry) => entry.body?.idleOnly), [undefined, true, true]);
+				assert.deepEqual(daemon.labels, [{ sessionId, label: `worker, pi-subagents run ${second.runId}` }, { sessionId, label: `worker, pi-subagents run ${third.runId}` }]);
+			});
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("resumes a child under its stored contract whatever became of its agent file since", async () => {
+			const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+			for (const change of ["external runner", "read-only tools", "deleted"]) {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+				const agents = makeAgentConfigs(["worker"]);
+				let sessionId = "";
+				await asDaemonProcess(daemon, async () => {
+					const executor = launchingExecutor(daemon, { agents });
+					const ctx = managementContext(daemon);
+					const first = await executor.execute("first", { agent: "worker", task: "first", async: false }, undefined, undefined, ctx);
+					assert.ok(!first.isError, `${change}: ${resultText(first)}`);
+					sessionId = daemon.claims[0]!.sessionId;
+					const firstRunId = readWebChildLedger(sessionId)?.runId;
+					if (change === "external runner") agents[0] = { ...agents[0]!, runner: { type: "external-cli", command: process.execPath, args: ["-e", ""] } };
+					if (change === "read-only tools") agents[0] = { ...agents[0]!, tools: ["read"] };
+					if (change === "deleted") agents.length = 0;
+					daemon.onPrompt = reviveOnPrompt(daemon, "second answer", "src/app.ts");
+					// An implementation task: an agent file without mutation tools would refuse it.
+					const resumed = await executor.execute("resume", { action: "resume", id: sessionId, message: "implement the fix in src/app.ts", async: false }, undefined, undefined, ctx);
+					assert.ok(!resumed.isError, `${change}: ${resultText(resumed)}`);
+					assert.match(resultText(resumed), /second answer/, change);
+					const ledger = readWebChildLedger(sessionId);
+					assert.ok(ledger && ledger.runId !== firstRunId, `${change}: the resume is a new launch`);
+					assert.deepEqual(ledger.runIds, [firstRunId], change);
+				});
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
+
+		it("resumes a child under the completion guard of its stored launch whatever became of its agent file since", async () => {
+			const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+			const cases: { name: string; agent: Partial<ReturnType<typeof makeAgentConfigs>[number]>; change?: "guarded" | "deleted"; editTool?: string }[] = [
+				{ name: "guard off, file unchanged", agent: { completionGuard: false } },
+				{ name: "guard off, file guarded since", agent: { completionGuard: false }, change: "guarded" },
+				{ name: "guard off, file deleted", agent: { completionGuard: false }, change: "deleted" },
+				{ name: "own mutation tool, file unchanged", agent: { mutationTools: ["patch_file"] }, editTool: "patch_file" },
+				{ name: "own mutation tool, file changed since", agent: { mutationTools: ["patch_file"] }, change: "guarded", editTool: "patch_file" },
+				{ name: "own mutation tool, file deleted", agent: { mutationTools: ["patch_file"] }, change: "deleted", editTool: "patch_file" },
+			];
+			for (const { name, agent, change, editTool } of cases) {
+				const daemon = await daemonForTest();
+				daemon.onOpen = readyOnOpen(daemon);
+				daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+				const agents = [{ ...makeAgentConfigs(["worker"])[0]!, ...agent }];
+				let sessionId = "";
+				await asDaemonProcess(daemon, async () => {
+					const executor = launchingExecutor(daemon, { agents });
+					const ctx = managementContext(daemon);
+					const first = await executor.execute("first", { agent: "worker", task: "first", async: false }, undefined, undefined, ctx);
+					assert.ok(!first.isError, `${name}: ${resultText(first)}`);
+					sessionId = daemon.claims[0]!.sessionId;
+					if (change === "guarded") agents[0] = { ...agents[0]!, completionGuard: undefined, mutationTools: undefined };
+					if (change === "deleted") agents.length = 0;
+					// An implementation task: the default guard refuses a turn without an edit it counts.
+					daemon.onPrompt = reviveOnPrompt(daemon, "second answer", editTool ? "src/app.ts" : undefined, editTool);
+					const resumed = await executor.execute("resume", { action: "resume", id: sessionId, message: "implement the fix in src/app.ts", async: false }, undefined, undefined, ctx);
+					assert.ok(!resumed.isError, `${name}: ${resultText(resumed)}`);
+					assert.match(resultText(resumed), /second answer/, name);
+				});
+				publishWebCompanionState(sessionId, undefined);
+			}
+		});
+
+		it("resumes a child under the tool contract and acceptance role of its stored launch whatever became of its agent file since", async () => {
+			const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+			const cases: { name: string; agent: Partial<ReturnType<typeof makeAgentConfigs>[number]>; task: string; refused: boolean }[] = [
+				// Read-only tools: an implementation task is refused before it reaches the child.
+				{ name: "read-only tools", agent: { tools: ["read"] }, task: "implement the fix in src/app.ts", refused: true },
+				// A read-only role: the delivery wording of a writer task does not ask for edits.
+				{ name: "read-only role", agent: { tools: ["read"], acceptanceRole: "read-only" }, task: "address backlog item 12", refused: false },
+			];
+			for (const { name, agent, task, refused } of cases) {
+				for (const change of ["unchanged", "reset", "deleted"]) {
+					const daemon = await daemonForTest();
+					daemon.onOpen = readyOnOpen(daemon);
+					daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+					const agents = [{ ...makeAgentConfigs(["worker"])[0]!, ...agent }];
+					let sessionId = "";
+					await asDaemonProcess(daemon, async () => {
+						const executor = launchingExecutor(daemon, { agents });
+						const ctx = managementContext(daemon);
+						const first = await executor.execute("first", { agent: "worker", task: "first", async: false }, undefined, undefined, ctx);
+						assert.ok(!first.isError, `${name}, ${change}: ${resultText(first)}`);
+						sessionId = daemon.claims[0]!.sessionId;
+						if (change === "reset") agents[0] = makeAgentConfigs(["worker"])[0]!;
+						if (change === "deleted") agents.length = 0;
+						daemon.onPrompt = reviveOnPrompt(daemon, "second answer");
+						const resumed = await executor.execute("resume", { action: "resume", id: sessionId, message: task, async: false }, undefined, undefined, ctx);
+						if (refused) {
+							assert.ok(resumed.isError, `${name}, ${change}: ${resultText(resumed)}`);
+							assert.match(resultText(resumed), /no mutation-capable tools/, `${name}, ${change}`);
+							assert.equal(promptsOf(daemon, sessionId).length, 1, `${name}, ${change}: the refused task never reached the child`);
+						} else {
+							assert.ok(!resumed.isError, `${name}, ${change}: ${resultText(resumed)}`);
+							assert.match(resultText(resumed), /second answer/, `${name}, ${change}`);
+						}
+					});
+					publishWebCompanionState(sessionId, undefined);
+				}
+			}
+		});
+
+		it("charges a workflowScript step that resumes a child to the fan-out budget of the run once", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+			const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+			let sessionId = "";
+			await asDaemonProcess(daemon, async () => {
+				const executor = launchingExecutor(daemon);
+				const ctx = managementContext(daemon);
+				const first = await executor.execute("first", { agent: "worker", task: "first", async: false }, undefined, undefined, ctx);
+				assert.ok(!first.isError, resultText(first));
+				sessionId = daemon.claims[0]!.sessionId;
+				daemon.onPrompt = reviveOnPrompt(daemon, "second answer");
+				// A run of one spawn: the step is admitted once, and its launch does not count again.
+				const scripted = await executor.execute("script", { workflowScript: `return runs.run("again", { resume: ${JSON.stringify(sessionId)}, task: "second", output: false });`, maxSubagentSpawnsPerRun: 1, async: false }, undefined, undefined, ctx);
+				assert.doesNotMatch(resultText(scripted), /Run fan-out limit reached/);
+				assert.ok(!scripted.isError, resultText(scripted));
+				assert.match(resultText(scripted), /second answer/);
+			});
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("gives a resume the default tool timeout of the agent file, as a fresh launch", async () => {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+			const resultText = (result: { content: { type: string; text?: string }[] }) => result.content.map((item) => item.text ?? "").join("\n");
+			const agents = [{ ...makeAgentConfigs(["worker"])[0]!, defaultToolTimeoutMs: 4321 }];
+			let sessionId = "";
+			await asDaemonProcess(daemon, async () => {
+				const executor = launchingExecutor(daemon, { agents });
+				const ctx = managementContext(daemon);
+				const first = await executor.execute("first", { agent: "worker", task: "first", async: false }, undefined, undefined, ctx);
+				assert.ok(!first.isError, resultText(first));
+				sessionId = daemon.claims[0]!.sessionId;
+				let revived: WebChildPolicy | undefined;
+				const revive = reviveOnPrompt(daemon, "second answer");
+				daemon.onPrompt = (id, body) => {
+					revived = webChildChannel(id).pending.find((request) => request.text === body.text)?.revive;
+					revive(id, body);
+				};
+				const resumed = await executor.execute("resume", { action: "resume", id: sessionId, message: "second", async: false }, undefined, undefined, ctx);
+				assert.ok(!resumed.isError, resultText(resumed));
+				assert.ok(revived, "the request carries the policy of the new launch");
+				assert.equal(revived.asyncReport?.toolTimeoutMs, 4321);
+			});
+			publishWebCompanionState(sessionId, undefined);
+		});
+
+		it("snapshots the staged index for a resume whose stored acceptance keeps it", async () => {
+			const daemon = await daemonForTest();
+			assert.equal(spawnSync("git", ["init", "-q"], { cwd: daemon.root }).status, 0);
+			daemon.onOpen = readyOnOpen(daemon);
+			daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+			const input = launch(daemon);
+			const factory = factoryFor(daemon);
+			const child = await factory.startAwaited(input, { report: { acceptance: { level: "checked", preserveStagedIndex: true }, stagedIndexBaseline: "first-baseline" } });
+			await child.prompt("Task: first");
+			child.awaited?.returned();
+			const sessionId = child.sessionId;
+			let revive: WebChildPolicy | undefined;
+			daemon.onPrompt = (id, body) => setImmediate(() => {
+				revive = webChildChannel(id).pending.find((request) => String(body.text).includes(request.text))?.revive;
+				const requestId = claim(id, body.text);
+				turn(daemon, id, "second answer");
+				settle(id, requestId, "completed");
+			});
+			// The parent of a resume applies no acceptance of its own, so its report carries no baseline.
+			const resumed = await factory.startAwaited(launch(daemon, { storage: input.storage, runtime: { ...input.runtime, runId: "run-2" } }), { report: {} });
+			await resumed.prompt("Task: second");
+			assert.ok(revive, "the request carries the policy of the new launch");
+			assert.deepEqual(revive.asyncReport?.acceptance, { level: "checked", preserveStagedIndex: true });
+			assert.equal(revive.asyncReport?.stagedIndexBaseline, spawnSync("git", ["write-tree"], { cwd: daemon.root, encoding: "utf8" }).stdout.trim());
+			await resumed.dispose();
+			publishWebCompanionState(sessionId, undefined);
+		});
 	});
 
 	it("slash input refuses failed companions before sending, including failure on reopen", async () => {
@@ -1684,22 +2085,34 @@ describe("PI WEB adapter contract", () => {
 		const old = await daemonForTest();
 		old.capabilities = [];
 		const request = launch(old);
-		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p022 or later/);
+		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p023 or later/);
 		assert.ok(!fs.existsSync((request.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot accept it");
 
 		const unclaiming = await daemonForTest();
 		unclaiming.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
 		const claimless = launch(unclaiming);
-		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p022 or later/);
+		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p023 or later/);
 		assert.ok(!fs.existsSync((claimless.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot record claims");
 		assert.deepEqual(unclaiming.claims, [], "nothing is claimed either");
 
 		const historyless = await daemonForTest();
 		historyless.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
 		const mixed = launch(historyless);
-		await assert.rejects(factoryFor(historyless).create(mixed), /does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*1\.202609\.0-p022 or later/);
+		await assert.rejects(factoryFor(historyless).create(mixed), /does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*1\.202609\.0-p023 or later/);
 		assert.ok(!fs.existsSync((mixed.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot tell a child's own history");
 		assert.deepEqual(historyless.claims, [], "nothing is claimed either");
+
+		for (const [capabilities, reason] of [
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY], /cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*1\.202609\.0-p023 or later/],
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY], /cannot rename a tracked child \(subsessions\.label\).*1\.202609\.0-p023 or later/],
+		] as const) {
+			const older = await daemonForTest();
+			older.capabilities = [...capabilities];
+			const refused = launch(older);
+			await assert.rejects(factoryFor(older).create(refused), reason);
+			assert.ok(!fs.existsSync((refused.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon without the capability");
+			assert.deepEqual(older.claims, [], "nothing is claimed either");
+		}
 	});
 
 	it("keeps the file of a child PI WEB may have opened and removes it only after an explicit refusal", async () => {
@@ -1900,7 +2313,7 @@ describe("PI WEB adapter contract", () => {
 			await asDaemonProcess(daemon, async () => {
 				const result = await launchingExecutor(daemon).execute("old", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, forkingContext(daemon));
 				assert.equal(result.isError, true);
-				assert.match(resultText(result), /sessions\.create\.from-file\.history.*1\.202609\.0-p022 or later/);
+				assert.match(resultText(result), /sessions\.create\.from-file\.history.*1\.202609\.0-p023 or later/);
 			});
 			assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of a child");
 			assert.ok(!fs.existsSync(forksDirOf(daemon)), "the fork it prepared is removed");

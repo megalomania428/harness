@@ -271,7 +271,7 @@ function hasTool(pi: ExtensionAPI, name: string): boolean {
  * Register the child-side `contact_supervisor` tool. The host passes the
  * channel metadata in the child runtime config.
  */
-export function registerNativeSupervisorClient(pi: ExtensionAPI, metadata: ChildSupervisorMetadata | undefined): void {
+export function registerNativeSupervisorClient(pi: ExtensionAPI, metadata: ChildSupervisorMetadata | undefined, current: () => ChildSupervisorMetadata | undefined = () => metadata): void {
 	if (!metadata || hasTool(pi, "contact_supervisor")) return;
 	const tool: ToolDefinition<typeof ContactSupervisorParamsSchema, Record<string, unknown>> = {
 		name: "contact_supervisor",
@@ -279,7 +279,8 @@ export function registerNativeSupervisorClient(pi: ExtensionAPI, metadata: Child
 		description: "Contact the parent/supervisor session for a blocking decision, structured interview, or progress update.",
 		parameters: ContactSupervisorParamsSchema,
 		execute(id, params, signal) {
-			return sendSupervisorRequest(params as ContactSupervisorParams, metadata, signal, id);
+			// A resumed PI WEB child names the launch it works for at the time of the request.
+			return sendSupervisorRequest(params as ContactSupervisorParams, current() ?? metadata, signal, id);
 		},
 	};
 	pi.registerTool(tool);

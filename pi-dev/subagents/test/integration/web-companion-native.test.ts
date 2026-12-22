@@ -22,10 +22,12 @@ import { createDefaultChildSessionFactory, type ChildSessionEvent } from "../../
 import { isWebChildSession, registerWebChildCompanion } from "../../src/web/companion.ts";
 import {
 	allocateWebChildSessionFile,
+	createWebChildAsyncReport,
 	createWebChildPolicy,
 	prepareWebChildSessionFile,
 	readWebChildLedger,
 	recordWebChildTombstone,
+	reviveWebChildPolicy,
 	serializeChildRuntimeConfig,
 	webChildLedgerDir,
 	writeWebChildLedger,
@@ -511,6 +513,47 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 		} finally {
 			await unlisted.dispose();
 		}
+
+		await t.test("a resume request moves an idle child to the policy of its new launch", async () => {
+			const prepared = prepare("append");
+			const sessionId = prepared.allocation.sessionId;
+			const child = await open(prepared.allocation.sessionFile);
+			const launchRuntime = (runId: string) => ({ ...prepared.policy.runtime, config: { ...prepared.policy.runtime.config, runId } });
+			const revived = reviveWebChildPolicy(prepared.policy, { runId: "native-web-2", runtime: launchRuntime("native-web-2"), asyncReport: createWebChildAsyncReport({ launchRequestId: "resume-1" }) });
+			try {
+				const outcomes = settledRequests(sessionId);
+				addWebChildPendingRequest(sessionId, { id: "resume-1", text: webChildRequestText("resume-1", "Task: resumed"), revive: revived });
+				await child.prompt(webChildRequestText("resume-1", "Task: resumed"));
+				assert.equal(await outcomeOf(outcomes, "resume-1"), "completed");
+				const ledger = readWebChildLedger(sessionId);
+				assert.equal(ledger?.digest, revived.digest);
+				assert.equal(ledger?.runId, "native-web-2");
+				assert.deepEqual(ledger?.runIds, ["native-web"]);
+				assert.equal(ledger?.launchResult?.requestId, "resume-1");
+				assert.equal(webChildChannel(sessionId).companion?.runId, "native-web-2");
+				const entries = fs.readFileSync(prepared.allocation.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+				assert.equal(entries.filter((entry) => entry.customType === WEB_CHILD_POLICY_TYPE).at(-1)?.data?.digest, revived.digest);
+				assert.match(String(entries.filter((entry) => entry.customType === "pi-web.subsession.report").at(-1)?.data?.text), /^pi-subagents run native-web-2: web-worker completed/);
+				// Another contract is refused before anything is written, and the model never runs.
+				const changed = reviveWebChildPolicy({ ...revived, tools: ["read", "bash"] }, { runId: "native-web-3", runtime: launchRuntime("native-web-3"), asyncReport: createWebChildAsyncReport({ launchRequestId: "resume-2" }) });
+				addWebChildPendingRequest(sessionId, { id: "resume-2", text: webChildRequestText("resume-2", "Task: another contract"), revive: changed });
+				const calls = auditLines().length;
+				await child.prompt(webChildRequestText("resume-2", "Task: another contract"));
+				assert.equal(await outcomeOf(outcomes, "resume-2"), "failed");
+				assert.equal(auditLines().length, calls, "the refused request never reaches the model");
+				assert.equal(readWebChildLedger(sessionId)?.digest, revived.digest);
+			} finally {
+				await child.dispose();
+			}
+			// A reopen restores the policy the ledger names, the one of the new launch.
+			const reopened = await open(prepared.allocation.sessionFile);
+			try {
+				assert.equal(webChildChannel(sessionId).companion?.state.kind, "ready");
+				assert.equal(webChildChannel(sessionId).companion?.runId, "native-web-2");
+			} finally {
+				await reopened.dispose();
+			}
+		});
 
 		// A tampered policy, a missing ledger or a missing required tool locks the
 		// session: input is handled, the model never runs.
