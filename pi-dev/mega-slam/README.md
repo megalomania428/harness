@@ -2,7 +2,7 @@
 
 <!-- cspell:ignore wtr4sdd FFFD comsplit -->
 
-`@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill; the Pi extension comes later.
+`@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill and the role templates of the skill variants `03`–`06`; the Pi extension comes later.
 
 ## Library
 
@@ -30,6 +30,15 @@ Files the functions write appear only complete: the content goes to a hidden `.m
   - `commitProject` takes paths literally, where the script lets git read `*`, `?` and `[` in them as patterns.
 
 Errors are `ToolkitError` subclasses with the distinction of the exit codes of the scripts: `InvalidArgumentError` for code 2, `DirtyWorkTreeError` for code 3 and `StepFailedError` for any other failure.
+
+## Role templates
+
+`src/templates/` holds the assignments of the roles in Russian, the language of the skill they come from, and `src/templates.ts` assembles them.
+
+- An assignment is `<stage>/<role>-<task>.md`. Each stage directory belongs to the task of its stage – `setup` to 30, `inspection` to 40, `spec-review` to 50, `execution` to 60, `watch` to 70 – and `common/` to the run core of task 30.
+- `{{name}}` is a field filled from the run data. A line holding only `{{> common/<name>}}`, spaces and line endings aside, inserts a common part; `{{> variant/<name>}}` and `{{> common/variant/<name>}}` insert the part of the architect type from `variants/<variant>/` of the stage or of `common/`, named `<role>-<slot>.md` in a stage, and a variant without its own part takes the part of its parent in `VARIANTS`. Inserted files lose their title line, and every file loses its full-line HTML comments.
+- `buildAssignment` refuses missing, blank and unused data and fills `answer_schema`, where the template has it, with the JSON Schema of the answer from `<stage>/answers.ts`; `root` builds from another tree of templates. The common part `common/answer.md` asks the agent for the answer as the last `json` block of its reply; task 30 may replace that part, with or without the field. `assignmentFields` lists the data an assignment needs, `listAssignments` all assignments with their roles and answer schemas.
+- `templates/trace.json` traces every rule of `SKILL.md` and `references/*.md` of the skill variants `03`–`06` at a commit of `update-graves`. It records the number of source files and lines and a SHA256 digest of the rule segments, the line ranges of every source file, and for every rule its text, its SHA256 and where it goes: templates, a task 30–90 whose code takes it over, or the reason it is dropped. The segments follow the sources at that commit; the tests check the ranges, totals and digest, and that every template target is part of some assignment.
 
 ## Build, tests and linters
 

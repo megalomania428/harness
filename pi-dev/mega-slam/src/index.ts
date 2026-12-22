@@ -6,6 +6,7 @@ import * as reviewBundle from './review-bundle.ts'
 import * as runDir from './run-dir.ts'
 import * as snapshot from './snapshot.ts'
 import * as specFiles from './spec-files.ts'
+import * as templates from './templates.ts'
 import * as worktree from './worktree.ts'
 export type { CommitRunDirOptions } from './commit.ts'
 export {
@@ -16,6 +17,10 @@ export type { PrecedentMatch, PrecedentOptions, PrecedentRun } from './precedent
 export type { ReviewBundleOptions } from './review-bundle.ts'
 export { DEFAULT_SPECS_REPO } from './run-dir.ts'
 export type { RunDirOptions } from './run-dir.ts'
+export { ANSWER_FIELD, ROLES, STAGES, VARIANTS, listAssignments } from './templates.ts'
+export type {
+  Assignment, AssignmentRef, AssignmentRequest, JsonSchema, Role, Stage, Variant
+} from './templates.ts'
 export { DEFAULT_WORKTREE_ROOT } from './worktree.ts'
 export type { Worktree, WorktreeOptions } from './worktree.ts'
 export const commitProject = guarded(commit.commitProject)
@@ -29,3 +34,5 @@ export const baseHashes = guarded(specFiles.baseHashes)
 export const writeReplaceDiff = guarded(specFiles.writeReplaceDiff)
 export const writeChanges = guarded(specFiles.writeChanges)
 export const createWorktree = guarded(worktree.createWorktree)
+export const assignmentFields = guarded(templates.assignmentFields)
+export const buildAssignment = guarded(templates.buildAssignment)
