@@ -1,0 +1,37 @@
+{
+  "name": "@raven428/mega-slam",
+  "version": "0.1.0",
+  "description": "Run regulation of the mega-slam refinement pipeline for Pi",
+  "keywords": [
+    "pi-package"
+  ],
+  "type": "module",
+  "exports": "./src/index.ts",
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/megalomania428/harness.git",
+    "directory": "pi-dev/mega-slam"
+  },
+  "pi": {
+    "extensions": []
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"test/*.test.ts\"",
+    "lint": "ts-standard"
+  },
+  "dependencies": {
+    "diff": "9.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "ts-standard": "12.0.2",
+    "typescript": "5.9.3"
+  }
+}

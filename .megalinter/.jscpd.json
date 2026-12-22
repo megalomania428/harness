@@ -1,0 +1,5 @@
+{
+  "threshold": 0,
+  "reporters": ["html", "markdown"],
+  "ignore": ["**/*.test.ts", ".megalinter/**", "AGENTS.md"]
+}
