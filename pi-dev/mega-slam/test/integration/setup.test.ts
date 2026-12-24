@@ -135,8 +135,10 @@ void test('a run is set up with a moderator corrected in its own session', async
     const statePath = join(runDir, 'state.json')
     await waitFor('the setup of the run', async () => {
       if (!existsSync(statePath)) return undefined
-      const current = JSON.parse(await readFile(statePath, 'utf8')) as { phase: string }
-      return current.phase === 'waiting' ? true : undefined
+      const current = JSON.parse(await readFile(statePath, 'utf8')) as {
+        stage?: { id: string }
+      }
+      return current.stage?.id === 'inspection' ? true : undefined
     })
     const state = JSON.parse(await readFile(statePath, 'utf8')) as SavedState
     assert.deepEqual(state.setup, SETUP)
@@ -150,7 +152,12 @@ void test('a run is set up with a moderator corrected in its own session', async
     const calls = await lines(audit)
     assert.equal(calls.filter((call) => call.agent !== true).length, 0,
       'every call of the stub provider came from an agent')
-    const moderator = calls.filter((call) => call.agent === true)
+    // Every agent call before the first assignment of the architect of stage 1 is a
+    // turn of the moderator.
+    const agents = calls.filter((call) => call.agent === true)
+    const architect = agents.findIndex((call) =>
+      String(call.lastUser).includes('# Архитектор:'))
+    const moderator = architect === -1 ? agents : agents.slice(0, architect)
     assert.equal(moderator.length, 2)
     assert.ok(Number(moderator[1].users) >= 2, 'the correction reached the same session')
     const info = await terminal.command({ type: 'get_state' })
