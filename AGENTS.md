@@ -81,15 +81,15 @@ The subshell stops at the first failed command, so the check passes only when it
 
 ## Package `mega-slam`: layout and file ownership
 
-The stages of the regulation are developed by parallel runs, the tasks 40–80 of the `mega-slam` plans. Each run changes only its own files and only adds to the shared ones.
+The stages of the regulation are developed by parallel runs, the tasks 040–210 of the `mega-slam` plans `20261224-*`. Each run changes only its own files and only adds to the shared ones.
 
 ### Owners
 
 - Task 10, the run library: `src/index.ts`, `errors.ts`, `git.ts`, `lock.ts`, `paths.ts`, `run-dir.ts`, `worktree.ts`, `snapshot.ts`, `review-bundle.ts`, `spec-files.ts`, `precedents.ts`, `commit.ts`.
 - Task 20, the role templates: `src/templates.ts` and `src/templates/`, except the directories of the tasks below.
 - Task 30, the core: `src/extension.ts`, `src/core/`, `src/stages/setup/`, `src/templates/common/`, `src/templates/setup/`, `test/run-builder.ts`, `test/integration/` and `scripts/integration.sh`.
-- A stage owns `src/stages/<stage>/`, `test/stages-<stage>*.test.ts` and `src/templates/<stage>/` with `answers.ts`: `inspection` is task 40, `spec-review` 50, `execution` 60.
-- Task 70 owns `src/watch/` and `src/templates/watch/`, task 80 `src/coordinator/`.
+- A stage owns `src/stages/<stage>/`, `test/stages-<stage>*.test.ts` and `src/templates/<stage>/` with `answers.ts`: `inspection` is tasks 040–050, `spec-review` 060–100, `execution` 110–150.
+- Tasks 160–170 own `src/watch/` and `src/templates/watch/`, tasks 180–210 `src/coordinator/`.
 
 ### Rules of the stages
 
@@ -100,7 +100,8 @@ The stages of the regulation are developed by parallel runs, the tasks 40–80 o
   - Other side effects of a handler must bear a repeat after a restart.
   - `test/run-builder.ts` builds a run at any point for the tests of a stage: a ready spec with its SHA256, an approved spec, a working agent.
 - Shared files only take additions: the stage line of `src/stages/registry.ts`, sections of `README.md` and of this file, `words` of `.megalinter/.cspell.json`. A conflict keeps both additions.
-- A stage asks the user instead of changing `src/core/`, `src/templates/common/` with the spec form inserts of `common/variants/`, or the dependencies in `package.json`.
+- A task may add a hook, a subcommand or a state field to `src/core/` and `src/extension.ts` without changing their behavior; conflicting additions keep both.
+- A task asks the user instead of changing the behavior of the core, `src/templates/common/` with the spec form inserts of `common/variants/`, or the dependencies in `package.json`.
 - A stage changes `trace.json` only in the rules whose targets lie in its directory.
 
 ## Code style
