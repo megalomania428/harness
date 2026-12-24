@@ -6,10 +6,11 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { RpcError } from '../src/core/rpc.ts'
-import { MESSAGES, type RunController } from '../src/core/run.ts'
+import { MESSAGES, type RunController, type Watcher } from '../src/core/run.ts'
 import type { Stage, StageRegistry } from '../src/core/stage.ts'
 import { loadState, saveState, statePath, type RunState } from '../src/core/state.ts'
 import { setupStage } from '../src/stages/setup/index.ts'
+import { idleWatch } from '../src/watch/index.ts'
 import { withEnv } from './helpers.ts'
 import { buildRun, json, validSetup, WORKER, type BuiltRun } from './run-builder.ts'
 // Lets the queue of the controller and the forms outside it run to rest.
@@ -2250,5 +2251,451 @@ void test('the architect revives a stopped agent in its own session', async () =
   assert.equal(call?.id, 'session-seed-1')
   assert.equal(controller.snapshot.agents[AGENT].retired, undefined)
   assert.equal(controller.snapshot.paused, undefined)
+  controller.close()
+})
+// A stub run whose scout a watcher meant to interrupt before the restart.
+async function watchedRun (status: string, fail?: Error): Promise<StubRun> {
+  const run = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const pending = run.built.state.agents[AGENT].pending
+  assert.ok(pending !== undefined)
+  pending.watchFor = 'seed-1'
+  run.built.subagents.setStatus(status)
+  run.built.subagents.failNext = fail
+  await run.controller.reconcile()
+  await settle(run.controller)
+  return run
+}
+void test('a watcher interrupt saved before a restart goes out again', async () => {
+  const { built, controller } = await watchedRun('Run seed-1\nState: running')
+  const interrupts = built.subagents.calls.filter((call) => call.method === 'interrupt')
+  assert.deepEqual(interrupts.map((call) => call.id), ['session-seed-1'])
+  assert.equal(controller.snapshot.agents[AGENT].pending?.watchFor, 'seed-1')
+  built.subagents.complete('seed-1', '', PAUSED)
+  await settle(controller)
+  assert.equal(controller.snapshot.paused, undefined)
+  assert.equal(built.subagents.calls.at(-1)?.text, MESSAGES.resumed)
+  controller.close()
+})
+void test('a failed repeat of a watcher interrupt drops the intent', async () => {
+  const { built, controller } = await watchedRun('Run seed-1\nState: running',
+    new RpcError('failed', 'no such run'))
+  assert.equal(controller.snapshot.agents[AGENT].pending?.watchFor, undefined)
+  built.subagents.complete('seed-1', '', PAUSED)
+  await settle(controller)
+  assert.ok((controller.snapshot.paused?.reason ?? '').includes('Stop'))
+  controller.close()
+})
+void test('a watcher interrupt found on a restart resumes the turn', async () => {
+  const { built, controller } = await watchedRun('Run seed-1\nState: paused')
+  assert.equal(controller.snapshot.paused, undefined)
+  assert.equal(built.subagents.calls.at(-1)?.method, 'resume')
+  assert.equal(built.subagents.calls.at(-1)?.text, MESSAGES.resumed)
+  const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+  assert.ok(ledger.includes('ход прерван надзором'))
+  controller.close()
+})
+void test('a new launch drops the intent of a watcher', async () => {
+  const { built, controller } = await watchedRun('session idle')
+  assert.equal(built.subagents.calls.at(-1)?.text, MESSAGES.repeat)
+  const pending = controller.snapshot.agents[AGENT].pending
+  assert.equal(pending?.runId, built.subagents.lastRun())
+  assert.equal(pending?.watchFor, undefined)
+  controller.close()
+})
+void test('a watcher tick waiting for its RPC skips the next tick', async () => {
+  let ticks = 0
+  let open = (): void => undefined
+  const gate = new Promise<void>((resolve) => { open = resolve })
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} }, setup: validSetup(), worktree: true
+  })
+  const controller = built.controller(STAGES, {
+    watchers: [{ periodMs: 5, tick: async () => { ticks++; await gate } }]
+  })
+  controller.start()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(ticks, 1)
+  open()
+  // A skipped tick is not queued: none runs before the next timer.
+  await controller.idle()
+  assert.equal(ticks, 1)
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.ok(ticks > 1)
+  controller.close()
+})
+void test('a pause tells the watchers once it is saved', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} }, setup: validSetup(), worktree: true
+  })
+  const seen: string[] = []
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 3_600_000,
+      tick: async () => undefined,
+      paused: async (host) => {
+        const saved = await loadState(built.runDir)
+        seen.push(`${host.state.paused?.reason ?? ''}/${saved.paused?.reason ?? ''}`)
+      }
+    }]
+  })
+  controller.start()
+  await controller.pause('test')
+  assert.deepEqual(seen, ['test/test'])
+  controller.close()
+})
+void test('continue tells the watchers of the pause before it lifts it', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    paused: 'test'
+  })
+  const seen: string[] = []
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 3_600_000,
+      tick: async () => undefined,
+      paused: async (host) => { seen.push(host.state.paused?.reason ?? '') }
+    }]
+  })
+  controller.start()
+  await controller.resume()
+  await settle(controller)
+  assert.deepEqual(seen, ['test'])
+  assert.equal(controller.snapshot.paused, undefined)
+  controller.close()
+})
+void test('continue keeps the pause when the watcher fails to end it', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    paused: 'test'
+  })
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 3_600_000,
+      tick: async () => undefined,
+      paused: async () => { throw new Error('диск') }
+    }]
+  })
+  controller.start()
+  await controller.resume()
+  await settle(controller)
+  assert.notEqual(controller.snapshot.paused, undefined)
+  assert.ok(built.ui.notices.some((text) => text.includes('пауза осталась')))
+  controller.close()
+})
+void test('a launch counts from the moment its message goes out', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  let clock = Date.parse('2099-01-01T00:00:00.000Z')
+  const resume = built.subagents.resume
+  built.subagents.resume = async (id, message) => {
+    clock += 5_000
+    return await resume(id, message)
+  }
+  built.subagents.setStatus('session idle')
+  const controller = built.controller(STAGES, { now: () => new Date(clock) })
+  controller.start()
+  await controller.reconcile()
+  await settle(controller)
+  assert.equal(built.subagents.calls.at(-1)?.text, MESSAGES.repeat)
+  assert.equal(controller.snapshot.agents[AGENT].pending?.launchedAt,
+    '2099-01-01T00:00:00.000Z')
+  controller.close()
+})
+void test('a lost completion of a watcher interrupt is found by the poll', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  let taken = false
+  const controller = built.controller(STAGES, {
+    pollMs: 5,
+    watchers: [{
+      periodMs: 5,
+      tick: async (host) => { if (!taken) taken = await host.interrupt(AGENT) }
+    }]
+  })
+  built.subagents.setStatus('Run seed-1\nState: paused')
+  controller.start()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await settle(controller)
+  assert.equal(controller.snapshot.paused, undefined)
+  assert.equal(built.subagents.calls.at(-1)?.text, MESSAGES.resumed)
+  controller.close()
+})
+void test('a running turn a watcher interrupted is not interrupted again', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  let taken = false
+  const controller = built.controller(STAGES, {
+    pollMs: 5,
+    watchers: [{
+      periodMs: 5,
+      tick: async (host) => { if (!taken) taken = await host.interrupt(AGENT) }
+    }]
+  })
+  built.subagents.setStatus('Run seed-1\nState: running')
+  controller.start()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await settle(controller)
+  const interrupts = built.subagents.calls.filter((call) => call.method === 'interrupt')
+  assert.equal(interrupts.length, 1)
+  assert.equal(controller.snapshot.agents[AGENT].pending?.watchFor, 'seed-1')
+  built.subagents.setStatus('Run seed-1\nState: paused')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await settle(controller)
+  assert.equal(controller.snapshot.paused, undefined)
+  assert.equal(built.subagents.calls.at(-1)?.text, MESSAGES.resumed)
+  controller.close()
+})
+void test('a watcher interrupt that outlives its controller writes nothing', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  let open = (): void => undefined
+  const gate = new Promise<void>((resolve) => { open = resolve })
+  const interrupt = built.subagents.interrupt
+  built.subagents.interrupt = async (id) => {
+    await gate
+    await interrupt(id)
+  }
+  let started = false
+  let result: boolean | undefined
+  let ended = (): void => undefined
+  const done = new Promise<void>((resolve) => { ended = resolve })
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 5,
+      tick: async (host) => {
+        if (started) return
+        started = true
+        result = await host.interrupt(AGENT)
+        ended()
+      }
+    }]
+  })
+  controller.start()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  controller.close()
+  built.subagents.failNext = new RpcError('failed', 'no such run')
+  open()
+  await done
+  assert.equal(result, false)
+  const saved = await loadState(built.runDir)
+  assert.equal(saved.agents[AGENT].pending?.watchFor, 'seed-1')
+  const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+  assert.ok(!ledger.includes('interrupt не удался'))
+})
+// A watcher run that calls host.interrupt once; the controller closes when the ledger
+// gets a line with the given text.
+async function closingInterrupt (
+  closeOn: string, fail?: Error
+): Promise<{ built: BuiltRun, result: boolean | undefined }> {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  let started = false
+  let result: boolean | undefined
+  let ended = (): void => undefined
+  const done = new Promise<void>((resolve) => { ended = resolve })
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 5,
+      tick: async (host) => {
+        if (started) return
+        started = true
+        result = await host.interrupt(AGENT)
+        ended()
+      }
+    }]
+  })
+  const ledger = controller.ledger as { event: (text: string) => Promise<void> }
+  const event = ledger.event
+  ledger.event = async (text) => {
+    if (text.includes(closeOn)) controller.close()
+    await event(text)
+  }
+  built.subagents.failNext = fail
+  controller.start()
+  await done
+  return { built, result }
+}
+void test('a watcher interrupt sends nothing once its controller closes', async () => {
+  const { built, result } = await closingInterrupt('надзор прерывает ход')
+  assert.equal(result, false)
+  const interrupts = built.subagents.calls.filter((call) => call.method === 'interrupt')
+  assert.equal(interrupts.length, 0)
+})
+void test('a failed watcher interrupt saves nothing once its controller closes',
+  async () => {
+    const { built, result } = await closingInterrupt('interrupt не удался',
+      new RpcError('failed', 'no such run'))
+    assert.equal(result, false)
+    const saved = await loadState(built.runDir)
+    assert.equal(saved.agents[AGENT].pending?.watchFor, 'seed-1')
+  })
+void test('a watcher interrupt repeated on a restart is not repeated again', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const pending = built.state.agents[AGENT].pending
+  assert.ok(pending !== undefined)
+  pending.watchFor = 'seed-1'
+  built.subagents.setStatus('Run seed-1\nState: running')
+  const controller = built.controller(STAGES, { pollMs: 5 })
+  controller.start()
+  await controller.reconcile()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await settle(controller)
+  const interrupts = built.subagents.calls.filter((call) => call.method === 'interrupt')
+  assert.equal(interrupts.length, 1)
+  assert.equal(controller.snapshot.agents[AGENT].pending?.watchFor, 'seed-1')
+  controller.close()
+})
+void test('a dropped request a watcher interrupted is no Stop of the human', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const record = built.state.agents[AGENT]
+  const pending = record.pending
+  assert.ok(pending !== undefined)
+  pending.watchFor = 'seed-1'
+  record.intent = 'drop'
+  built.subagents.complete('seed-1', '', PAUSED)
+  await settle(controller)
+  assert.equal(controller.snapshot.paused, undefined)
+  assert.equal(controller.snapshot.agents[AGENT].pending, undefined)
+  controller.close()
+})
+void test('a watcher tick that outlives its controller writes nothing', async () => {
+  let open = (): void => undefined
+  const gate = new Promise<void>((resolve) => { open = resolve })
+  let ended = (): void => undefined
+  const done = new Promise<void>((resolve) => { ended = resolve })
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} }, setup: validSetup(), worktree: true
+  })
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 5,
+      tick: async (host) => {
+        await gate
+        host.state.watch = { episodes: {}, pausedAt: '2099-01-01T00:00:00.000Z' }
+        await host.ledger.event('надзор: поздний тик')
+        await host.save()
+        ended()
+      }
+    }]
+  })
+  controller.start()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  controller.close()
+  open()
+  await done
+  assert.equal((await loadState(built.runDir)).watch, undefined)
+  const path = join(built.runDir, 'ledger.md')
+  const ledger = existsSync(path) ? await readFile(path, 'utf8') : ''
+  assert.ok(!ledger.includes('поздний тик'))
+})
+void test('an agent a watcher took over stays with it after a restart', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const taken: string[] = []
+  const watchers: Watcher[] = [{
+    periodMs: 3_600_000,
+    tick: async () => undefined,
+    interrupted: async (_host, key) => { taken.push(key); return true }
+  }]
+  const pending = built.state.agents[AGENT].pending
+  assert.ok(pending !== undefined)
+  pending.watchFor = 'seed-1'
+  const first = built.controller(STAGES, { watchers })
+  first.start()
+  built.subagents.complete('seed-1', '', PAUSED)
+  await settle(first)
+  first.close()
+  built.subagents.setStatus('Run seed-1\nState: paused')
+  const second = built.controller(STAGES, { watchers })
+  second.start()
+  await second.reconcile()
+  await settle(second)
+  assert.deepEqual(taken, [AGENT, AGENT])
+  assert.equal(second.snapshot.paused, undefined)
+  second.close()
+})
+void test('continue saves the time of the pause the watch saw', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    paused: 'test'
+  })
+  const controller = built.controller(STAGES, { watchers: [idleWatch()] })
+  controller.start()
+  await controller.resume()
+  await settle(controller)
+  const saved = await loadState(built.runDir)
+  assert.equal(saved.paused, undefined)
+  assert.notEqual(saved.watch?.pausedAt, undefined)
+  controller.close()
+})
+void test('a pause a stop sets tells the watchers too', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    paused: 'test',
+    agents: [{ role: 'executor', model: WORKER, running: RUNNING }]
+  })
+  const executor = `executor/${WORKER}`
+  const record = built.state.agents[executor]
+  record.sessionKey = undefined
+  if (record.pending !== undefined) {
+    record.pending.runId = undefined
+    record.pending.stale = true
+    record.pending.unknownLaunch = true
+  }
+  built.state.outbox = [{ kind: 'retire', agentKey: executor }]
+  const seen: string[] = []
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 3_600_000,
+      tick: async () => undefined,
+      paused: async (host) => { seen.push(host.state.paused?.reason ?? '') }
+    }]
+  })
+  controller.start()
+  await controller.resume()
+  await settle(controller)
+  assert.equal(seen[0], 'test')
+  assert.ok((seen.at(-1) ?? '').includes('мог начаться'))
   controller.close()
 })
