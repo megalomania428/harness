@@ -103,6 +103,7 @@ The stages of the regulation are developed by parallel runs, the tasks 040–210
 - A task may add a hook, a subcommand or a state field to `src/core/` and `src/extension.ts` without changing their behavior; conflicting additions keep both.
 - A task asks the user instead of changing the behavior of the core, `src/templates/common/` with the spec form inserts of `common/variants/`, or the dependencies in `package.json`.
 - A stage changes `trace.json` only in the rules whose targets lie in its directory.
+- `inspection` hands `inspect`, `precedents` and `consult` of its architect to `RESEARCH` of `src/stages/inspection/research.ts`; task 050 and the end-to-end task add their handlers there.
 
 ## Code style
 

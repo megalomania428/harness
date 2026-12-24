@@ -75,6 +75,17 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - `state.json` is rewritten atomically after every change. A reopened session waits for a working agent, asks an idle one to repeat its last answer and pauses when it cannot tell whether a launch happened.
 - The terminal controls an agent by its latest run, pi-web by its child session. A turn stopped while the regulation was closed pauses the run; a terminal resume of unknown outcome goes to the human.
 
+### Inspection
+
+- `src/stages/inspection/` leads the architect of stage 1 by `architect-start` and `architect-next` turns until a spec; the exit carries the path and SHA256 of `spec-v01.md` and the count of rounds without questions.
+- The architect writes a question round to `ask-<NN>.md`; the stage checks it and asks by the form of the regulation, which writes `questions-<NN>.md` and the answers to `decisions.md`.
+- Questions asked with a research action go in parallel with it. A new turn starts once the action is done or, while the architect waits for answers, once they come; events meanwhile go with that turn.
+- A spec or new questions given while events wait do not hold them: the spec is sent back with them, the questions go with a turn at once.
+- A spec does not end the stage while a question round is open: the stage waits for the answers and sends the architect back with them.
+- The stage checks the spec file against its SHA256; after three refused answers returned in a row the next one goes to the human by a form.
+- Three research rounds without questions in a row mark the human away; questions, answers, amendments and forms of the stage reset the count.
+- `inspect`, `precedents` and `consult` go to the handlers of `RESEARCH` in `src/stages/inspection/research.ts`; without one a form offers a retry after an update or to tell the architect to go on without it.
+
 ### Execution
 
 - The stage `execution` takes `{ path, sha256 }` of the approved `spec-v<NN>.md` from `spec-review`. While the SHA256 of the file differs, it does not start, and the run waits for `/mega-slam continue`.
