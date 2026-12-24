@@ -11,6 +11,7 @@ import { detectPiWebDaemon, type PiWebDaemon } from "./daemon.ts";
 import { createWebChildSessionFactory, type WebChildRecord, type WebChildSessionFactory } from "./child-session-factory.ts";
 import { allocateWebChildSessionFile, hasWebChildLedger, listWebChildLedgers, parseWebChildSessionFile, readWebChildLedger, readWebSessionHeader, recordWebChildTombstone, type WebChildLedger } from "./policy.ts";
 import { releaseWebChildChannel, webChildChannel } from "./registry.ts";
+import { openWebPeerSession, type OpenedPeerSession } from "./peer-open.ts";
 import { createCallerOwnedWebCompletions, deliveredCallerCompletions, addCallerOwnedRun, endCallerOwnedLaunch, forgetCallerOwnedRun, type CallerOwnedWebCompletions } from "./caller-completions.ts";
 
 interface WebHostState {
@@ -101,6 +102,21 @@ export function appendParentEntry(pi: Pick<ExtensionAPI, "appendEntry">, session
 		}
 		throw error;
 	}
+}
+
+/** A top-level PI WEB session in `cwd` naming this one as its opener; undefined outside PI WEB. */
+export async function openWebPeerSessionFor(ctx: Pick<ExtensionContext, "sessionManager">, cwd: string, message: string): Promise<OpenedPeerSession | undefined> {
+	const daemon = piWebDaemonForLaunch();
+	if (!daemon) return undefined;
+	const sessionFile = ctx.sessionManager.getSessionFile();
+	const sessionId = ctx.sessionManager.getSessionId();
+	if (!sessionFile || !sessionId) throw new Error("Opening a peer session needs a session with a session file to name as its opener.");
+	return openWebPeerSession({
+		daemon,
+		cwd,
+		message,
+		opener: { sessionId, sessionFile, persist: () => { persistParentSession(ctx.sessionManager, sessionFile); } },
+	});
 }
 
 /** The adapter factory of the parent session in `ctx`, or undefined outside PI WEB. */

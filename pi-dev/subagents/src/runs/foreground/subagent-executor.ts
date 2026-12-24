@@ -67,7 +67,8 @@ import { claimRunFanoutBatch, claimRunFanoutBatchWithCommit, createRunFanoutBudg
 import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
 import { hasWebChildCompanionForRun } from "../../web/registry.ts";
 import { readCallerOwnedRuns } from "../../web/caller-completions.ts";
-import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
+import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, openWebPeerSessionFor, piWebDaemonForLaunch, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
+import { isWebChildSession } from "../../web/companion.ts";
 import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatus, webChildTurns } from "../../web/slash.ts";
 import { listWebChildLedgers, matchWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
 import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
@@ -217,7 +218,7 @@ import {
 } from "../../shared/types.ts";
 import { deriveChildSessionName } from "../../shared/child-session-name.ts";
 
-const MUTATING_MANAGEMENT_ACTIONS = new Set(["create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "worktree.discard", "worktree.cleanup", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
+const MUTATING_MANAGEMENT_ACTIONS = new Set(["create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "peer.open", "worktree.discard", "worktree.cleanup", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
 const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
 
 function resolveSteerDeliveryMode(mode: SubagentParamsLike["mode"]): SteerDeliveryMode | undefined {
@@ -553,6 +554,76 @@ interface ExecutionContextData {
 
 function resolveRequestedCwd(runtimeCwd: string, requestedCwd: string | undefined): string {
 	return requestedCwd ? path.resolve(runtimeCwd, requestedCwd) : runtimeCwd;
+}
+
+/**
+ * A child PI WEB tracks, `spawn_subsession` included: its own spawn marker while its header names a parent.
+ * A fork keeps the marker of another id, a detached child loses `parentSession`, a failed read is no sign.
+ */
+function isWebTrackedChild(ctx: ExtensionContext): boolean {
+	try {
+		if (!ctx.sessionManager.getHeader()?.parentSession) return false;
+		const sessionId = ctx.sessionManager.getSessionId();
+		return ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === "pi-web.subsession.spawned"
+			&& (entry.data as { spawnedSessionId?: unknown } | undefined)?.spawnedSessionId === sessionId);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * PI WEB marks its `spawn_subsession` child only after the child's extensions start, so until
+ * the first message a session with a parent may be an unmarked child; an empty fork waits too.
+ */
+function isYoungSessionWithParent(ctx: ExtensionContext): boolean {
+	try {
+		if (!ctx.sessionManager.getHeader()?.parentSession) return false;
+		return !ctx.sessionManager.getEntries().some((entry) => entry.type === "message");
+	} catch {
+		return false;
+	}
+}
+
+/** Why this session cannot open a peer session, checked before the authority policy and before anything is created. */
+function peerOpenRefusal(ctx: ExtensionContext): string | undefined {
+	if (isWebChildSession(ctx) || isWebTrackedChild(ctx)) return "Action 'peer.open' is not available from a PI WEB hosted child.";
+	if (isYoungSessionWithParent(ctx)) {
+		return "Action 'peer.open' is not available before the first message of a session with a parent: it may be a PI WEB child PI WEB has not marked yet.";
+	}
+	try {
+		if (piWebDaemonForLaunch()) return undefined;
+	} catch (error) {
+		return `Action 'peer.open' cannot reach PI WEB: ${error instanceof Error ? error.message : String(error)}`;
+	}
+	return "Action 'peer.open' opens a session of the PI WEB session daemon and works only inside PI WEB; in a terminal start the other session by hand.";
+}
+
+/** What is wrong with the `peer.open` arguments, checked before the authority policy too. */
+function peerOpenInputRefusal(message: string | undefined, cwd: string): string | undefined {
+	if (typeof message !== "string" || !message.trim()) return "peer.open requires message, the first prompt of the new session.";
+	try {
+		if (fs.statSync(cwd).isDirectory()) return undefined;
+	} catch {
+		// A missing or unreadable cwd is refused like a file.
+	}
+	return `peer.open cwd is not a directory: ${cwd}`;
+}
+
+/** `peer.open`: an independent top-level PI WEB session in `cwd` with `message` as its first prompt. */
+async function openPeerSession(ctx: ExtensionContext, message: string | undefined, cwd: string): Promise<AgentToolResult<Details>> {
+	const failure = (text: string): AgentToolResult<Details> => ({ content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } });
+	const invalid = peerOpenInputRefusal(message, cwd);
+	if (invalid !== undefined || message === undefined) return failure(invalid ?? "peer.open requires message.");
+	try {
+		const opened = await openWebPeerSessionFor(ctx, cwd, message);
+		if (!opened) return failure(peerOpenRefusal(ctx) ?? "Action 'peer.open' works only inside PI WEB.");
+		return {
+			content: [{ type: "text", text: `Opened peer session ${opened.sessionId} in ${opened.cwd}: ${opened.sessionFile}` }],
+			details: { mode: "management", results: [], peer: opened },
+		};
+	} catch (error) {
+		return failure(error instanceof Error ? error.message : String(error));
+	}
 }
 
 function loadWorkflowScriptPath(params: SubagentParamsLike, runtimeCwd: string): { params?: SubagentParamsLike; error?: string } {
@@ -6489,7 +6560,11 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
 				}
 			}
-			const policyAction = action === "stop" ? "stopRun" : action === "steer" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : undefined;
+			if (action === "peer.open" && deps.allowMutatingManagementActions !== false) {
+				const refusal = peerOpenRefusal(ctx) ?? peerOpenInputRefusal(paramsWithResolvedCwd.message, requestCwd);
+				if (refusal) return { content: [{ type: "text", text: refusal }], isError: true, details: { mode: "management", results: [] } };
+			}
+			const policyAction = action === "stop" ? "stopRun" : action === "steer" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : action === "peer.open" ? "peerOpen" : undefined;
 			if (policyAction) {
 				// Child-safe mode is a hard capability boundary; the policy is an operator
 				// preference. Refuse first, so the gate never prompts for an action that is
@@ -6507,6 +6582,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					if (!confirmed) return { content: [{ type: "text", text: `Action '${action}' canceled; authority was not granted.` }], details: { mode: "management", results: [] } };
 				}
 			}
+			if (action === "peer.open") return openPeerSession(ctx, paramsWithResolvedCwd.message, requestCwd);
 			if ((HERDR_PROJECT_PANE_ACTIONS as readonly string[]).includes(action)) {
 				if (deps.allowMutatingManagementActions === false && MUTATING_MANAGEMENT_ACTIONS.has(action)) {
 					return { content: [{ type: "text", text: `Action '${action}' is not available from child-safe subagent fanout mode.` }], isError: true, details: { mode: "management", results: [] } };

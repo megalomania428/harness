@@ -14,6 +14,7 @@ import {
 	PI_WEB_SUBSESSION_CLAIM_CAPABILITY,
 	PI_WEB_SUBSESSION_LABEL_CAPABILITY,
 	PI_WEB_SUBSESSION_QUIET_CAPABILITY,
+	PI_WEB_SESSION_TARGET_CAPABILITY,
 	createPiWebDaemonForTest,
 	detectPiWebDaemon,
 	isPiWebSessiondEntrypoint,
@@ -450,7 +451,7 @@ describe("PI WEB daemon detection", () => {
 	it("accepts a daemon by the capability it announces and by the Pi version the adapter implements", async () => {
 		const dir = tempDir();
 		const socketPath = path.join(dir, "d.sock");
-		const all = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY];
+		const all = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY, PI_WEB_SESSION_TARGET_CAPABILITY];
 		let health = { runtimeVersion: "1.202609.0-p023", piVersion: "0.85.1" };
 		let capabilities = [...all, "x"];
 		const server = http.createServer((request, response) => {
@@ -465,20 +466,23 @@ describe("PI WEB daemon detection", () => {
 			assert.equal((await createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime()).runtimeVersion, "1.202609.0-p023.dev.100.1");
 			capabilities = ["x"];
 			health = { runtimeVersion: "1.202609.0-p019", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p024 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p019 does not accept ready session files \(sessions\.create\.from-file\).*@raven428\/pi-web 1\.202609\.0-p025 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
 			health = { runtimeVersion: "1.202609.0-p020", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p020 cannot record a claimed work period of a child \(subsessions\.claim\).*@raven428\/pi-web 1\.202609\.0-p024 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p020 cannot record a claimed work period of a child \(subsessions\.claim\).*@raven428\/pi-web 1\.202609\.0-p025 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
 			health = { runtimeVersion: "1.202609.0-p021", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p021 does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*@raven428\/pi-web 1\.202609\.0-p024 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p021 does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*@raven428\/pi-web 1\.202609\.0-p025 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY];
 			health = { runtimeVersion: "1.202609.0-p022", piVersion: "0.85.1" };
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*@raven428\/pi-web 1\.202609\.0-p024 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*@raven428\/pi-web 1\.202609\.0-p025 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY];
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot rename a tracked child \(subsessions\.label\).*@raven428\/pi-web 1\.202609\.0-p024 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot rename a tracked child \(subsessions\.label\).*@raven428\/pi-web 1\.202609\.0-p025 or later/);
 			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY];
-			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot keep a tracked child from waking its parent \(subsessions\.quiet\).*@raven428\/pi-web 1\.202609\.0-p024 or later/);
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p022 cannot keep a tracked child from waking its parent \(subsessions\.quiet\).*@raven428\/pi-web 1\.202609\.0-p025 or later/);
+			capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY];
+			health = { runtimeVersion: "1.202609.0-p024", piVersion: "0.85.1" };
+			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /1\.202609\.0-p024 cannot name the session directory of a cwd \(sessions\.target\).*@raven428\/pi-web 1\.202609\.0-p025 or later/);
 			capabilities = all;
 			health = { runtimeVersion: "2.0.0", piVersion: "0.86.0" };
 			await assert.rejects(createPiWebDaemonForTest(dir, { kind: "socket", socketPath }).runtime(), /requires Pi 0\.85\.1/);

@@ -24,6 +24,7 @@ import {
 import { sanitizeDisplayText, truncateDisplayText } from "../shared/display-text.ts";
 import { readStatus } from "../shared/utils.ts";
 import { SubagentParams } from "./schemas.ts";
+import { PEER_OPENER_TYPE } from "../web/peer-open.ts";
 import { normalizePublicSubagentExecution } from "./public-execution.ts";
 import { ASYNC_STATUS_SNAPSHOT_KIND, ASYNC_STATUS_SNAPSHOT_VERSION, buildAsyncStatusSnapshotForState } from "../runs/background/async-status-snapshot.ts";
 import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../runs/shared/child-identity.ts";
@@ -33,7 +34,7 @@ export const SUBAGENT_RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
 export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
 
-export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply"] as const;
+export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener"] as const;
 export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
 
 export interface SubagentRpcRequestEnvelope {
@@ -473,6 +474,7 @@ function pingData(ctx: ExtensionContext | null) {
 			supervisorReply: true,
 			statusActivity: { version: 1 },
 			statusTurns: { version: 1 },
+			peerOpen: { version: 1 },
 		},
 		events: {
 			ready: SUBAGENT_RPC_READY_EVENT,
@@ -588,6 +590,33 @@ function resumeParams(params: unknown): SubagentParamsLike {
 		...(typeof input.output === "string" ? { output: input.output.trim(), outputMode: "file-only" } : {}),
 	};
 	return callerOwned ? markCallerOwnedRequest(output) : output;
+}
+
+function peerOpenParams(params: unknown): SubagentParamsLike {
+	const input = assertRecordParams(params, "peerOpen");
+	if (typeof input.message !== "string" || !input.message.trim()) {
+		throw new SubagentRpcError("invalid_params", "RPC peerOpen requires a non-empty message.");
+	}
+	if (input.cwd !== undefined && (typeof input.cwd !== "string" || !input.cwd.trim())) {
+		throw new SubagentRpcError("invalid_params", "RPC peerOpen cwd must be a non-empty string.");
+	}
+	const output: SubagentParamsLike = { action: "peer.open", message: input.message };
+	if (typeof input.cwd === "string") output.cwd = input.cwd;
+	return output;
+}
+
+/** The session that opened this one with `peer.open`, from its own entry; null in any other session, its forks and copies included. */
+function peerOpenerData(ctx: ExtensionContext): { sessionId: string; sessionFile: string } | null {
+	const ownId = ctx.sessionManager.getSessionId();
+	if (!ownId) return null;
+	let opener: { sessionId: string; sessionFile: string } | null = null;
+	for (const entry of ctx.sessionManager.getEntries() as unknown[]) {
+		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== PEER_OPENER_TYPE || !isRecord(entry.data)) continue;
+		const data = entry.data;
+		if (data.version !== 1 || data.peerSessionId !== ownId || typeof data.sessionId !== "string" || typeof data.sessionFile !== "string") continue;
+		opener = { sessionId: data.sessionId, sessionFile: data.sessionFile };
+	}
+	return opener;
 }
 
 function replyToSupervisor(params: unknown, options: RegisterSubagentRpcBridgeOptions): { replyTo: string; runId: string; agent: string } {
@@ -818,6 +847,13 @@ async function handleRequest(
 	if (request.method === "reply") {
 		return replyToSupervisor(request.params, options);
 	}
+	if (request.method === "peerOpen") {
+		const opened = await executeChecked(options, ctx, request.requestId, request.method, peerOpenParams(request.params));
+		const peer = opened.details?.peer;
+		if (!peer) throw new SubagentRpcError("execution_failed", opened.text || "peer.open answered without the opened session.");
+		return { text: opened.text, ...peer };
+	}
+	if (request.method === "peerOpener") return peerOpenerData(ctx);
 	throw new SubagentRpcError("unsupported_method", `Unsupported subagent RPC method: ${String(request.method)}`);
 }
 

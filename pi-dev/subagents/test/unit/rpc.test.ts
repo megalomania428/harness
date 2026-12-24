@@ -129,6 +129,54 @@ describe("subagent extension RPC bridge", () => {
 		bridge.dispose();
 	});
 
+	it("opens a peer session through the peer.open action and answers its id, file and cwd", async () => {
+		const events = new FakeEvents();
+		const calls: unknown[] = [];
+		const bridge = registerSubagentRpcBridge({
+			events,
+			getContext: () => ctx(),
+			execute: async (_id, params) => {
+				calls.push(params);
+				return {
+					content: [{ type: "text", text: "Opened peer session peer-1" }],
+					details: { mode: "management", results: [], peer: { sessionId: "peer-1", sessionFile: "/sessions/peer.jsonl", cwd: "/repo" } },
+				} as AgentToolResult<Details>;
+			},
+		});
+
+		const reply = await request(events, "peer-open-1", "peerOpen", { message: "/probe one" });
+		assert.equal(reply.success, true);
+		assert.deepEqual((reply as { data: unknown }).data, { text: "Opened peer session peer-1", sessionId: "peer-1", sessionFile: "/sessions/peer.jsonl", cwd: "/repo" });
+		assert.deepEqual(calls, [{ action: "peer.open", message: "/probe one" }]);
+		const blank = await request(events, "peer-open-2", "peerOpen", { message: " " });
+		assert.equal(blank.success, false);
+		assert.equal((blank as { error: { code: string } }).error.code, "invalid_params");
+		assert.equal(calls.length, 1);
+
+		bridge.dispose();
+	});
+
+	it("answers peerOpener with the opener only in the session its entry names", async () => {
+		const events = new FakeEvents();
+		let sessionId = "peer-1";
+		const entries = [{ type: "custom", customType: "pi-subagents.peer-opener", data: { version: 1, sessionId: "opener-1", sessionFile: "/sessions/opener.jsonl", peerSessionId: "peer-1" } }];
+		const bridge = registerSubagentRpcBridge({
+			events,
+			getContext: () => ({ cwd: "/repo", sessionManager: { getSessionId: () => sessionId, getSessionFile: () => "/sessions/peer.jsonl", getEntries: () => entries } }) as any,
+			execute: async () => assert.fail("peerOpener should not call executor"),
+		});
+
+		const own = await request(events, "peer-opener-1", "peerOpener");
+		assert.equal(own.success, true);
+		assert.deepEqual((own as { data: unknown }).data, { sessionId: "opener-1", sessionFile: "/sessions/opener.jsonl" });
+		sessionId = "fork-of-peer-1";
+		const fork = await request(events, "peer-opener-2", "peerOpener");
+		assert.equal(fork.success, true);
+		assert.equal((fork as { data: unknown }).data, null);
+
+		bridge.dispose();
+	});
+
 	it("replies to malformed request ids on the safe unknown channel", async () => {
 		const events = new FakeEvents();
 		const bridge = registerSubagentRpcBridge({

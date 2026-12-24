@@ -22,7 +22,7 @@ import { PI_WEB_SUPPORTED_PI_VERSION } from "./daemon.ts";
 import type { WebChildTurnOutcome } from "./registry.ts";
 
 export const WEB_CHILD_POLICY_TYPE = "pi-subagents.web-child-policy";
-const SESSION_VERSION = 3;
+export const SESSION_VERSION = 3;
 
 export type WebSystemPromptMode = "replace" | "append";
 

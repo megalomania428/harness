@@ -310,7 +310,7 @@ const SubagentParamProperties = {
 	lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Transcript tail lines; default 80." })),
 	turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Turns view: count, default 5." })),
 	topic: Type.Optional(Type.String()),
-	message: Type.Optional(Type.String({ description: "resume/steer guidance or project.open prompt." })),
+	message: Type.Optional(Type.String({ description: "resume/steer guidance or project.open/peer.open prompt." })),
 	mode: Type.Optional(Type.String({ enum: ["steer", "follow_up", "auto", "plan", "apply"], description: "steer delivery mode; worktree.cleanup supports plan only, no apply/removal." })),
 	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
 	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),

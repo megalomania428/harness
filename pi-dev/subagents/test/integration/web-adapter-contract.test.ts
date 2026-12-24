@@ -28,7 +28,7 @@ import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR, createStructuredOutputRuntime } f
 import { createWebChildSessionFactory } from "../../src/web/child-session-factory.ts";
 import { addCallerOwnedRun, endCallerOwnedLaunch, readCallerOwnedRuns } from "../../src/web/caller-completions.ts";
 import { callerOwnedResumeRefusal } from "../../src/shared/caller-owned.ts";
-import { PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
+import { PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY, PI_WEB_SESSION_TARGET_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
 import { appendParentEntry, disposeWebChildSessions, webChildSessionFactoryFor, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
 import { WEB_CHILD_POLICY_TYPE, allocateWebChildSessionFile, createWebChildPolicy, findWebChildPolicyEntry, readWebChildLedger, registerWebChildFork, releaseWebChildFork, takeWebFork, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, webChildFork, webChildLedgerDir, type WebChildPolicy, type WebChildRequestResult } from "../../src/web/policy.ts";
 import { prunedForkRecoveryPath } from "../../src/shared/pruned-fork.ts";
@@ -187,7 +187,7 @@ async function startDaemon(host?: string): Promise<ScriptedDaemon> {
 	const sessionFiles = new Map<string, string>();
 	const daemon: ScriptedDaemon = {
 		requests: [],
-		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY],
+		capabilities: [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY, PI_WEB_SESSION_TARGET_CAPABILITY],
 		onOpen: () => {},
 		onPrompt: () => {},
 		promptDelayMs: 0,
@@ -2229,27 +2229,27 @@ describe("PI WEB adapter contract", () => {
 		const old = await daemonForTest();
 		old.capabilities = [];
 		const request = launch(old);
-		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p024 or later/);
+		await assert.rejects(factoryFor(old).create(request), /does not accept ready session files \(sessions\.create\.from-file\).*1\.202609\.0-p025 or later/);
 		assert.ok(!fs.existsSync((request.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot accept it");
 
 		const unclaiming = await daemonForTest();
 		unclaiming.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY];
 		const claimless = launch(unclaiming);
-		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p024 or later/);
+		await assert.rejects(factoryFor(unclaiming).create(claimless), /cannot record a claimed work period of a child \(subsessions\.claim\).*1\.202609\.0-p025 or later/);
 		assert.ok(!fs.existsSync((claimless.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot record claims");
 		assert.deepEqual(unclaiming.claims, [], "nothing is claimed either");
 
 		const historyless = await daemonForTest();
 		historyless.capabilities = [PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY];
 		const mixed = launch(historyless);
-		await assert.rejects(factoryFor(historyless).create(mixed), /does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*1\.202609\.0-p024 or later/);
+		await assert.rejects(factoryFor(historyless).create(mixed), /does not keep the history of a ready session file apart from the child's own \(sessions\.create\.from-file\.history\).*1\.202609\.0-p025 or later/);
 		assert.ok(!fs.existsSync((mixed.storage as { sessionFile: string }).sessionFile), "nothing is written for a daemon that cannot tell a child's own history");
 		assert.deepEqual(historyless.claims, [], "nothing is claimed either");
 
 		for (const [capabilities, reason] of [
-			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY], /cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*1\.202609\.0-p024 or later/],
-			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY], /cannot rename a tracked child \(subsessions\.label\).*1\.202609\.0-p024 or later/],
-			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY], /cannot keep a tracked child from waking its parent \(subsessions\.quiet\).*1\.202609\.0-p024 or later/],
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY], /cannot start a run of an idle session only \(sessions\.prompt\.idle-only\).*1\.202609\.0-p025 or later/],
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY], /cannot rename a tracked child \(subsessions\.label\).*1\.202609\.0-p025 or later/],
+			[[PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY], /cannot keep a tracked child from waking its parent \(subsessions\.quiet\).*1\.202609\.0-p025 or later/],
 		] as const) {
 			const older = await daemonForTest();
 			older.capabilities = [...capabilities];
@@ -2458,7 +2458,7 @@ describe("PI WEB adapter contract", () => {
 			await asDaemonProcess(daemon, async () => {
 				const result = await launchingExecutor(daemon).execute("old", { agent: "worker", task: "Task: work", context: "fork", async: false }, undefined, undefined, forkingContext(daemon));
 				assert.equal(result.isError, true);
-				assert.match(resultText(result), /sessions\.create\.from-file\.history.*1\.202609\.0-p024 or later/);
+				assert.match(resultText(result), /sessions\.create\.from-file\.history.*1\.202609\.0-p025 or later/);
 			});
 			assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB never learns of a child");
 			assert.ok(!fs.existsSync(forksDirOf(daemon)), "the fork it prepared is removed");

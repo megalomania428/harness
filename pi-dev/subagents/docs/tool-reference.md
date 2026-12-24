@@ -92,7 +92,7 @@ The complete plain-JSON inventory is validated before the first launch (maximum 
 |-------|------|---------|-------------|
 | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
 | `task` | string | agent default | Direct child's task; requires `agent`, excludes `action` and workflow inputs. `agent` may also select a management target. |
-| `action` | string | - | Offline workflow `validate`, agent management (including `guide`, `children.list`, and `refine`/`refine.show`/`refine.rollback`), lane evidence (`lane.status`, `lane.recordMerge`, `lane.recordSupersession`), mission (`mission.create/list/show/update/resolve-decision/attach-run/close`), Inspect actions (`inspector.command/open/status/close`), Herdr project pane (`project.open/status/close`), status/control, plan-only `worktree.cleanup`, schedule, watchdog, or doctor action. |
+| `action` | string | - | Offline workflow `validate`, agent management (including `guide`, `children.list`, and `refine`/`refine.show`/`refine.rollback`), lane evidence (`lane.status`, `lane.recordMerge`, `lane.recordSupersession`), mission (`mission.create/list/show/update/resolve-decision/attach-run/close`), Inspect actions (`inspector.command/open/status/close`), Herdr project pane (`project.open/status/close`), PI WEB peer session (`peer.open`), status/control, plan-only `worktree.cleanup`, schedule, watchdog, or doctor action. |
 | `topic` | `overview \| workflows \| agents \| missions \| observability \| tool-reference \| configuration \| models \| watchdog \| extension-api` | `overview` | Packaged guide topic for `action: "guide"`. |
 | `config` | object/string | - | Agent config for management create/update. |
 | `context` | `fresh \| fork \| profile` | global or per-agent default, else `fresh` | Explicit `fresh` or `fork` overrides every workflow child. `profile` requires the selected agent's declared `defaultContext` and ignores config `defaultSubagentContext`; missing agent defaults fail. When omitted, [`defaultSubagentContext`](configuration.md#defaultsubagentcontext) wins over each agent's `defaultContext`; implicit fork falls back to fresh without a persisted parent session and leaf. Explicit fork is strict. Packaged `worker`, `oracle`, and `advisor` default to `fork`. |
@@ -482,6 +482,24 @@ subagent({ action: "project.close", cwd: "/path/to/repo" })
 The saved pane binding is pane-level only. The parent can refresh status, focus the saved pane when Herdr reports a tab or workspace id, or close it after Herdr verifies ownership and `agent_status: "idle"`. It cannot inspect, steer, or stop subagents inside that peer session. Stale or opaque Herdr metadata stays unknown and fails closed.
 
 Inline status counts active current-session work and Herdr project panes. Use Herdr itself or the project-pane API to focus or close project panes.
+
+## PI WEB peer sessions
+
+Inside PI WEB, `peer.open` opens an independent top-level session of the session daemon that hosts this session:
+
+```ts
+subagent({ action: "peer.open", cwd: "/path/to/workspace", message: "/start-review" })
+```
+
+- `message` is the first prompt, without a task wrapper. A prompt starting with `/`, after any leading blanks, runs as a command of the new session; blanks after the command name become the one space Pi takes. A PI WEB built-in command that answers with text (`/name`, `/compact`, `/session`, `/reload` and the like) runs as typed in the browser, while one that opens a browser dialog, such as `/tree`, ends in an error saying it may have run, and one that needs earlier messages, such as `/fork`, is refused; an extension command runs without a model turn, a prompt template or skill starts one, an unknown command is refused.
+- `cwd` defaults to this session's cwd and resolves against it. It must be a workspace of a registered PI WEB project, the directories the browser lists sessions of.
+- The peer is not a child: it has no parent in the PI WEB tree, no claims and no launch limits, and this session cannot inspect, steer or stop it.
+- Right after its header, the peer's file holds the `custom` entry `pi-subagents.peer-opener` (`data: { version: 1, sessionId, sessionFile, peerSessionId }`) that names the session which opened it.
+  - An opener file Pi has not written yet, or one a failed write left without its header, is written out first.
+- The result has `details.peer` with `sessionId`, `sessionFile` and `cwd`. When the first prompt fails, the error names the peer, which stays open. Without an answer from PI WEB the error says the peer or its prompt may have gone through: check before trying again.
+- A PI WEB hosted child, its own or one of `spawn_subsession`, child-safe fanout and a terminal Pi refuse it with the reason before anything is created. So does a session with a parent before its first message: PI WEB marks its `spawn_subsession` child only after the child starts. `authorityPolicy.peerOpen`, `"auto"` by default, applies.
+
+Extensions open a peer with RPC `peerOpen` (`message`, optional `cwd`), which answers `text`, `sessionId`, `sessionFile` and `cwd`. Code in the peer reads its opener with RPC `peerOpener`: `{ sessionId, sessionFile }`, or `null` in a session the entry does not name, forks and copies of the peer included. `ping` announces both with `capabilities.peerOpen`.
 
 ## Orca progress tabs (experimental observer)
 

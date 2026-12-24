@@ -7,6 +7,7 @@ export const AUTHORITY_ACTIONS = [
 	"steerRun",
 	"inspectorOpen",
 	"projectOpen",
+	"peerOpen",
 ] as const;
 
 export type AuthorityAction = typeof AUTHORITY_ACTIONS[number];
@@ -22,6 +23,7 @@ const DEFAULT_AUTHORITY_POLICY: Record<AuthorityAction, AuthorityDecision> = {
 	steerRun: "auto",
 	inspectorOpen: "auto",
 	projectOpen: "confirm",
+	peerOpen: "auto",
 };
 
 export function resolveAuthorityDecision(input: {
