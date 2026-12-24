@@ -75,6 +75,20 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - `state.json` is rewritten atomically after every change. A reopened session waits for a working agent, asks an idle one to repeat its last answer and pauses when it cannot tell whether a launch happened.
 - The terminal controls an agent by its latest run, pi-web by its child session. A turn stopped while the regulation was closed pauses the run; a terminal resume of unknown outcome goes to the human.
 
+### Execution
+
+- The stage `execution` takes `{ path, sha256 }` of the approved `spec-v<NN>.md` from `spec-review`. While the SHA256 of the file differs, it does not start, and the run waits for `/mega-slam continue`.
+- On entry the base of the attachments must still be the one of the review: the diff of full replacements made from the work tree equals `spec-v<NN>-replace.diff`, or both are absent or empty.
+- That diff names a binary file without its content, so the base of a binary replacement is checked by presence only, as the ledger notes.
+- The stage expects the flat layout of the spec set and checks only a directory `spec-v<NN>-replace/` of the labelled layout of the skill, which stops it the same way.
+- The stage records the snapshot `T0` and gives the spec set to the first executor model of the setup with `executor-spec.md` of the architect type.
+- When the core gives up on a model after its retries, the stage takes a snapshot and the next model takes over without a new check of the base, but only while the SHA256 of the spec is the approved one.
+- After the last model, with a changed spec or a snapshot git cannot take, the run pauses.
+- A launch the human declined and an error of pi-subagents are no failure of the model: the run pauses without a new model, and `/mega-slam continue` asks about or repeats the same launch.
+- The snapshot before the pause goes to the ledger only: the paused stage keeps its data from before the failed launch, so after `/mega-slam continue` the bundles of the repeated launch also cover the failed attempt.
+- After the answer the stage takes a snapshot and writes `diff-<N>.patch` from `T0`, and `diff-<N>-round.patch` only when an earlier failed launch moved the tree.
+- It records the attachments that differ from their manifest taken at the start and a change of the attachments directory during the run, also one that appears without attachments at the start. The report check takes the run from there.
+
 ## Build, tests and linters
 
 The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi. `scripts/check.sh` runs every check in the image `ghcr.io/megalomania428/node-builder:latest`, see `AGENTS.md` in the repository root.
