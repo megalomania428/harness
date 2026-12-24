@@ -12,7 +12,7 @@ import { ledgerHeader } from '../src/core/ledger.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
 import { RunController, type ControllerDeps } from '../src/core/run.ts'
 import type {
-  Completion, Launch, Subagents, SupervisorRequest
+  Completion, Launch, RunActivity, Subagents, SupervisorRequest
 } from '../src/core/rpc.ts'
 import type { StageRegistry, UiContext } from '../src/core/stage.ts'
 import {
@@ -85,7 +85,7 @@ export function validSetup (overrides: Partial<SetupConfig> = {}): SetupConfig {
   }
 }
 interface Call {
-  method: 'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'reply'
+  method: 'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'activity' | 'reply'
   id: string
   text: string
   runId?: string
@@ -96,6 +96,13 @@ export class FakeSubagents implements Subagents {
   readonly calls: Call[] = []
   private counter = 0
   private statusText = 'session idle'
+  // A run that is busy and has shown nothing yet.
+  private activityValue: RunActivity =
+    { state: 'running', session: '', lastActivityAt: '', currentTool: '', openTools: 0 }
+
+  activityError: Error | undefined
+  // Holds every activity call until the test opens it.
+  activityGate: Promise<void> | undefined
   private readonly completes = new Set<(completion: Completion) => void>()
   private readonly supervisors = new Set<(request: SupervisorRequest) => void>()
   failNext: Error | undefined
@@ -108,7 +115,9 @@ export class FakeSubagents implements Subagents {
   }
 
   ping = async (): Promise<Record<string, unknown>> =>
-    ({ capabilities: { callerOwnedRuns: true, supervisorReply: true } })
+    ({
+      capabilities: { callerOwnedRuns: true, supervisorReply: true, statusActivity: {} }
+    })
 
   spawn = async (agent: string, task: string): Promise<Launch> => {
     this.take()
@@ -138,6 +147,13 @@ export class FakeSubagents implements Subagents {
     return this.statusText
   }
 
+  activity = async (id: string): Promise<RunActivity> => {
+    this.calls.push({ method: 'activity', id, text: '' })
+    if (this.activityGate !== undefined) await this.activityGate
+    if (this.activityError !== undefined) throw this.activityError
+    return this.activityValue
+  }
+
   reply = async (runId: string, replyTo: string, message: string): Promise<void> => {
     this.calls.push({ method: 'reply', id: `${runId}/${replyTo}`, text: message })
   }
@@ -154,6 +170,10 @@ export class FakeSubagents implements Subagents {
 
   setStatus (text: string): void {
     this.statusText = text
+  }
+
+  setActivity (activity: Partial<RunActivity>): void {
+    this.activityValue = { ...this.activityValue, ...activity }
   }
 
   lastRun (): string {

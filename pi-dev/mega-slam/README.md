@@ -42,7 +42,7 @@ Errors are `ToolkitError` subclasses with the distinction of the exit codes of t
 
 ## Run regulation
 
-`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p006` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session.
+`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p007` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session, and the idle watch reads the activity of a run from its status.
 
 A stage is a `Stage` of `src/core/stage.ts`, registered in `src/stages/registry.ts`; `AGENTS.md` of the repository root gives the layout of the stage tasks.
 
@@ -88,6 +88,16 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - The snapshot before the pause goes to the ledger only: the paused stage keeps its data from before the failed launch, so after `/mega-slam continue` the bundles of the repeated launch also cover the failed attempt.
 - After the answer the stage takes a snapshot and writes `diff-<N>.patch` from `T0`, and `diff-<N>-round.patch` only when an earlier failed launch moved the tree.
 - It records the attachments that differ from their manifest taken at the start and a change of the attachments directory during the run, also one that appears without attachments at the start. The report check takes the run from there.
+
+### Idle watch
+
+- `src/watch/` asks every 30 s, all at once, for the activity of each agent that owes a turn: its request is out, and no question, pause, stop or interrupt holds it. An agent with an open episode is asked too, to close it.
+- A status slower than 10 s fails for the tick; a tick still running skips the next one.
+- A running run with no open tool and no activity for `idle_minutes` of the setup, 5 before the setup is saved, opens an idle episode. A closed pi-web session counts as idle, a compacting one does not.
+- The episode starts at the last activity, or at the launch before the first one, but not before the end of the last pause the watch saw, and stays in `state.json` across restarts.
+- Activity, an open tool, the end of the turn or a pause closes it, a pause at its start. Both ends go to `ledger.md` with the tool status shows, before `state.json`: a crash may repeat a line, never lose it.
+- A watcher interrupts an agent through the controller, which saves the intent first: the interrupted turn is no Stop of the human and, unless a watcher takes the agent over, goes on as after a pause.
+- An intent of a watcher saved before a restart interrupts the still running turn again; an agent a watcher took over stays with it across a restart, and a lost completion of the interrupt is found by the status poll.
 
 ## Build, tests and linters
 

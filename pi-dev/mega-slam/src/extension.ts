@@ -19,6 +19,7 @@ import { gitText } from './git.ts'
 import { envDefault, isFile } from './paths.ts'
 import { createRunDir, DEFAULT_SPECS_REPO } from './run-dir.ts'
 import { STAGES } from './stages/registry.ts'
+import { idleWatch } from './watch/index.ts'
 // The custom entry that binds a regulation session to its run directory.
 export const RUN_ENTRY = 'mega-slam.run'
 const AMEND_ANSWER = 'Новый ответ на вопрос'
@@ -157,7 +158,8 @@ export default function megaSlam (pi: ExtensionAPI): void {
     ui: () => session,
     catalog: () => session?.modelRegistry,
     toolNames: () => pi.getAllTools().map((tool) => tool.name),
-    notify: (text) => { tell(session, text) }
+    notify: (text) => { tell(session, text) },
+    watchers: [idleWatch()]
   }
   const attach = async (state: RunState, reason: string): Promise<RunController> => {
     registrations = registerAgents(pi.events)
@@ -183,8 +185,10 @@ export default function megaSlam (pi: ExtensionAPI): void {
     }
     const ping = await rpc.ping()
     const caps = isRecord(ping.capabilities) ? ping.capabilities : {}
-    if (caps.callerOwnedRuns !== true || caps.supervisorReply !== true) {
-      throw new Error('нужен pi-subagents 0.69.0-p006: callerOwnedRuns и supervisorReply')
+    if (caps.callerOwnedRuns !== true || caps.supervisorReply !== true ||
+      !isRecord(caps.statusActivity)) {
+      throw new Error('нужен pi-subagents 0.69.0-p007: callerOwnedRuns, ' +
+        'supervisorReply и statusActivity')
     }
     const mainDir = await gitText(['rev-parse', '--show-toplevel'], { cwd: ctx.cwd })
     const candidate = resolve(ctx.cwd, argument)

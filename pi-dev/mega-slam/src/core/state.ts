@@ -59,6 +59,12 @@ export interface PendingRequest {
   stale?: boolean
   // pi-subagents may have started the launch: no new one without a check or the human.
   unknownLaunch?: boolean
+  // When the message of the launch went out: the idle watch counts from it until the
+  // first activity of the run.
+  launchedAt?: string
+  // The run a watcher interrupts: only its interrupted completion is no Stop of the
+  // human. A new launch clears it.
+  watchFor?: string
 }
 export interface AgentRecord {
   // The role and the model; one persistent session per key.
@@ -101,6 +107,15 @@ export interface PendingPrompt {
   // between writes them again rather than never.
   recorded?: boolean
 }
+// An open idle episode of an agent; the closed ones live in the ledger only.
+export interface IdleEpisode {
+  runId: string
+  // The last activity of the run, or its launch before the first activity.
+  start: string
+  detectedAt: string
+  // The tool status showed open when the episode opened; empty without one.
+  tool: string
+}
 export type RunPhase = 'setup' | 'stage' | 'waiting' | 'done' | 'stopped'
 // An amendment on its way to task.md or decisions.md; the offset is the size of the file
 // before the first try, so a write a crash left unrecorded is not repeated.
@@ -134,6 +149,10 @@ export interface RunState extends RunIdentity {
   setup?: SetupConfig
   worktree?: WorktreeInfo
   paused?: { since: string, reason: string }
+  // The open idle episodes of the watch by agent key.
+  // pausedAt: when the watch last saw a pause, so a run its interrupt missed is not
+  // idle for the time of the pause.
+  watch?: { episodes: Record<string, IdleEpisode>, pausedAt?: string }
   committed: boolean
   agents: Record<string, AgentRecord>
   prompts: PendingPrompt[]

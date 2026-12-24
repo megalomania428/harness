@@ -37,6 +37,17 @@ export interface Launch {
   // pi-web, the latest run in the terminal, which refuses the earlier ones.
   sessionKey: string
 }
+// The activity of a run, details.activity of status in pi-subagents 0.69.0-p007; a
+// missing text field is empty.
+export interface RunActivity {
+  // The state of the run: running, paused, complete and so on.
+  state: string
+  // pi-web only: running, compacting, idle or closed.
+  session: string
+  lastActivityAt: string
+  currentTool: string
+  openTools: number
+}
 export interface Subagents {
   readonly ping: () => Promise<Record<string, unknown>>
   readonly spawn: (agent: string, task: string, model: string) => Promise<Launch>
@@ -44,6 +55,7 @@ export interface Subagents {
   readonly steer: (id: string, message: string) => Promise<void>
   readonly interrupt: (id: string) => Promise<void>
   readonly status: (id: string) => Promise<string>
+  readonly activity: (id: string) => Promise<RunActivity>
   readonly reply: (runId: string, replyTo: string, message: string) => Promise<void>
   readonly onComplete: (handler: (completion: Completion) => void) => () => void
   readonly onSupervisor: (handler: (request: SupervisorRequest) => void) => () => void
@@ -93,6 +105,20 @@ export function parseSupervisor (data: unknown): SupervisorRequest | undefined {
     agent: text(data.agent),
     reason: text(data.reason),
     message: text(data.message)
+  }
+}
+function parseActivity (data: Record<string, unknown>): RunActivity {
+  const details = isRecord(data.details) ? data.details : {}
+  const activity = isRecord(details.activity) ? details.activity : {}
+  if (text(activity.state) === '' || typeof activity.openTools !== 'number') {
+    throw new RpcError('bad_reply', 'status reply without activity')
+  }
+  return {
+    state: text(activity.state),
+    session: text(activity.session),
+    lastActivityAt: text(activity.lastActivityAt),
+    currentTool: text(activity.currentTool),
+    openTools: activity.openTools
   }
 }
 // The RPC of pi-subagents on the event bus of this Pi process: the reply listener goes
@@ -148,6 +174,7 @@ export function subagentsClient (events: EventBus, timeoutMs = 60_000): Subagent
     steer: async (id, message) => { await request('steer', { id, message }) },
     interrupt: async (id) => { await request('interrupt', { id }) },
     status: async (id) => contentText(await request('status', { id })),
+    activity: async (id) => parseActivity(await request('status', { id })),
     reply: async (runId, replyTo, message) => {
       await request('reply', { runId, replyTo, message })
     },

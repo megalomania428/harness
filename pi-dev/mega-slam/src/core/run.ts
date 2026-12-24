@@ -68,6 +68,31 @@ export interface ControllerDeps {
   readonly notify: (text: string) => void
   readonly pollMs?: number
   readonly now?: () => Date
+  readonly watchers?: readonly Watcher[]
+}
+// What a watcher gets from the controller; its calls run in the queue of the
+// controller. A watcher changes only state.watch of the state.
+export interface WatchHost {
+  readonly state: RunState
+  readonly ledger: Ledger
+  readonly rpc: Subagents
+  readonly now: () => Date
+  readonly save: () => Promise<void>
+  // Interrupts the turn of the agent once the intent is saved, so its interrupted
+  // completion is no Stop of the human; false when there is no turn to interrupt or
+  // the interrupt failed.
+  readonly interrupt: (agentKey: string) => Promise<boolean>
+}
+// A watcher of the run beside the stages, ticking on a timer of its own.
+export interface Watcher {
+  readonly periodMs: number
+  readonly tick: (host: WatchHost) => Promise<void>
+  // Called once a pause is saved: a pause lifted before the next tick still ends what
+  // the watcher tracks at its start.
+  readonly paused?: (host: WatchHost) => Promise<void>
+  // The turn its interrupt ended; true when the watcher takes the agent over,
+  // otherwise the turn goes on as after a pause.
+  readonly interrupted?: (host: WatchHost, agentKey: string) => Promise<boolean>
 }
 type Result = Pick<Completion, 'success' | 'state' | 'output' | 'error'>
 function schemas (): Map<string, JsonSchema> {
@@ -95,9 +120,17 @@ export class RunController {
   private queue: Promise<unknown> = Promise.resolve()
   private readonly offs: Array<() => void> = []
   private timer: ReturnType<typeof setInterval> | undefined
+  private readonly watchTimers: Array<ReturnType<typeof setInterval>> = []
+  private readonly ticking = new Set<Watcher>()
+  // A tick still running when its controller closes writes nothing: a reloaded run has
+  // its own state, which an old save would overwrite.
+  private closed = false
   private showing = false
   // Agents whose status is asked again by the timer after a restart.
   private readonly watch = new Set<string>()
+  // Runs this controller interrupted for a watcher: only after a restart does a run
+  // still running with the intent need the interrupt again.
+  private readonly watchSent = new Set<string>()
   // Amendments already logged as waiting for an architect.
   private readonly waitingAmends = new Set<string>()
   // Amendments a busy architect already heard of by steer.
@@ -128,12 +161,25 @@ export class RunController {
       void this.guarded(async () => { await this.poll() })
     }, this.deps.pollMs ?? 60_000)
     this.timer.unref()
+    for (const watcher of this.deps.watchers ?? []) {
+      // A tick still waiting for its RPC skips the next one instead of queuing it.
+      const timer = setInterval(() => {
+        if (this.ticking.has(watcher)) return
+        this.ticking.add(watcher)
+        void this.guarded(async () => { await watcher.tick(this.watchHost()) })
+          .finally(() => { this.ticking.delete(watcher) })
+      }, watcher.periodMs)
+      timer.unref()
+      this.watchTimers.push(timer)
+    }
   }
 
   close (): void {
+    this.closed = true
     for (const off of this.offs.splice(0)) off()
     if (this.timer !== undefined) clearInterval(this.timer)
     this.timer = undefined
+    for (const timer of this.watchTimers.splice(0)) clearInterval(timer)
   }
 
   // Waits until the queued work is done; tests and commands use it.
@@ -522,6 +568,8 @@ export class RunController {
     // leaves a launch of unknown outcome, which only a check or the human repeats.
     pending.deferred = undefined
     await this.save()
+    // The launch counts from the call: an event of the run may come before its reply.
+    const sentAt = (this.deps.now?.() ?? new Date()).toISOString()
     let launch: Launch
     try {
       launch = record.sessionKey === undefined
@@ -537,6 +585,9 @@ export class RunController {
     record.sessionByRun = launch.sessionKey === launch.runId ? true : undefined
     record.notes = []
     pending.runId = launch.runId
+    pending.launchedAt = sentAt
+    // The intent of a watcher belongs to the run it named, not to the new one.
+    pending.watchFor = undefined
     pending.stale = undefined
     pending.unknownLaunch = undefined
     record.runIds.push(launch.runId)
@@ -595,11 +646,26 @@ export class RunController {
     }
     if (record.intent === 'drop') {
       // The pause goes first, so the freed agent gets nothing new before continue.
-      if (completion.interrupted && pending.dropFor !== completion.runId) {
+      const own = [pending.dropFor, pending.watchFor].includes(completion.runId)
+      if (completion.interrupted && !own) {
         await this.pauseRun(`${record.key}: ход прерван человеком (Stop)`)
       }
       await this.endDrop(record, 'итог хода снятого запроса отброшен')
       return
+    }
+    // The interrupt of a watcher is the regulation's own; in a pause its turn waits for
+    // continue like the turns the pause interrupted. The intent stays until a new
+    // launch, so a restart gives an agent a watcher took over back to it.
+    const watched = completion.interrupted && pending.watchFor === completion.runId
+    if (watched && this.state.paused === undefined) {
+      pending.pauseFor = undefined
+      await this.watchInterrupted(record)
+      return
+    }
+    pending.watchFor = undefined
+    if (watched) {
+      pending.pauseFor = completion.runId
+      await this.ledger.event(`${record.key}: ход прерван надзором в паузе`)
     }
     // Only the run the pause interrupted counts as interrupted by the regulation, so a
     // later Stop of the human is never taken for it.
@@ -816,6 +882,7 @@ export class RunController {
     await this.ledger.event(`${record.key}: остановлен${note}` +
       (titles === '' ? '' : `, вопросы сняты: ${titles}`))
     if (paused !== undefined) await this.announcePause(paused)
+    if (paused !== undefined) await this.watchPaused()
   }
 
   // A request dropped by the exit of its stage ends with its turn or with its session
@@ -846,6 +913,93 @@ export class RunController {
     } catch (error) {
       await this.ledger.event(`${record.key}: interrupt не удался: ${message(error)}`)
       return false
+    }
+  }
+
+  private watchHost (): WatchHost {
+    return {
+      state: this.state,
+      ledger: {
+        path: this.ledger.path,
+        event: async (text) => { await this.watchEvent(text) }
+      },
+      rpc: this.deps.rpc,
+      now: () => this.deps.now?.() ?? new Date(),
+      save: async () => { await this.watchSave() },
+      interrupt: async (agentKey) => await this.interruptForWatch(agentKey)
+    }
+  }
+
+  // Every write a watcher starts checks the controller right before it: a reload may
+  // close it at any await, and the reloaded run has its own state and ledger lines.
+  private async watchSave (): Promise<void> {
+    if (!this.closed) await this.save()
+  }
+
+  private async watchEvent (text: string): Promise<void> {
+    if (!this.closed) await this.ledger.event(text)
+  }
+
+  // The intent goes to state.json before the interrupt, as pauseFor does for a pause.
+  private async interruptForWatch (agentKey: string): Promise<boolean> {
+    const record = this.state.agents[agentKey]
+    const pending = record?.pending
+    if (this.closed || record === undefined || pending?.runId === undefined ||
+      this.state.paused !== undefined || record.intent !== undefined ||
+      pending.asking === true || pending.interrupted === true ||
+      pending.held !== undefined || pending.stale === true ||
+      [pending.watchFor, pending.pauseFor, pending.dropFor].includes(pending.runId)) {
+      return false
+    }
+    const runId = pending.runId
+    pending.watchFor = runId
+    await this.watchSave()
+    await this.watchEvent(`${record.key}: надзор прерывает ход ${runId}`)
+    // The reloaded run interrupts the turn itself if the saved intent asks for it.
+    if (this.closed) return false
+    let failure: string | undefined
+    try {
+      await this.deps.rpc.interrupt(record.sessionKey ?? '')
+    } catch (error) {
+      failure = message(error)
+    }
+    // A reloaded run has its own state, which a late reply must not overwrite.
+    if (this.closed) return false
+    if (failure === undefined) {
+      this.watchSent.add(runId)
+      // The timer asks the session if the completion of the interrupt never comes.
+      this.watch.add(record.key)
+      return true
+    }
+    await this.watchEvent(`${record.key}: interrupt не удался: ${failure}`)
+    pending.watchFor = undefined
+    await this.watchSave()
+    return false
+  }
+
+  private async watchInterrupted (record: AgentRecord): Promise<void> {
+    await this.ledger.event(`${record.key}: ход прерван надзором`)
+    for (const watcher of this.deps.watchers ?? []) {
+      if (await watcher.interrupted?.(this.watchHost(), record.key) === true) return
+    }
+    await this.send(record, MESSAGES.resumed)
+  }
+
+  // A failed watcher leaves the pause it reacts to in place.
+  // Strict for continue: a failed hook keeps the pause instead of lifting it with the
+  // episodes of the pause still open.
+  private async watchPaused (strict = false): Promise<void> {
+    for (const watcher of this.deps.watchers ?? []) {
+      try {
+        await watcher.paused?.(this.watchHost())
+      } catch (error) {
+        await this.ledger.event(`надзор: пауза не обработана: ${message(error)}`)
+        if (strict) {
+          this.deps.notify(`mega-slam: пауза осталась – надзор: ${message(error)}; ` +
+            '/mega-slam continue повторит')
+          throw error
+        }
+      }
     }
   }
 
@@ -1104,6 +1258,7 @@ export class RunController {
     this.state.paused = { since: new Date().toISOString(), reason }
     await this.save()
     await this.announcePause(reason)
+    await this.watchPaused()
     if (!interrupt) return
     for (const record of Object.values(this.state.agents)) {
       const pending = record.pending
@@ -1140,6 +1295,9 @@ export class RunController {
       this.deps.notify('mega-slam: прогон не на паузе')
       return
     }
+    // A crash between the save of the pause and its hook leaves the episodes open:
+    // continue ends them at the start of the pause before lifting it, or fails.
+    if (paused) await this.watchPaused(true)
     this.state.paused = undefined
     await this.save()
     await this.ledger.event('продолжение прогона')
@@ -1524,6 +1682,11 @@ export class RunController {
     const activity = await this.activity(record)
     if (activity === 'interrupted' && record.intent === undefined) {
       await this.ledger.event(`${record.key}: ход прерван до проверки`)
+      if (pending.watchFor === pending.runId) {
+        pending.pauseFor = undefined
+        await this.watchInterrupted(record)
+        return
+      }
       // The interrupt of a pause that continue has lifted since: the turn goes on.
       const ours = pending.pauseFor === pending.runId
       pending.pauseFor = undefined
@@ -1549,6 +1712,17 @@ export class RunController {
       await this.ledger.event(`${record.key}: итог хода потерян, запрошен повтор`)
       await this.send(record, MESSAGES.repeat)
       return
+    }
+    // The interrupt of a watcher may not have gone out before the restart.
+    if (activity === 'running' && pending.runId !== undefined &&
+      pending.watchFor === pending.runId &&
+      !this.watchSent.has(pending.runId)) {
+      if (await this.interrupt(record)) {
+        this.watchSent.add(pending.runId)
+      } else {
+        pending.watchFor = undefined
+        await this.save()
+      }
     }
     this.watch.add(record.key)
   }
