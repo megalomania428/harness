@@ -153,6 +153,9 @@ export default function() {
 		]);
 		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
 		assert.equal(report.transitions[2].status.activityState, "needs_attention");
+		// Both children have the call open; the runner numbers the starts of all of them.
+		const orders = report.transitions[2].status.steps.map((step: { openToolCalls?: Array<{ order?: number }> }) => step.openToolCalls?.map((call) => call.order));
+		assert.deepEqual(orders, [[1], [2]]);
 		assert.equal(report.transitions[3].status.activityState, "needs_attention");
 		assert.equal(report.pendingWrites, 0);
 		assert.equal(report.terminal[0].state, "failed");
@@ -1210,6 +1213,9 @@ setTimeout(() => process.exit(90), 15000).unref();
 		assert.ok(statusDuringTool, "expected status.json to expose the active tool");
 		assert.equal(statusDuringTool?.activityState, undefined);
 		assert.equal(statusDuringTool?.steps?.[0]?.activityState, undefined);
+		// Status readers order the starts of one millisecond in different children by it.
+		const step = statusDuringTool?.steps?.[0] as { openToolCalls?: Array<{ name: string; order?: number }> } | undefined;
+		assert.deepEqual(step?.openToolCalls?.map((call) => [call.name, call.order]), [["bash", 1]]);
 		const eventText = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, "utf-8") : "";
 		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
 		await waitForAsyncResultFile(id);

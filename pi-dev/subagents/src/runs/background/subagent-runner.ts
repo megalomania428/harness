@@ -118,6 +118,7 @@ import {
 } from "../shared/long-running-guard.ts";
 import { parseSessionTokens } from "../../shared/session-tokens.ts";
 import type { TokenUsage } from "../../shared/types.ts";
+import { keepCacheTokens } from "../shared/run-activity.ts";
 import {
 	cleanupWorktrees,
 	createWorktrees,
@@ -479,6 +480,7 @@ function resetStepLiveDetail(step: RunnerStatusStep): void {
 	delete step.currentToolArgs;
 	delete step.currentToolStartedAt;
 	delete step.currentPath;
+	delete step.openToolCalls;
 	step.recentTools = [];
 	step.recentOutput = [];
 }
@@ -2697,15 +2699,20 @@ export async function runSubagent(
 	const activeLongRunningSteps = new Set<number>();
 	const mutatingFailureStates = initialStatusSteps.map(() => createMutatingFailureState());
 	const pendingToolResults: Array<{ tool: string; path?: string; mutates: boolean; startedAt?: number } | undefined> = initialStatusSteps.map(() => undefined);
-	type ActiveToolCall = { key: string; tool: string; args: string; startedAt: number; path?: string; blocksSupervisor: boolean };
+	// `order` counts tool starts across all children of the run: of starts in one millisecond, the higher one is the later.
+	type ActiveToolCall = { key: string; tool: string; args: string; startedAt: number; order: number; path?: string; blocksSupervisor: boolean };
+	let toolStartOrder = 0;
 	const activeToolCalls = initialStatusSteps.map(() => new Map<string, ActiveToolCall>());
 	const activeToolKeysByName = initialStatusSteps.map(() => new Map<string, string[]>());
 	const activeToolSequences = initialStatusSteps.map(() => 0);
-	const latestActiveToolCall = (flatIndex: number): ActiveToolCall | undefined => [...(activeToolCalls[flatIndex]?.values() ?? [])].sort((left, right) => right.startedAt - left.startedAt)[0];
+	// Map order is start order: of calls started in one millisecond, the later one is the latest started.
+	const latestActiveToolCall = (flatIndex: number): ActiveToolCall | undefined => [...(activeToolCalls[flatIndex]?.values() ?? [])].reduce<ActiveToolCall | undefined>((latest, call) => !latest || call.startedAt >= latest.startedAt ? call : latest, undefined);
 	const refreshStepCurrentTool = (flatIndex: number): void => {
 		const step = statusPayload.steps[flatIndex];
 		if (!step) return;
 		const active = latestActiveToolCall(flatIndex);
+		const openCalls = [...(activeToolCalls[flatIndex]?.values() ?? [])].map((call) => ({ ...(call.key.startsWith("id:") ? { id: call.key.slice(3) } : {}), name: call.tool, startedAt: call.startedAt, order: call.order }));
+		setOptionalProperty(step, "openToolCalls", openCalls.length > 0 ? openCalls : undefined);
 		if (!active) {
 			delete step.currentTool;
 			delete step.currentToolArgs;
@@ -2727,11 +2734,13 @@ export async function runSubagent(
 			tool: event.toolName,
 			args: input.argsPreview,
 			startedAt: input.now,
+			order: ++toolStartOrder,
 			blocksSupervisor: input.blocksSupervisor,
 			...(input.currentPath !== undefined ? { path: input.currentPath } : {}),
 		};
-		activeToolCalls[flatIndex]?.set(key, active);
-		const keysByName = activeToolKeysByName[flatIndex];
+		// Steps appended to a chain after the start have no tracking yet: it starts with their first tool.
+		(activeToolCalls[flatIndex] ??= new Map<string, ActiveToolCall>()).set(key, active);
+		const keysByName = (activeToolKeysByName[flatIndex] ??= new Map<string, string[]>());
 		const keys = keysByName?.get(active.tool) ?? [];
 		keys.push(key);
 		keysByName?.set(active.tool, keys);
@@ -2795,9 +2804,15 @@ export async function runSubagent(
 		}));
 	};
 	const syncTopLevelCurrentTool = (): void => {
+		// Of tools of different children started in one millisecond, the one started later is current.
 		const activeStep = statusPayload.steps
-			.filter((step) => step.status === "running" && typeof step.currentTool === "string" && step.currentTool.length > 0)
-			.sort((left, right) => (right.currentToolStartedAt ?? 0) - (left.currentToolStartedAt ?? 0))[0];
+			.map((step, index) => ({ step, order: latestActiveToolCall(index)?.order ?? 0 }))
+			.filter(({ step }) => step.status === "running" && typeof step.currentTool === "string" && step.currentTool.length > 0)
+			.reduce<{ step: RunnerStatusStep; order: number } | undefined>((latest, entry) => {
+				const started = entry.step.currentToolStartedAt ?? 0;
+				const latestStarted = latest?.step.currentToolStartedAt ?? 0;
+				return !latest || started > latestStarted || (started === latestStarted && entry.order > latest.order) ? entry : latest;
+			}, undefined)?.step;
 		setOptionalProperty(statusPayload, "currentTool", activeStep?.currentTool);
 		setOptionalProperty(statusPayload, "currentToolStartedAt", activeStep?.currentToolStartedAt);
 		setOptionalProperty(statusPayload, "currentPath", activeStep?.currentPath);
@@ -3173,12 +3188,18 @@ export async function runSubagent(
 				const input = usage.input ?? usage.inputTokens ?? 0;
 				const output = usage.output ?? usage.outputTokens ?? 0;
 				const window = input + (usage.cacheRead ?? usage.cacheReadTokens ?? 0);
+				const cacheRead = usage.cacheRead ?? usage.cacheReadTokens ?? 0;
+				const cacheWrite = usage.cacheWrite ?? 0;
 				const previousInput = step.tokens?.input ?? 0;
 				const previousOutput = step.tokens?.output ?? 0;
-				step.tokens = { input: previousInput + input, output: previousOutput + output, total: previousInput + previousOutput + input + output, window, windowPeak: Math.max(step.tokens?.windowPeak ?? 0, window) };
+				const stepCacheRead = (step.tokens?.cacheRead ?? 0) + cacheRead;
+				const stepCacheWrite = (step.tokens?.cacheWrite ?? 0) + cacheWrite;
+				step.tokens = { input: previousInput + input, output: previousOutput + output, total: previousInput + previousOutput + input + output, window, windowPeak: Math.max(step.tokens?.windowPeak ?? 0, window), ...(stepCacheRead > 0 ? { cacheRead: stepCacheRead } : {}), ...(stepCacheWrite > 0 ? { cacheWrite: stepCacheWrite } : {}) };
 				const totalInput = statusPayload.totalTokens?.input ?? 0;
 				const totalOutput = statusPayload.totalTokens?.output ?? 0;
-				statusPayload.totalTokens = { input: totalInput + input, output: totalOutput + output, total: totalInput + totalOutput + input + output, window, windowPeak: Math.max(statusPayload.totalTokens?.windowPeak ?? 0, window) };
+				const totalCacheRead = (statusPayload.totalTokens?.cacheRead ?? 0) + cacheRead;
+				const totalCacheWrite = (statusPayload.totalTokens?.cacheWrite ?? 0) + cacheWrite;
+				statusPayload.totalTokens = { input: totalInput + input, output: totalOutput + output, total: totalInput + totalOutput + input + output, window, windowPeak: Math.max(statusPayload.totalTokens?.windowPeak ?? 0, window), ...(totalCacheRead > 0 ? { cacheRead: totalCacheRead } : {}), ...(totalCacheWrite > 0 ? { cacheWrite: totalCacheWrite } : {}) };
 				refreshUsageBudget();
 			}
 			statusPayload.turnCount = Math.max(statusPayload.turnCount ?? 0, step.turnCount);
@@ -3692,6 +3713,10 @@ export async function runSubagent(
 			}
 			mutatingFailureStates.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => createMutatingFailureState()));
 			pendingToolResults.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => undefined));
+			// Tool tracking follows the materialized children, or their starts are lost or land on other steps.
+			activeToolCalls.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => new Map<string, ActiveToolCall>()));
+			activeToolKeysByName.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => new Map<string, string[]>()));
+			activeToolSequences.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => 0));
 			const materializedDelta = dynamicStatusSteps.length - 1;
 			for (const group of statusPayload.parallelGroups) {
 				if (group.stepIndex === stepIndex) {
@@ -4327,7 +4352,7 @@ export async function runSubagent(
 						? { ...fallbackTokens, ...(observedTokens?.window !== undefined ? { window: observedTokens.window } : {}), ...(observedTokens?.windowPeak !== undefined ? { windowPeak: observedTokens.windowPeak } : {}) }
 						: null);
 					if (!taskTokens) continue;
-					requiredStatusStep(statusPayload, fi).tokens = taskTokens;
+					requiredStatusStep(statusPayload, fi).tokens = keepCacheTokens(taskTokens, observedTokens);
 					previousCumulativeTokens = {
 						input: previousCumulativeTokens.input + taskTokens.input,
 						output: previousCumulativeTokens.output + taskTokens.output,
@@ -4338,7 +4363,7 @@ export async function runSubagent(
 							: {}),
 					};
 				}
-				statusPayload.totalTokens = { ...previousCumulativeTokens };
+				statusPayload.totalTokens = keepCacheTokens({ ...previousCumulativeTokens }, statusPayload.totalTokens);
 				statusPayload.lastUpdate = Date.now();
 				writeStatusPayload();
 
@@ -4770,8 +4795,10 @@ export async function runSubagent(
 			if (singleResult.capabilityCeiling) statusPayload.capabilityCeiling = singleResult.capabilityCeiling;
 			if (singleResult.capabilityAudit) statusPayload.capabilityAudit = singleResult.capabilityAudit;
 			if (stepTokens) {
-				requiredStatusStep(statusPayload, flatIndex).tokens = stepTokens;
-				statusPayload.totalTokens = { ...previousCumulativeTokens };
+				// The totals of the session file and of the final usage carry no cache counts.
+				const liveTokens = requiredStatusStep(statusPayload, flatIndex).tokens;
+				requiredStatusStep(statusPayload, flatIndex).tokens = keepCacheTokens(stepTokens, liveTokens);
+				statusPayload.totalTokens = keepCacheTokens({ ...previousCumulativeTokens }, statusPayload.totalTokens);
 			}
 			statusPayload.lastUpdate = stepEndTime;
 			writeStatusPayload();

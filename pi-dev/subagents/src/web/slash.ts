@@ -14,6 +14,9 @@ import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts
 import { findWebChildren, releaseWebChildClaim, stopWebChildByLedger, webChildLedger, webChildLedgersForParent, webChildStopAddresses } from "./host-integration.ts";
 import { findWebChildPolicyEntry, matchWebChildLedgers, verifyWebChildPolicy, webChildLedgerDir, type WebChildLedger } from "./policy.ts";
 import { addWebChildPendingRequest, cancelWebChildRequest, postWebChildRequest, releaseWebChildChannel, webChildBusyText, webChildChannel, webChildRequestText, type WebChildEvent, type WebChildPendingRequest, type WebChildTurnOutcome, type WebChildTurnSettledEvent } from "./registry.ts";
+import { readLiveWebChildActivity, webChildOpenToolCalls, webChildRunActivity } from "./activity.ts";
+import { formatRunActivity, type RunActivity } from "../runs/shared/run-activity.ts";
+import { formatSessionTurns, readSessionTurns, sessionTurnsLimit, type SessionTurns, type SessionTurnsOptions } from "../runs/shared/session-turns.ts";
 
 export const WEB_SLASH_USAGE = [
 	"Usage: /subagents-web <command> [arguments]",
@@ -197,33 +200,71 @@ export async function continueWebChild(ctx: ExtensionContext, reference: string,
 	}
 }
 
-async function childStatus(daemon: PiWebDaemon, ledger: WebChildLedger): Promise<string> {
-	const response = await daemon.request("GET", `/sessions/${encodeURIComponent(ledger.sessionId)}/status?cwd=${encodeURIComponent(ledger.cwd)}`);
-	const companion = webChildChannel(ledger.sessionId).companion;
-	const contract = companion ? (companion.state.kind === "ready" ? "restored" : `locked (${companion.state.reason})`) : "not loaded";
-	if (response.status !== 200) return `${ledger.sessionId} ${ledger.agent}: ${ledger.state}; PI WEB: ${piWebErrorText(response)}`;
-	const body = response.body as { isStreaming?: boolean; isCompacting?: boolean; pendingMessageCount?: number; messageCount?: number };
-	const activity = body.isStreaming ? "running" : body.isCompacting ? "compacting" : "idle";
-	const lastTurn = ledger.lastTurn ? `; last turn ${ledger.lastTurn.outcome} at ${ledger.lastTurn.at}` : "";
-	return `${ledger.sessionId} ${ledger.agent} (run ${ledger.runId}${ledger.mode === "async" ? ", tracked" : ""}): task ${ledger.state}${ledger.terminated ? ", stopped" : ""}${lastTurn}; session ${activity}, ${body.messageCount ?? 0} messages, ${body.pendingMessageCount ?? 0} queued; contract ${contract}${ledger.error ? `; last error: ${ledger.error}` : ""}`;
+export interface WebChildStatus {
+	text: string;
+	activity: RunActivity;
 }
 
-function matchingLedgers(ctx: ExtensionContext, reference: string): WebChildLedger[] {
+/** The status of one child; a closed child is reported from its files, since GET status would open its runtime. */
+export async function webChildRunStatus(daemon: Pick<PiWebDaemon, "request">, ledger: WebChildLedger): Promise<WebChildStatus> {
+	const companion = webChildChannel(ledger.sessionId).companion;
+	const contract = companion ? (companion.state.kind === "ready" ? "restored" : `locked (${companion.state.reason})`) : "not loaded";
+	// The runtime of an open child runs in this process: what it saw counts over the file.
+	const live = readLiveWebChildActivity(ledger.sessionId);
+	const { record } = live;
+	const activityProblem = "error" in live ? `; activity file unreadable: ${live.error instanceof Error ? live.error.message : String(live.error)}` : "";
+	const lastTurn = ledger.lastTurn ? `; last turn ${ledger.lastTurn.outcome} at ${ledger.lastTurn.at}` : "";
+	const task = `${ledger.sessionId} ${ledger.agent} (run ${ledger.runId}${ledger.mode === "async" ? ", tracked" : ""}): task ${ledger.state}${ledger.terminated ? ", stopped" : ""}${lastTurn}`;
+	const lastError = ledger.error ? `; last error: ${ledger.error}` : "";
+	const report = (session: RunActivity["session"], text: string): WebChildStatus => {
+		const activity = webChildRunActivity(ledger, session, record);
+		return { text: `${text}; activity: ${formatRunActivity(activity)}${activityProblem}`, activity };
+	};
+	if (!companion) return report("closed", `${task}; session closed; contract ${contract}${lastError}`);
+	const response = await daemon.request("GET", `/sessions/${encodeURIComponent(ledger.sessionId)}/status?cwd=${encodeURIComponent(ledger.cwd)}`);
+	if (response.status !== 200) return report(undefined, `${ledger.sessionId} ${ledger.agent}: ${ledger.state}; PI WEB: ${piWebErrorText(response)}`);
+	const body = response.body as { isStreaming?: boolean; isCompacting?: boolean; pendingMessageCount?: number; messageCount?: number };
+	const session = body.isStreaming ? "running" : body.isCompacting ? "compacting" : "idle";
+	return report(session, `${task}; session ${session}, ${body.messageCount ?? 0} messages, ${body.pendingMessageCount ?? 0} queued; contract ${contract}${lastError}`);
+}
+
+function matchingLedgers(ctx: Pick<ExtensionContext, "sessionManager">, reference: string): WebChildLedger[] {
 	return matchWebChildLedgers(webChildLedgersForParent(ctx), reference);
 }
 
-/** The `/subagents-web status` text of the PI WEB child of this parent that `reference` names; undefined when it names none. */
-export async function webChildStatusText(ctx: ExtensionContext, reference: string): Promise<string | undefined> {
+/** The status of the PI WEB child of this parent that `reference` names; undefined when it names none. */
+export async function webChildStatus(ctx: ExtensionContext, reference: string): Promise<WebChildStatus | undefined> {
 	const daemon = detectPiWebDaemon();
 	if (!daemon || !reference.trim() || matchingLedgers(ctx, reference).length === 0) return undefined;
-	return childStatus(daemon, resolveLedger(ctx, reference));
+	return webChildRunStatus(daemon, resolveLedger(ctx, reference));
 }
 
 /** One status line per PI WEB child of this parent; empty outside PI WEB or without children. */
 export async function webChildrenStatusLines(ctx: ExtensionContext): Promise<string[]> {
 	const daemon = detectPiWebDaemon();
 	if (!daemon) return [];
-	return Promise.all(webChildLedgersForParent(ctx).map((ledger) => childStatus(daemon, ledger)));
+	return Promise.all(webChildLedgersForParent(ctx).map(async (ledger) => (await webChildRunStatus(daemon, ledger)).text));
+}
+
+/** `view: "turns"` of the PI WEB child of this parent that `reference` names; undefined when it names none. */
+export function webChildTurns(ctx: Pick<ExtensionContext, "sessionManager">, reference: string, turns: unknown): { text: string; turns: SessionTurns } | undefined {
+	if (!reference.trim() || matchingLedgers(ctx, reference).length === 0) return undefined;
+	const ledger = resolveLedger(ctx, reference);
+	const limit = sessionTurnsLimit(turns);
+	const companion = webChildChannel(ledger.sessionId).companion;
+	let active: SessionTurnsOptions["active"];
+	let note = "";
+	if (companion && !companion.isIdle()) {
+		const live = readLiveWebChildActivity(ledger.sessionId);
+		const { record } = live;
+		// The turns stay readable without the file and say why a call may not show as running.
+		if ("error" in live) note = "\nActivity file unreadable: only the calls this process saw are shown as running.";
+		active = { runId: ledger.runId, openToolCalls: webChildOpenToolCalls(ledger, "running", record) };
+	}
+	// Only the runs its ledger took name turns: a resume whose ledger write failed left its policy behind.
+	const runIds = [...(ledger.runIds ?? []), ledger.runId];
+	const result = readSessionTurns(ledger.sessionFile, { limit, runIds, ...(active ? { active } : {}) });
+	return { text: `Child: ${ledger.sessionId} ${ledger.agent}${note}\n${formatSessionTurns(result)}`, turns: result };
 }
 
 const WEB_CHILDREN_LIST_LIMIT = 10;
@@ -323,10 +364,10 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 	}
 	if (!daemon) return "Not running inside a PI WEB session daemon.";
 	if (command === "status") {
-		if (rest) return childStatus(daemon, resolveLedger(ctx, rest));
+		if (rest) return (await webChildRunStatus(daemon, resolveLedger(ctx, rest))).text;
 		const ledgers = webChildLedgersForParent(ctx);
 		if (ledgers.length === 0) return "This session has no PI WEB children.";
-		return (await Promise.all(ledgers.map((ledger) => childStatus(daemon, ledger)))).join("\n");
+		return (await Promise.all(ledgers.map(async (ledger) => (await webChildRunStatus(daemon, ledger)).text))).join("\n");
 	}
 	const firstSpace = rest.indexOf(" ");
 	const reference = firstSpace === -1 ? rest : rest.slice(0, firstSpace);
@@ -418,7 +459,7 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 			if (opened.status !== 200) return `PI WEB could not open child ${fresh.sessionId}: ${piWebErrorText(opened)}`;
 			const deadline = Date.now() + 30_000;
 			while (!webChildChannel(fresh.sessionId).companion && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 200));
-			return childStatus(daemon, fresh);
+			return (await webChildRunStatus(daemon, fresh)).text;
 		}
 		default:
 			return `Unknown /subagents-web command '${command}'.\n${WEB_SLASH_USAGE}`;

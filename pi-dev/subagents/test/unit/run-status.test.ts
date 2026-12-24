@@ -1739,3 +1739,132 @@ describe("async run status inspection", () => {
 		}
 	});
 });
+
+describe("async run activity and turns in status", () => {
+	const T0 = Date.parse("2026-12-23T10:00:00.000Z");
+	const iso = (offset: number) => new Date(T0 + offset).toISOString();
+
+	function writeRun(root: string, status: Record<string, unknown>): string {
+		const asyncRoot = path.join(root, "runs");
+		const asyncDir = path.join(asyncRoot, String(status.runId));
+		fs.mkdirSync(asyncDir, { recursive: true });
+		fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status, null, 2), "utf-8");
+		return asyncRoot;
+	}
+
+	it("reports the activity of the run as a line and as details", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-activity-"));
+		try {
+			const asyncRoot = writeRun(root, {
+				runId: "run-act", mode: "single", state: "running", pid: 12345, startedAt: T0, lastUpdate: T0 + 9000,
+				lastActivityAt: T0 + 9000, currentTool: "bash", currentToolStartedAt: T0 + 8000, turnCount: 3, toolCount: 4,
+				totalTokens: { input: 100, output: 20, total: 120, cacheRead: 50, cacheWrite: 5 },
+				steps: [{ agent: "worker", status: "running", startedAt: T0, openToolCalls: [{ id: "c1", name: "read", startedAt: T0 + 7000 }, { id: "c2", name: "bash", startedAt: T0 + 8000 }], currentTool: "bash", currentToolStartedAt: T0 + 8000 }],
+			});
+			const result = inspectSubagentStatus({ id: "run-act" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), kill: () => true, now: () => T0 + 10_000 });
+			assert.deepEqual(result.details.activity, {
+				state: "running", lastActivityAt: iso(9000), currentTool: "bash", currentToolStartedAt: iso(8000),
+				openTools: 2, turnCount: 3, toolCount: 4, tokens: { input: 100, output: 20, cacheRead: 50, cacheWrite: 5, total: 120 },
+			});
+			assert.match(textContent(result), /Run activity: state running · last activity 2026-12-23T10:00:09\.000Z · tool bash since 2026-12-23T10:00:08\.000Z \(2 open\) · 3 turns · 4 tools · 120 tokens \(input 100, output 20, cache read 50, cache write 5\)/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("names the later started of the tools parallel steps started in one millisecond", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-activity-"));
+		try {
+			// The runner numbers the starts of all children: `read` started after `bash`.
+			const call = (id: string, name: string, order: number) => ({ id, name, startedAt: T0 + 8000, order });
+			const asyncRoot = writeRun(root, {
+				runId: "run-tie", mode: "parallel", state: "running", pid: 12345, startedAt: T0, lastUpdate: T0 + 9000,
+				parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
+				steps: [
+					{ agent: "a", status: "running", startedAt: T0, openToolCalls: [call("a1", "read", 2)] },
+					{ agent: "b", status: "running", startedAt: T0, openToolCalls: [call("b1", "bash", 1)] },
+				],
+			});
+			const result = inspectSubagentStatus({ id: "run-tie" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), kill: () => true, now: () => T0 + 10_000 });
+			const activity = result.details.activity;
+			assert.deepEqual([activity?.currentTool, activity?.currentToolStartedAt, activity?.openTools], ["read", iso(8000), 2]);
+			assert.match(textContent(result), /tool read since 2026-12-23T10:00:08\.000Z \(2 open\)/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("shows the last turns of the only child from its recorded session file under a trusted root", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-turns-"));
+		try {
+			const sessionRoot = path.join(root, "sessions");
+			const sessionDir = path.join(sessionRoot, "async-run-turns");
+			fs.mkdirSync(sessionDir, { recursive: true });
+			fs.writeFileSync(path.join(sessionDir, "child.jsonl"), [
+				{ type: "session", version: 3, id: "child", timestamp: iso(0), cwd: "/repo" },
+				{ type: "message", id: "a1", parentId: null, timestamp: iso(2000), message: { role: "assistant", timestamp: T0 + 1000, stopReason: "toolUse", usage: { input: 3, output: 2 }, content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } }] } },
+				{ type: "message", id: "r1", parentId: "a1", timestamp: iso(5001), message: { role: "toolResult", toolCallId: "c1", toolName: "bash", isError: false, timestamp: T0 + 5000, content: [] } },
+				{ type: "message", id: "a2", parentId: "r1", timestamp: iso(7000), message: { role: "assistant", timestamp: T0 + 6000, stopReason: "stop", usage: { input: 4, output: 1 }, content: [{ type: "text", text: "done" }] } },
+			].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+			const asyncRoot = writeRun(root, { runId: "run-turns", mode: "single", state: "complete", startedAt: T0, sessionDir, steps: [{ agent: "worker", status: "complete", startedAt: T0, sessionFile: path.join(sessionDir, "child.jsonl") }] });
+			const deps = { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), sessionRoots: [sessionRoot] };
+			const result = inspectSubagentStatus({ id: "run-turns", view: "turns", turns: 1 }, deps);
+			assert.equal(result.isError, undefined);
+			assert.deepEqual([result.details.turns?.total, result.details.turns?.items.map((turn) => [turn.number, turn.runId, turn.text])], [2, [[2, "run-turns", "done"]]]);
+			assert.match(textContent(result), /^Run: run-turns\nTurns: last 1 of 2\nTurn 2 \(run run-turns\)/);
+			const all = inspectSubagentStatus({ id: "run-turns", view: "turns" }, deps);
+			assert.deepEqual(all.details.turns?.items[0]?.tools, [{ id: "c1", name: "bash", args: "{\"command\":\"ls\"}", outcome: "ok", startedAt: iso(2000), endedAt: iso(5000), durationMs: 3000 }]);
+			const outside = inspectSubagentStatus({ id: "run-turns", view: "turns" }, { ...deps, sessionRoots: [path.join(root, "other")] });
+			assert.equal(outside.isError, true);
+			assert.match(textContent(outside), /outside trusted roots/);
+			// A directory symlinked inside the trusted root still leads out of it.
+			const linkedRoot = path.join(root, "linked-sessions");
+			fs.mkdirSync(linkedRoot);
+			fs.symlinkSync(sessionDir, path.join(linkedRoot, "link"));
+			writeRun(root, { runId: "run-linked", mode: "single", state: "complete", startedAt: T0, steps: [{ agent: "worker", status: "complete", startedAt: T0, sessionFile: path.join(linkedRoot, "link", "child.jsonl") }] });
+			const linked = inspectSubagentStatus({ id: "run-linked", view: "turns" }, { ...deps, sessionRoots: [linkedRoot] });
+			assert.equal(linked.isError, true);
+			assert.match(textContent(linked), /outside trusted roots/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("asks for the child of a run with several children and names a child without a known session file", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-turns-index-"));
+		try {
+			const asyncRoot = writeRun(root, { runId: "run-two", mode: "parallel", state: "complete", startedAt: T0, steps: [{ agent: "a", status: "complete" }, { agent: "b", status: "complete" }] });
+			const deps = { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), sessionRoots: [root] };
+			assert.match(textContent(inspectSubagentStatus({ id: "run-two", view: "turns" }, deps)), /Turns view requires index when the run has 2 children\./);
+			assert.match(textContent(inspectSubagentStatus({ id: "run-two", view: "turns", index: 1 }, deps)), /The session file of child 1 is not known/);
+			assert.match(textContent(inspectSubagentStatus({ id: "run-two", view: "turns", index: 2 }, deps)), /Turns index 2 is out of range for 2 children\./);
+			assert.match(textContent(inspectSubagentStatus({ view: "turns" }, deps)), /Turns view requires an id\./);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("names the turns of a resumed child by the run that ended before them", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-turns-ended-"));
+		try {
+			const sessionRoot = path.join(root, "sessions");
+			fs.mkdirSync(sessionRoot, { recursive: true });
+			const sessionFile = path.join(sessionRoot, "child.jsonl");
+			const answer = (id: string, parentId: string | null, start: number, text: string) => ({ type: "message", id, parentId, timestamp: iso(start + 500), message: { role: "assistant", timestamp: T0 + start, stopReason: "stop", content: [{ type: "text", text }] } });
+			// The resumed run writes on in the same file after the first one ended.
+			fs.writeFileSync(sessionFile, [
+				{ type: "session", version: 3, id: "child", timestamp: iso(0), cwd: "/repo" },
+				answer("a1", null, 1000, "first run"),
+				answer("a2", "a1", 9000, "resumed run"),
+			].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+			const deps = { asyncDirRoot: path.join(root, "runs"), resultsDir: path.join(root, "results"), sessionRoots: [sessionRoot] };
+			const runs = (runId: string) => inspectSubagentStatus({ id: runId, view: "turns" }, deps).details.turns?.items.map((turn) => turn.runId ?? null);
+			writeRun(root, { runId: "run-step-end", mode: "single", state: "complete", startedAt: T0, endedAt: T0 + 20_000, steps: [{ agent: "worker", status: "complete", startedAt: T0, endedAt: T0 + 5000, sessionFile }] });
+			assert.deepEqual(runs("run-step-end"), ["run-step-end", null], "the end of the child");
+			writeRun(root, { runId: "run-end", mode: "single", state: "complete", startedAt: T0, endedAt: T0 + 5000, steps: [{ agent: "worker", status: "complete", startedAt: T0, sessionFile }] });
+			assert.deepEqual(runs("run-end"), ["run-end", null], "the end of the run");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+});

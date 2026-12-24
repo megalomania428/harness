@@ -12,6 +12,8 @@ import type { ModelScopeRule } from "../runs/shared/model-scope.ts";
 import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
 import type { AuthorityPolicyConfig } from "../policy/authority.ts";
 import type { ThinkingLevel } from "./model-info.ts";
+import type { RunActivity, RunOpenToolCall } from "../runs/shared/run-activity.ts";
+import type { SessionTurns } from "../runs/shared/session-turns.ts";
 import type { GlobalMissionIndexRecord, MissionRecord, MissionStoreConfig } from "../missions/types.ts";
 import type { ExtensionBindings } from "../runs/shared/extension-bindings.ts";
 import type { WorkflowChildPermitContext } from "./workflow-child-permit.ts";
@@ -314,6 +316,9 @@ export interface TokenUsage {
 	window?: number;
 	/** Largest window observed in this usage scope. */
 	windowPeak?: number;
+	/** Cache tokens summed over the scope; absent while zero. */
+	cacheRead?: number;
+	cacheWrite?: number;
 }
 
 export type ActivityState = "active_long_running" | "needs_attention";
@@ -1417,6 +1422,10 @@ export interface Details {
 	/** Run-level context summary. "mixed" when children resolved to different modes. */
 	context?: "fresh" | "fork" | "mixed";
 	results: SingleResult[];
+	/** Activity of the run `status` names, the same in the terminal and in PI WEB. */
+	activity?: RunActivity;
+	/** `status` with `view: "turns"`: the last turns of the child's own history. */
+	turns?: SessionTurns;
 	workflowChildren?: WorkflowChildSummary;
 	/**
 	 * Terminal completion payloads for runs this bg_wait call observed
@@ -1958,6 +1967,8 @@ export interface AsyncStatus {
 		currentTool?: string;
 		currentToolArgs?: string;
 		currentToolStartedAt?: number;
+		/** Tool calls open now, in start order; absent while none is. */
+		openToolCalls?: RunOpenToolCall[];
 		currentPath?: string;
 		recentTools?: Array<{ tool: string; args: string; endMs: number }>;
 		recentOutput?: string[];

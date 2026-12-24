@@ -68,7 +68,7 @@ import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-sessi
 import { hasWebChildCompanionForRun } from "../../web/registry.ts";
 import { readCallerOwnedRuns } from "../../web/caller-completions.ts";
 import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
-import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatusText } from "../../web/slash.ts";
+import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatus, webChildTurns } from "../../web/slash.ts";
 import { listWebChildLedgers, matchWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
 import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
@@ -325,8 +325,9 @@ export interface SubagentParamsLike {
 	supersession?: unknown;
 	index?: number;
 	childId?: string;
-	view?: "fleet" | "transcript";
+	view?: "fleet" | "transcript" | "turns";
 	lines?: number;
+	turns?: number;
 	topic?: string;
 	chainName?: string;
 	config?: unknown;
@@ -6736,7 +6737,15 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					}
 					return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
 				}
-				if (paramsWithResolvedCwd.view === "fleet" || paramsWithResolvedCwd.view === "transcript") {
+				if (paramsWithResolvedCwd.view === "turns" && targetRunId && webForegroundByDefault(ctx)) {
+					try {
+						const childTurns = webChildTurns(ctx, targetRunId, paramsWithResolvedCwd.turns);
+						if (childTurns !== undefined) return withBudget({ content: [{ type: "text", text: childTurns.text }], details: { mode: "management", results: [], turns: childTurns.turns } });
+					} catch (error) {
+						return withBudget({ content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } });
+					}
+				}
+				if (paramsWithResolvedCwd.view === "fleet" || paramsWithResolvedCwd.view === "transcript" || paramsWithResolvedCwd.view === "turns") {
 					return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
 				}
 				const inPiWebParent = webForegroundByDefault(ctx);
@@ -6755,8 +6764,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					}
 					if (inPiWebParent) {
 						try {
-							const childStatus = await webChildStatusText(ctx, targetRunId);
-							if (childStatus !== undefined) return withBudget({ content: [{ type: "text", text: childStatus }], details: { mode: "management", results: [] } });
+							const childStatus = await webChildStatus(ctx, targetRunId);
+							if (childStatus !== undefined) return withBudget({ content: [{ type: "text", text: childStatus.text }], details: { mode: "management", results: [], activity: childStatus.activity } });
 						} catch (error) {
 							return withBudget({ content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } });
 						}

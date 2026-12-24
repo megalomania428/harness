@@ -9,9 +9,11 @@ import { formatAsyncResultTranscript, formatAsyncRunTranscript, formatNestedRunT
 import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
 import { formatModelThinking } from "../../shared/formatters.ts";
 import { formatActivityLabel } from "../../shared/status-format.ts";
+import { asyncRunActivity, formatRunActivity } from "../shared/run-activity.ts";
 import { DIRS, type AsyncStatus, type Details, type ForegroundRunControl, type ForegroundResumeRun, type NestedRunSummary, type SteeringStatus, type SubagentState } from "../../shared/types.ts";
 import { inspectActiveAsyncCapacityOwner, type ActiveAsyncCapacityInspection } from "./active-async-capacity.ts";
 import { readStatus } from "../../shared/utils.ts";
+import { formatSessionTurns, readSessionTurns, sessionTurnsLimit } from "../shared/session-turns.ts";
 import { resolveSubagentIntercomTarget } from "../../intercom/intercom-bridge.ts";
 import { normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
 import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
@@ -40,8 +42,9 @@ interface RunStatusParams {
 	runId?: string;
 	dir?: string;
 	index?: number;
-	view?: "fleet" | "transcript";
+	view?: "fleet" | "transcript" | "turns";
 	lines?: number;
+	turns?: number;
 }
 
 function formatProcessTerminal(value: AsyncStatus["processTerminal"] | undefined): string {
@@ -350,13 +353,52 @@ function formatNestedExactStatus(rootRunId: string, run: NestedRunSummary): stri
 	return lines.join("\n");
 }
 
+/** `view: "turns"` of an async run: the last turns of one child, read from its session file under a trusted root. */
+function asyncRunTurns(status: AsyncStatus, params: RunStatusParams, deps: RunStatusDeps, currentSessionId: string | undefined): AgentToolResult<Details> {
+	const fail = (text: string): AgentToolResult<Details> => ({ content: [{ type: "text", text }], isError: true, details: { mode: "single", results: [] } });
+	if (currentSessionId && status.sessionId !== currentSessionId) return fail("Turns view is only available for async runs owned by the current session.");
+	const steps = status.steps ?? [];
+	if (steps.length === 0) return fail("Turns view needs a run with children; this run records none.");
+	if (params.index === undefined && steps.length !== 1) return fail(`Turns view requires index when the run has ${steps.length} children.`);
+	const index = params.index ?? 0;
+	const step = Number.isInteger(index) ? steps[index] : undefined;
+	if (!step) return fail(`Turns index ${index} is out of range for ${steps.length} children.`);
+	try {
+		// Only a recorded file names the child's session: a shared session directory holds the files of other children too.
+		const sessionFile = step.sessionFile ?? (steps.length === 1 ? status.sessionFile : undefined);
+		if (!sessionFile) return fail(`The session file of child ${index} is not known: the run records no session file for it.`);
+		const within = (root: string, file: string): boolean => file === root || file.startsWith(`${root}${path.sep}`);
+		const roots = deps.sessionRoots ?? [];
+		const resolved = path.resolve(sessionFile);
+		const outside = (): AgentToolResult<Details> => fail(`Refusing to read a session file outside trusted roots: ${sessionFile}`);
+		if (!roots.some((root) => within(path.resolve(root), resolved))) return outside();
+		if (fs.existsSync(resolved)) {
+			// A symlinked directory on the way must not lead the read out of the roots.
+			const real = fs.realpathSync(resolved);
+			const realRoots = roots.flatMap((root) => { try { return [fs.realpathSync(root)]; } catch { return []; } });
+			if (!realRoots.some((root) => within(root, real))) return outside();
+		}
+		const running = status.state === "running" && step.status === "running";
+		// A resume writes on in the same file: the turns after the end of this child are not its own.
+		const endedAt = running ? undefined : step.endedAt ?? status.endedAt;
+		const turns = readSessionTurns(resolved, {
+			limit: sessionTurnsLimit(params.turns),
+			run: { runId: status.runId, startedAt: step.startedAt ?? status.startedAt, ...(endedAt !== undefined ? { endedAt } : {}) },
+			...(running ? { active: { runId: status.runId, openToolCalls: step.openToolCalls ?? [] } } : {}),
+		});
+		return { content: [{ type: "text", text: `Run: ${status.runId}\n${formatSessionTurns(turns)}` }], details: { mode: "single", results: [], turns } };
+	} catch (error) {
+		return fail(error instanceof Error ? error.message : String(error));
+	}
+}
+
 export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDeps = {}): AgentToolResult<Details> {
 	const asyncDirRoot = deps.asyncDirRoot ?? DIRS.async;
 	const resultsDir = deps.resultsDir ?? DIRS.results;
 	const currentSessionId = deps.state?.currentSessionId ?? undefined;
-	if (params.view && params.view !== "fleet" && params.view !== "transcript") {
+	if (params.view && params.view !== "fleet" && params.view !== "transcript" && params.view !== "turns") {
 		return {
-			content: [{ type: "text", text: `Unknown status view: ${params.view}. Valid: fleet, transcript.` }],
+			content: [{ type: "text", text: `Unknown status view: ${params.view}. Valid: fleet, transcript, turns.` }],
 			isError: true,
 			details: { mode: "single", results: [] },
 		};
@@ -370,6 +412,13 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 			const foreground = controls.find((control) => control.runId === deps.state?.lastForegroundControlId)
 				?? controls.sort((left, right) => right.updatedAt - left.updatedAt)[0];
 			if (foreground) return inspectSubagentStatus({ ...params, id: foreground.runId }, deps);
+		}
+		if (params.view === "turns") {
+			return {
+				content: [{ type: "text", text: "Turns view requires an id." }],
+				isError: true,
+				details: { mode: "single", results: [] },
+			};
 		}
 		if (deps.nested) {
 			return {
@@ -410,6 +459,13 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 			location = resolveAsyncRunLocation(params, asyncDirRoot, resultsDir);
 		} else if (!params.dir && requestedId) {
 			const resolved = resolveSubagentRunId(requestedId, { asyncDirRoot, resultsDir, state: deps.state, nested: deps.nested });
+			if (params.view === "turns" && (resolved?.kind === "foreground" || resolved?.kind === "nested")) {
+				return {
+					content: [{ type: "text", text: "Turns view is available for async runs and PI WEB children only." }],
+					isError: true,
+					details: { mode: "single", results: [] },
+				};
+			}
 			if (resolved?.kind === "foreground") {
 				const control = deps.state?.foregroundControls.get(resolved.id);
 				if (control && deps.state && params.view === "transcript") {
@@ -491,6 +547,7 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 					details: { mode: "single", results: [], ...(diskStatus.workflowReceiptPath ? { workflowReceiptPath: diskStatus.workflowReceiptPath } : {}), ...((sidecar ?? overlay) ? { lifecycleStatus: { processTerminal: sidecar ?? overlay } } : {}) },
 				};
 			}
+			if (params.view === "turns") return asyncRunTurns(diskStatus, params, deps, currentSessionId);
 			if (params.view === "transcript") {
 				if (currentSessionId && diskStatus.sessionId !== currentSessionId) {
 					return {
@@ -518,6 +575,7 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 					details: { mode: "single", results: [], ...(status.workflowReceiptPath ? { workflowReceiptPath: status.workflowReceiptPath } : {}), ...((sidecar ?? overlay) ? { lifecycleStatus: { processTerminal: sidecar ?? overlay } } : {}) },
 				};
 			}
+			if (params.view === "turns") return asyncRunTurns(status, params, deps, currentSessionId);
 			if (params.view === "transcript") {
 				if (currentSessionId && status.sessionId !== currentSessionId) {
 					return {
@@ -556,6 +614,7 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 			const started = new Date(status.startedAt).toISOString();
 			const updated = status.lastUpdate ? new Date(status.lastUpdate).toISOString() : "n/a";
 			const statusActivityText = status.state === "running" ? formatActivityLabel(status.lastActivityAt, status.activityState) : undefined;
+			const runActivity = asyncRunActivity(status);
 			const steeringText = formatSteeringSummary(status);
 			const processTerminal = readProcessTerminal(asyncDir, { runId: status.runId, runnerProcessInstanceId: status.processTerminal?.runnerProcessInstanceId })
 				?? sanitizeProcessTerminal(status.processTerminal, { runId: status.runId, runnerProcessInstanceId: status.processTerminal?.runnerProcessInstanceId }, path.join(asyncDir, "status.json"));
@@ -580,6 +639,7 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 				status.capabilityAudit ? `Capability audit: ${status.capabilityAudit.removedTools.length} tools removed, ${status.capabilityAudit.removedExtensionCount} extension entries removed` : undefined,
 				status.error ? `Error: ${status.error}` : undefined,
 				statusActivityText ? `Activity: ${statusActivityText}` : undefined,
+				`Run activity: ${formatRunActivity(runActivity)}`,
 				steeringText ? `Steering: ${steeringText}` : undefined,
 				`Mode: ${status.mode}`,
 				...(status.preflight ? [formatWorkflowPreflightPlanSummary(status.preflight)] : []),
@@ -707,7 +767,7 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 
 			const workflowChildren = parseWorkflowChildSummary(status.workflowChildren);
 			if (workflowChildren && workflowChildren.workflowRunId !== status.runId) throw new Error("workflowChildren.workflowRunId does not match async status runId.");
-			return { content: [{ type: "text", text: lines.join("\n") }], details: { mode: "single", results: [], ...(status.workflowReceiptPath ? { workflowReceiptPath: status.workflowReceiptPath } : {}), ...(status.preflight ? { preflight: status.preflight } : {}), ...(status.workflow?.preflightWarnings?.length ? { preflightWarnings: status.workflow.preflightWarnings } : {}), ...(workflowChildren ? { workflowChildren } : {}), ...(runFanoutBudget ? { runFanoutBudget } : {}), ...(processTerminal ? { lifecycleStatus: { processTerminal } } : {}) } };
+			return { content: [{ type: "text", text: lines.join("\n") }], details: { mode: "single", results: [], activity: runActivity, ...(status.workflowReceiptPath ? { workflowReceiptPath: status.workflowReceiptPath } : {}), ...(status.preflight ? { preflight: status.preflight } : {}), ...(status.workflow?.preflightWarnings?.length ? { preflightWarnings: status.workflow.preflightWarnings } : {}), ...(workflowChildren ? { workflowChildren } : {}), ...(runFanoutBudget ? { runFanoutBudget } : {}), ...(processTerminal ? { lifecycleStatus: { processTerminal } } : {}) } };
 		}
 	}
 
@@ -722,6 +782,9 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 		try {
 			const raw = fs.readFileSync(resultPath, "utf-8");
 			const data = JSON.parse(raw) as { id?: string; runId?: string; toolCallId?: string; agent?: string; success?: boolean; summary?: string; output?: string; exitCode?: number; state?: string; stopped?: boolean; timedOut?: boolean; turnBudgetExceeded?: boolean; processSignal?: string | null; sessionFile?: string; timeoutRecovery?: unknown; parallelHandoff?: { path?: string }; results?: Array<{ agent?: string; sessionName?: string; runId?: string; workflowKey?: string; output?: string; summary?: string; sessionFile?: string; state?: string; success?: boolean; exitCode?: number | null; stopped?: boolean; timedOut?: boolean; turnBudgetExceeded?: boolean; interrupted?: boolean; processSignal?: string | null; timeoutRecovery?: unknown }> };
+			if (params.view === "turns") {
+				return { content: [{ type: "text", text: "Turns view needs the async run directory with status.json; only the result file of this run is left." }], isError: true, details: { mode: "single", results: [] } };
+			}
 			if (params.view === "transcript") {
 				try {
 					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };

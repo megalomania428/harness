@@ -379,7 +379,7 @@ describe("SubagentParams schema", { skip: !schemasAvailable ? "typebox not avail
 		const viewSchema = SubagentParams?.properties?.view;
 		assert.ok(viewSchema, "view schema should exist");
 		assert.equal(viewSchema.type, "string");
-		assert.deepEqual(viewSchema.enum, ["fleet", "transcript"]);
+		assert.deepEqual(viewSchema.enum, ["fleet", "transcript", "turns"]);
 		assert.match(String(viewSchema.description ?? ""), /status view/i);
 		assert.match(String(viewSchema.description ?? ""), /transcript/i);
 
@@ -388,6 +388,12 @@ describe("SubagentParams schema", { skip: !schemasAvailable ? "typebox not avail
 		assert.equal(linesSchema.minimum, 1);
 		assert.equal(linesSchema.maximum, 500);
 		assert.match(String(linesSchema.description ?? ""), /transcript/i);
+
+		const turnsSchema = SubagentParams?.properties?.turns;
+		assert.ok(turnsSchema, "turns schema should exist");
+		assert.equal(turnsSchema.minimum, 1);
+		assert.equal(turnsSchema.maximum, 50);
+		assert.match(String(turnsSchema.description ?? ""), /turns/i);
 
 		const additionalSchema = SubagentParams?.properties?.additional;
 		assert.ok(additionalSchema, "additional schema should exist");
@@ -489,7 +495,8 @@ describe("SubagentParams schema", { skip: !schemasAvailable ? "typebox not avail
 		assert.ok(SubagentParams, "SubagentParams schema should exist");
 		const schema = SubagentParams as unknown as JsonSchemaNode;
 		const serialized = JSON.stringify(schema);
-		assert.ok(serialized.length <= 13_000, `expected concise schema at or under 13k chars, got ${serialized.length}`);
+		// The turns view adds `view: "turns"` and the `turns` parameter on top of the 13k budget.
+		assert.ok(serialized.length <= 13_200, `expected concise schema at or under 13.2k chars, got ${serialized.length}`);
 		assert.equal(serialized.includes('"$ref"'), false);
 		assert.equal(serialized.includes('"$defs"'), false);
 		assert.equal(serialized.split("Evidence policy;").length - 1, 1);

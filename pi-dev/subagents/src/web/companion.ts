@@ -33,6 +33,7 @@ import type { AcceptanceLedger, ResolvedAcceptanceConfig, ResolvedToolBudget } f
 import { detectPiWebDaemon, PI_WEB_SUPPORTED_PI_VERSION, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { applyWebChildLaunchIdentity, deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, WEB_CHILD_POLICY_TYPE, type WebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "./policy.ts";
 import { callerOwnedRunTakenBy, readCallerOwnedRuns, recordCallerOwnedResult, recordCallerOwnedTaken } from "./caller-completions.ts";
+import { createWebChildActivityTracker, readWebChildActivity, webChildActivityTracker, type WebChildActivityTracker } from "./activity.ts";
 import { renderWebChildSystemPrompt } from "./prompt.ts";
 import type { BuildSystemPromptOptions } from "./system-prompt.ts";
 import {
@@ -289,8 +290,23 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		}
 		return current.failure === undefined;
 	};
+	const activity = (sessionId: string): WebChildActivityTracker => webChildActivityTracker(sessionId, () => createWebChildActivityTracker({
+		read: (id) => {
+			try {
+				return readWebChildActivity(id);
+			} catch (error) {
+				// A failed read is retried; a damaged file keeps nothing to continue.
+				if (typeof (error as NodeJS.ErrnoException).code === "string") throw error;
+				logFailure("could not read the recorded activity of the child", error);
+				return undefined;
+			}
+		},
+		onReadError: (error) => logFailure("could not read the recorded activity of the child", error),
+		onWriteError: (error) => logFailure("could not record the activity of the child", error),
+	}));
 	const forward = (event: WebChildEvent): void => {
 		if (!run) return;
+		if (run.policy) activity(run.sessionId).observe(run.sessionId, run.policy.runId, event);
 		publishWebChildEvent(run.sessionId, event);
 	};
 	/**
@@ -632,6 +648,9 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		if (!isWebChildSession(ctx)) return;
 		const current: CompanionRun = { sessionId, generation: nextCompanionGeneration(), allowed: new Set(), armed: false, runOpen: false, claims: [], abortNoted: false, abortRequests: new Set(), acceptedInputs: new Map(), requestCompactionSeen: false, settleCheckScheduled: false, toolTimeouts: new Map(), toolTimeoutSequence: 0, ctx };
 		run = current;
+		// Before the ledger: a child that stays locked, even by a ledger it cannot read, keeps
+		// no tool of its old runtime open either.
+		activity(sessionId).start(sessionId);
 		try {
 			const loaded = loadWebChildLedger(sessionId);
 			if ("error" in loaded) throw new Error(loaded.error);
@@ -675,7 +694,8 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 	on("input", (event, ctx) => {
 		const current = run;
 		if (!current) return undefined;
-		forward({ type: "input", text: event.text, source: event.source, streamingBehavior: event.streamingBehavior });
+		const input: WebChildEvent = { type: "input", text: event.text, source: event.source, streamingBehavior: event.streamingBehavior };
+		forward(input);
 		const request = typeof event.text === "string" ? claimWebChildPendingRequest(current.sessionId, event.text) : undefined;
 		if (!checkLedger(current) || !current.ready) {
 			const reason = current.failure ?? "the child contract is still being restored";
@@ -697,6 +717,8 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 				try { ctx.ui.notify(`pi-subagents: ${refusal}`, "info"); } catch { /* advisory */ }
 				return { action: "handled" };
 			}
+			// The input opens the new run: its activity starts here, not with the first event Pi sends after it.
+			if (current.policy) activity(current.sessionId).observe(current.sessionId, current.policy.runId, input);
 		}
 		if (request) {
 			// This is an admission hint, not evidence of delivery to that turn.

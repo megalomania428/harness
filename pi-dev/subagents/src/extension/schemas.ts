@@ -304,10 +304,11 @@ const SubagentParamProperties = {
 	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
 	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
 	view: Type.Optional(Type.String({
-		enum: ["fleet", "transcript"],
-		description: "status view: fleet overview or transcript tail with id/dir and optional index.",
+		enum: ["fleet", "transcript", "turns"],
+		description: "status view: fleet, transcript tail or turns of one child; id/dir, optional index.",
 	})),
 	lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Transcript tail lines; default 80." })),
+	turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Turns view: count, default 5." })),
 	topic: Type.Optional(Type.String()),
 	message: Type.Optional(Type.String({ description: "resume/steer guidance or project.open prompt." })),
 	mode: Type.Optional(Type.String({ enum: ["steer", "follow_up", "auto", "plan", "apply"], description: "steer delivery mode; worktree.cleanup supports plan only, no apply/removal." })),

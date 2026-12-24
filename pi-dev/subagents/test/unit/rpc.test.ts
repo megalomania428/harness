@@ -117,6 +117,14 @@ describe("subagent extension RPC bridge", () => {
 			(reply as { data: { capabilities?: { statusProjection?: unknown } } }).data.capabilities?.statusProjection,
 			{ version: 1, untargeted: "in-memory-when-ready", targeted: "executor" },
 		);
+		assert.deepEqual(
+			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusActivity,
+			{ version: 1 },
+		);
+		assert.deepEqual(
+			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
+			{ version: 1 },
+		);
 
 		bridge.dispose();
 	});
@@ -259,6 +267,14 @@ describe("subagent extension RPC bridge", () => {
 		assert.equal(invalid.success, false);
 		assert.equal((invalid as { error: { code: string } }).error.code, "invalid_params");
 		assert.equal(executed.length, 1);
+
+		const turns = await request(events, "status-turns", "status", { id: "run-1", view: "turns", turns: 7 });
+		assert.equal(turns.success, true);
+		assert.deepEqual(executed[1], { action: "status", id: "run-1", view: "turns", turns: 7 });
+		const invalidTurns = await request(events, "status-invalid-turns", "status", { id: "run-1", view: "turns", turns: 51 });
+		assert.equal(invalidTurns.success, false);
+		assert.equal((invalidTurns as { error: { code: string } }).error.code, "invalid_params");
+		assert.equal(executed.length, 2);
 
 		bridge.dispose();
 	});

@@ -174,7 +174,7 @@ interface FleetCandidate {
 	goal?: unknown;
 }
 
-type StatusRpcParams = Pick<SubagentParamsLike, "id" | "runId" | "dir" | "index" | "view" | "lines">;
+type StatusRpcParams = Pick<SubagentParamsLike, "id" | "runId" | "dir" | "index" | "view" | "lines" | "turns">;
 
 /** A reply of the calling code to a pending supervisor request of one of its runs. */
 export interface SupervisorReplyInput {
@@ -411,6 +411,7 @@ function normalizeStatusParams(params: unknown): StatusRpcParams {
 	const output: StatusRpcParams = normalizeTargetParamsFromRecord(input);
 	if (input.view !== undefined) output.view = input.view as StatusRpcParams["view"];
 	if (input.lines !== undefined) output.lines = input.lines as number;
+	if (input.turns !== undefined) output.turns = input.turns as number;
 	return output;
 }
 
@@ -420,7 +421,8 @@ function hasStatusTarget(params: StatusRpcParams): boolean {
 		|| params.dir !== undefined
 		|| params.index !== undefined
 		|| params.view !== undefined
-		|| params.lines !== undefined;
+		|| params.lines !== undefined
+		|| params.turns !== undefined;
 }
 
 function canUseInMemoryStatus(state: SubagentState | undefined, sessionId: string | undefined): state is SubagentState {
@@ -469,6 +471,8 @@ function pingData(ctx: ExtensionContext | null) {
 			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
 			callerOwnedRuns: true,
 			supervisorReply: true,
+			statusActivity: { version: 1 },
+			statusTurns: { version: 1 },
 		},
 		events: {
 			ready: SUBAGENT_RPC_READY_EVENT,

@@ -20,6 +20,7 @@ import { it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createDefaultChildSessionFactory, type ChildSessionEvent } from "../../src/runs/shared/child-session.ts";
 import { isWebChildSession, registerWebChildCompanion } from "../../src/web/companion.ts";
+import { readLiveWebChildActivity, readWebChildActivity, writeWebChildActivity } from "../../src/web/activity.ts";
 import {
 	allocateWebChildSessionFile,
 	createWebChildAsyncReport,
@@ -33,7 +34,7 @@ import {
 	writeWebChildLedger,
 	WEB_CHILD_POLICY_TYPE,
 } from "../../src/web/policy.ts";
-import { addWebChildPendingRequest, webChildChannel, webChildRequestText, type WebChildEvent } from "../../src/web/registry.ts";
+import { addWebChildPendingRequest, webChildChannel, webChildInputText, webChildRequestText, type WebChildEvent } from "../../src/web/registry.ts";
 
 const AGENT_PROMPT = "<active_agent name=\"web-worker\"/>\n\nYou are the web worker. Answer with the fixture marker.";
 
@@ -189,6 +190,27 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 				await child.prompt("must not run");
 				assert.equal(auditLines().length, before);
 			} finally { await child.dispose(); }
+		}
+		for (const damage of ["policy", "ledger"] as const) {
+			await t.test(`drops the tools of the old runtime of a recorded run that stays locked by its ${damage}`, async () => {
+				const locked = prepare("append");
+				if (damage === "ledger") fs.writeFileSync(path.join(webChildLedgerDir(), `${locked.allocation.sessionId}.json`), "{broken");
+				else {
+					const lines = fs.readFileSync(locked.allocation.sessionFile, "utf8").trim().split("\n");
+					fs.writeFileSync(locked.allocation.sessionFile, `${lines.filter((line) => JSON.parse(line).customType !== WEB_CHILD_POLICY_TYPE).join("\n")}\n`);
+				}
+				const recorded = {
+					version: 1 as const, sessionId: locked.allocation.sessionId, runId: "native-web", lastActivityAt: 1000,
+					openToolCalls: [{ id: "c1", name: "bash", startedAt: 900 }], turnCount: 2, toolCount: 3,
+					tokens: { input: 10, output: 5, cacheRead: 1, cacheWrite: 1, total: 15 },
+				};
+				writeWebChildActivity(recorded);
+				const child = await open(locked.allocation.sessionFile);
+				try {
+					assert.equal(webChildChannel(locked.allocation.sessionId).companion?.state.kind, "failed");
+					assert.deepEqual(readWebChildActivity(locked.allocation.sessionId), { ...recorded, openToolCalls: [] });
+				} finally { await child.dispose(); }
+			});
 		}
 		const ordinary = prepare("append", { ledger: false });
 		const ordinaryLines = fs.readFileSync(ordinary.allocation.sessionFile, "utf8").trim().split("\n");
@@ -517,7 +539,16 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 		await t.test("a resume request moves an idle child to the policy of its new launch", async () => {
 			const prepared = prepare("append");
 			const sessionId = prepared.allocation.sessionId;
-			const child = await open(prepared.allocation.sessionFile);
+			// A hook after the companion sees the accepted input before the first event of the new run.
+			let seen: { runId?: string; recordRunId?: string; lastActivityAt?: number } | undefined;
+			const child = await open(prepared.allocation.sessionFile, [{ name: "resume-window", factory: (pi) => {
+				pi.on("input", (event) => {
+					if (webChildInputText(event.text) !== "Task: resumed") return undefined;
+					const { record } = readLiveWebChildActivity(sessionId);
+					seen = { runId: readWebChildLedger(sessionId)?.runId, recordRunId: record?.runId, lastActivityAt: record?.lastActivityAt };
+					return undefined;
+				});
+			} }]);
 			const launchRuntime = (runId: string) => ({ ...prepared.policy.runtime, config: { ...prepared.policy.runtime.config, runId } });
 			const revived = reviveWebChildPolicy(prepared.policy, { runId: "native-web-2", runtime: launchRuntime("native-web-2"), asyncReport: createWebChildAsyncReport({ launchRequestId: "resume-1" }) });
 			try {
@@ -525,6 +556,10 @@ it("restores the agent contract in a real Pi 0.85.1 session and fails closed", {
 				addWebChildPendingRequest(sessionId, { id: "resume-1", text: webChildRequestText("resume-1", "Task: resumed"), revive: revived });
 				await child.prompt(webChildRequestText("resume-1", "Task: resumed"));
 				assert.equal(await outcomeOf(outcomes, "resume-1"), "completed");
+				// Checked here: Pi reports a failed assertion inside a hook instead of throwing it.
+				assert.equal(seen?.runId, "native-web-2");
+				assert.equal(seen?.recordRunId, "native-web-2", "the activity of the new run starts with its input");
+				assert.equal(typeof seen?.lastActivityAt, "number");
 				const ledger = readWebChildLedger(sessionId);
 				assert.equal(ledger?.digest, revived.digest);
 				assert.equal(ledger?.runId, "native-web-2");
