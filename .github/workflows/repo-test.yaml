@@ -26,6 +26,8 @@ jobs:
           persist-credentials: false
       - name: check
         run: pi-dev/mega-slam/scripts/check.sh
+      - name: integration
+        run: pi-dev/mega-slam/scripts/integration.sh
   linters:
     name: linters
     timeout-minutes: 11

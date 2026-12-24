@@ -5,6 +5,7 @@
     "**/*.test.ts",
     ".megalinter/**",
     "AGENTS.md",
+    "pi-dev/mega-slam/package-lock.json",
     "pi-dev/mega-slam/src/templates/trace.json"
   ]
 }

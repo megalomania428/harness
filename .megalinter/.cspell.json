@@ -1,5 +1,7 @@
 {
   "version": "0.2",
   "import": [".cspell-action.json"],
+  "words": ["earendil"],
+  "ignoreRegExpList": ["GHSA-[a-z0-9-]+"],
   "ignorePaths": ["pi-dev/mega-slam/src/templates/trace.json"]
 }

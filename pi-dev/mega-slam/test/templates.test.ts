@@ -332,9 +332,10 @@ void test('the answers hold what the rules of the roles ask for', () => {
   const models = branches(answers.get('setup/moderator-setup'))
     .find((b) => 'architect' in b.properties)
   assert.ok(models !== undefined)
-  assert.equal(models.properties.architect?.maxItems, 1)
+  // The schema keeps the shape only; setupProblems counts the models.
+  assert.equal(models.properties.architect?.maxItems, undefined)
   for (const role of ['executor', 'fixer_simple', 'fixer_complex']) {
-    assert.equal(models.properties[role]?.minItems, 2, role)
+    assert.equal(models.properties[role]?.minItems, undefined, role)
   }
 })
 void test('the wait example bounds the reading of the log too', async () => {

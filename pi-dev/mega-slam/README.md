@@ -1,8 +1,8 @@
 # mega-slam
 
-<!-- cspell:ignore wtr4sdd FFFD comsplit -->
+<!-- cspell:ignore wtr4sdd FFFD comsplit subagents -->
 
-`@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill and the role templates of the skill variants `03`–`06`; the Pi extension comes later.
+`@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill and the role templates of the skill variants `03`–`06`, and the Pi extension that leads a run through its setup; the later stages come with their tasks.
 
 ## Library
 
@@ -40,12 +40,48 @@ Errors are `ToolkitError` subclasses with the distinction of the exit codes of t
 - `buildAssignment` refuses missing, blank and unused data and fills `answer_schema`, where the template has it, with the JSON Schema of the answer from `<stage>/answers.ts`; `root` builds from another tree of templates. The common part `common/answer.md` asks the agent for the answer as the last `json` block of its reply; task 30 may replace that part, with or without the field. `assignmentFields` lists the data an assignment needs, `listAssignments` all assignments with their roles and answer schemas.
 - `templates/trace.json` traces every rule of `SKILL.md` and `references/*.md` of the skill variants `03`–`06` at a commit of `update-graves`. It records the number of source files and lines and a SHA256 digest of the rule segments, the line ranges of every source file, and for every rule its text, its SHA256 and where it goes: templates, a task 30–90 whose code takes it over, or the reason it is dropped. The segments follow the sources at that commit; the tests check the ranges, totals and digest, and that every template target is part of some assignment.
 
+## Run regulation
+
+`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p006` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session.
+
+A stage is a `Stage` of `src/core/stage.ts`, registered in `src/stages/registry.ts`; `AGENTS.md` of the repository root gives the layout of the stage tasks.
+
+A stage reaches its agents only through `StageContext`: requests, `retire`, the status of an agent and a steer of its turn. A request with `revive` continues a stopped agent in its own session, one with `fresh` starts a new session.
+
+### Start and setup
+
+- `/mega-slam <task or plan path>` creates the run directory with `task.md`, `ledger.md` and `state.json`; for a plan file `task.md` keeps a copy of the plan with its SHA256.
+- The short name and the topic come from the path `<topic>/_plans/<date>-<n>-<name>.md` of a plan, otherwise from a form.
+- The model of the session becomes the model of the moderator and the default architect.
+- Then the session switches to `mega-slam/none`: a stray turn reaches no real provider and is logged, and a model picked by hand is switched back.
+- Pi saves a session only once it has an answer of a model, so the binding adds an empty aborted answer of `mega-slam/none`. It reaches no provider; a reopened session keeps the run and goes back to `mega-slam/none`.
+- The moderator proposes the architect type, the models of the roles, the idle threshold and the worktree syllables. The code checks them, the human confirms or edits them by a form, and `createWorktree` makes the worktree.
+
+### Agents and questions
+
+- Every agent is one persistent session per role and model, `mega-slam-<role>` in `pi-subagents`; a later request continues it by `resume`, never two at a time.
+- An answer is the last `json` block of the reply, checked against the schema of its assignment; an answer out of schema or a failed turn goes back to the same session a few times, then the run pauses.
+- A request about something else starts with `compact_context` when the profile has that tool.
+- Agents do not get `ask_user`: questions come as a `json` block in its form, go to `questions-<NN>.md` and to a form of the regulation session, and the answers go to `decisions.md` and back to the agent.
+- The form is the tabbed one in the TUI and select and input dialogs in pi-web and the RPC mode; without UI the questions and notices go to stderr and wait. A request of `contact_supervisor` gets its answer through the RPC `reply`.
+- A session with UI and without `ask_user` gets the tool of the package with the same question form.
+
+### Commands and restarts
+
+- `/mega-slam pause` interrupts the working agents, `/mega-slam continue` resumes them; Stop in pi-web pauses the run too. Answers and forms given during a pause wait for continue, and commands work while a form is open.
+- `/mega-slam note` steers a working agent or waits for its next request.
+- `/mega-slam amend` adds a new answer to `decisions.md` or a new task edition to `task.md` and asks the architect of the stage for an action; before a stage with an architect it waits.
+- Notes and amendments are refused after the commit of the run. `/mega-slam answer` shows a form the human put off, `/mega-slam status` prints the state of the run.
+- `state.json` is rewritten atomically after every change. A reopened session waits for a working agent, asks an idle one to repeat its last answer and pauses when it cannot tell whether a launch happened.
+- The terminal controls an agent by its latest run, pi-web by its child session. A turn stopped while the regulation was closed pauses the run; a terminal resume of unknown outcome goes to the human.
+
 ## Build, tests and linters
 
 The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi. `scripts/check.sh` runs every check in the image `ghcr.io/megalomania428/node-builder:latest`, see `AGENTS.md` in the repository root.
 
 - `npm run typecheck` – `tsc -p tsconfig.json`;
 - `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
+- `scripts/integration.sh` – `node --test` of `test/integration/` on the Pi and `pi-subagents` of their releases with the provider stub; `npm run test:integration` alone lacks their paths;
 - `npm run lint` – `ts-standard`;
 - `npm pack` – the tarball, renamed by `scripts/check.sh` to `mega-slam-<version>.tgz`.
 
