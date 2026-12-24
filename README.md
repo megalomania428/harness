@@ -6,7 +6,7 @@ Pi packages and tools of the LLM agent harness.
 
 - `pi-dev/<package>/` – one Pi package per directory, the way `/workspace/github/pi-dev` keeps Pi, pi-web and extensions side by side.
 - `pi-dev/mega-slam/` – `@raven428/mega-slam`, the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles. See its [README](pi-dev/mega-slam/README.md).
-- `.github/workflows/repo-test.yaml` – job `tests` runs `pi-dev/mega-slam/scripts/check.sh`, jobs `linters` and `MegaLinter` lint the whole repository. A new package adds its own `check.sh` step to `tests`.
+- `.github/workflows/repo-test.yaml` – job `tests` runs `check.sh` and `integration.sh` of `pi-dev/mega-slam/scripts/`, jobs `linters` and `MegaLinter` lint the repository; a new package adds its `check.sh` step to `tests`.
 - `.github/workflows/build.yaml` – the package tarball for the `v999` draft on pull requests and for the release on a package tag.
 - `.megalinter/` – overrides of the shared MegaLinter configs.
 
@@ -20,7 +20,9 @@ npm i -g "${base}/mega-slam-v0.1.0/mega-slam-0.1.0.tgz"
 npm root -g
 ```
 
-Then add the absolute path `<npm root -g>/@raven428/mega-slam` to `packages` in `settings.json` of the agent profile and restart Pi. The package has no Pi extension yet, so Pi loads nothing from it.
+Then add the absolute path `<npm root -g>/@raven428/mega-slam` to `packages` in `settings.json` of the agent profile and restart Pi.
+
+The extension needs `@raven428/pi-subagents` `0.69.0-p006` or later in the same profile and Pi `0.85.1`. It registers its model provider while Pi starts, so it works from the profile only. `/mega-slam <task or plan path>` starts a run, see the [README](pi-dev/mega-slam/README.md) of the package.
 
 ## Releases and drafts
 

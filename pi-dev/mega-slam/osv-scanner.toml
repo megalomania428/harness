@@ -2,3 +2,131 @@
 [[IgnoredVulns]]
 id = "GHSA-c6wh-w8c3-cv3g"
 reason = "glob 7.2.3 comes only from devDependencies of ts-standard, not the tarball"
+
+[[IgnoredVulns]]
+id = "GHSA-6j4f-fj2g-mc7p"
+reason = "brace-expansion comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-q2hr-2g5m-vwhr"
+reason = "brace-expansion comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-qhr7-859c-m2p7"
+reason = "brace-expansion comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-ghv9-86vm-4v8m"
+reason = "cross-spawn comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-m6qr-m48x-3xhh"
+reason = "cross-spawn comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-w3gc-668g-rf8f"
+reason = "cross-spawn comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-474x-hrwr-fgx4"
+reason = "fast-xml-parser comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-7cfw-w2rf-f3jc"
+reason = "fast-xml-parser comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+reason = "minimatch comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-g3hv-75wg-m249"
+reason = "minimatch comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-85hq-9rm8-3w8q"
+reason = "protobufjs comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-vr58-973w-rrxh"
+reason = "protobufjs comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-rfgr-cjwv-66j6"
+reason = "semver comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-2gqq-gqf2-x968"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-2jfj-6hjv-fm6j"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-2m5v-pch6-74hx"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-3wwx-pv8p-q78v"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-3xpg-4rpp-hhhm"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-4qv8-2p9j-2685"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-4w7w-5xrc-9h26"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-55wc-3pg8-jfw6"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-8436-99hf-9mmv"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-9fm3-97px-rjf6"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-f72v-6w45-q472"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-pmjh-fq2x-6v4x"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-qrxm-fqhp-jwvm"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-r53p-7pc4-xj5r"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-rfgv-xxqx-mfg5"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-rx4f-c7p8-82vq"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-w293-vg96-wgc3"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-xjj6-f33q-929c"
+reason = "undici comes only from devDependencies of pi-coding-agent"
+
+[[IgnoredVulns]]
+id = "GHSA-37g9-w4hg-h9qr"
+reason = "ws comes only from devDependencies of pi-coding-agent"

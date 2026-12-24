@@ -1,26 +1,24 @@
 import type { JsonSchema } from '../../templates.ts'
 import { anyOf, constant, object, path, sha256, text } from '../common/answers.ts'
-function models (minItems: number, maxItems?: number): JsonSchema {
-  return {
-    type: 'array',
-    minItems,
-    ...(maxItems === undefined ? {} : { maxItems }),
-    items: object({ id: text, thinking: text })
-  }
-}
+// The setup answer is checked for its shape only: setupProblems checks the values, so a
+// value the moderator keeps getting wrong reaches the form of the human.
+const models: JsonSchema = { type: 'array', items: object({ id: text, thinking: text }) }
+const syllable: JsonSchema = { type: 'string' }
 export const answers: Readonly<Record<string, JsonSchema>> = {
   'moderator-setup': object({
     variant: text,
     models: object({
-      architect: models(1, 1),
-      scout: models(1),
-      reviewer: models(2),
-      expert: models(1),
-      executor: models(2),
-      fixer_simple: models(2),
-      fixer_complex: models(2)
+      architect: models,
+      scout: models,
+      reviewer: models,
+      expert: models,
+      executor: models,
+      fixer_simple: models,
+      fixer_complex: models
     }),
-    idle_minutes: { type: 'integer', minimum: 3, maximum: 7 },
+    idle_minutes: { type: 'number' },
+    repo_syllable: syllable,
+    task_syllable: syllable,
     reason: text
   }),
   'architect-amend': anyOf(

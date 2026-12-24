@@ -14,7 +14,7 @@ Node runs only inside the image `ghcr.io/megalomania428/node-builder:latest`. `p
 
 ## Checks
 
-`pi-dev/mega-slam/scripts/check.sh` runs every check of the CI job `tests` in order, prints `rc=<code>` after each step and stops at the first failure:
+`pi-dev/mega-slam/scripts/check.sh` is the first step of the CI job `tests`: it runs every check of the package in order, prints `rc=<code>` after each step and stops at the first failure:
 
 1. `npm ci`;
 2. `npm run typecheck` – `tsc` without output files;
@@ -23,6 +23,10 @@ Node runs only inside the image `ghcr.io/megalomania428/node-builder:latest`. `p
 5. `npm pack`, renamed to `mega-slam-<version>.tgz`, the name of the release asset.
 
 Run it before finishing any task. `package-lock.json` is committed and `npm ci` follows it.
+
+`pi-dev/mega-slam/scripts/integration.sh` is the second step of the job `tests`. In the same image it runs `npm ci`, fetches the release tarballs of Pi and `pi-subagents` it names (`MS_PI_URL` and `MS_SUBAGENTS_URL` replace them) and installs both into one prefix.
+
+Then it runs `test/integration/*.test.ts` on a terminal Pi in the RPC mode with the provider stub of `test/integration/fixtures/`. It prints `rc=<code>` after each step, and a skipped or missing test fails it.
 
 ### Full check
 
@@ -38,6 +42,7 @@ The full check repeats the jobs `tests`, `linters` and `MegaLinter` of `.github/
   cd "${tmp}/tree"
   git init -q && git add -A && git -c commit.gpgsign=false commit -qm check
   pi-dev/mega-slam/scripts/check.sh
+  pi-dev/mega-slam/scripts/integration.sh
   rm -rf pi-dev/mega-slam/node_modules pi-dev/mega-slam/out
   base=https://raw.githubusercontent.com/megalomania428/container-images/refs/heads/master
   curl -fsSL -o "${tmp}/check-linters.sh" \
@@ -68,9 +73,35 @@ The subshell stops at the first failed command, so the check passes only when it
 
 ### Package tests
 
-- Tests use `node:test` and `node:assert/strict`. Tests of `src/<module>.ts` live in `test/<module>.test.ts`, shared fixtures in `test/helpers.ts`.
+- Tests use `node:test` and `node:assert/strict`. Tests of `src/<path>.ts` live in `test/<path>.test.ts` with `-` for `/` and without a final `/index`, shared fixtures in `test/helpers.ts`.
+  - For example, `src/core/run.ts` is tested in `test/core-run.test.ts` and `src/stages/setup/index.ts` in `test/stages-setup.test.ts`.
+  - The run state builder and the fakes of Pi and `pi-subagents` are in `test/run-builder.ts`.
 - Git fixtures are temporary repositories under `os.tmpdir()` with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and a fixed identity, so the configuration of the host cannot break them.
-- Tests do not use the internet. The only external programs are `git` and `flock`.
+- Tests do not use the internet. The only external programs are `git` and `flock`; the integration tests of `test/integration/` also run the Pi that `scripts/integration.sh` installed.
+
+## Package `mega-slam`: layout and file ownership
+
+The stages of the regulation are developed by parallel runs, the tasks 40–80 of the `mega-slam` plans. Each run changes only its own files and only adds to the shared ones.
+
+### Owners
+
+- Task 10, the run library: `src/index.ts`, `errors.ts`, `git.ts`, `lock.ts`, `paths.ts`, `run-dir.ts`, `worktree.ts`, `snapshot.ts`, `review-bundle.ts`, `spec-files.ts`, `precedents.ts`, `commit.ts`.
+- Task 20, the role templates: `src/templates.ts` and `src/templates/`, except the directories of the tasks below.
+- Task 30, the core: `src/extension.ts`, `src/core/`, `src/stages/setup/`, `src/templates/common/`, `src/templates/setup/`, `test/run-builder.ts`, `test/integration/` and `scripts/integration.sh`.
+- A stage owns `src/stages/<stage>/`, `test/stages-<stage>*.test.ts` and `src/templates/<stage>/` with `answers.ts`: `inspection` is task 40, `spec-review` 50, `execution` 60.
+- Task 70 owns `src/watch/` and `src/templates/watch/`, task 80 `src/coordinator/`.
+
+### Rules of the stages
+
+- A stage implements `Stage` of `src/core/stage.ts` and reaches agents, the human and the run files only through `StageContext`.
+  - The core enters the stages in `STAGE_ORDER` and passes the result of one stage to the next; without a registered module the run waits for it.
+  - Requests, questions, forms and stops of a handler take place after it returns, saved with its new data.
+  - A handler that exits may only stop agents; the open requests, queued effects and forms of the stage end with the exit.
+  - Other side effects of a handler must bear a repeat after a restart.
+  - `test/run-builder.ts` builds a run at any point for the tests of a stage: a ready spec with its SHA256, an approved spec, a working agent.
+- Shared files only take additions: the stage line of `src/stages/registry.ts`, sections of `README.md` and of this file, `words` of `.megalinter/.cspell.json`. A conflict keeps both additions.
+- A stage asks the user instead of changing `src/core/`, `src/templates/common/` with the spec form inserts of `common/variants/`, or the dependencies in `package.json`.
+- A stage changes `trace.json` only in the rules whose targets lie in its directory.
 
 ## Code style
 

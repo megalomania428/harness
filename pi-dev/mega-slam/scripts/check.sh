@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs every check of the package for the CI job "tests" inside the node-builder image
-# in order and packs the release tarball; prints rc=<code> after each step and stops at
-# the first failure.
+# Runs every check of the package, the first step of the CI job "tests", inside the
+# node-builder image in order and packs the release tarball; prints rc=<code> after each
+# step and stops at the first failure.
 # cspell:ignore userns pipefail
 set -uo pipefail
 
