@@ -100,6 +100,25 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - The first answer of the architect after the reports must leave the summary `facts-<NN>.md` naming every report by its file name.
   - A refused answer keeps the summary to check; refused inquiries and summaries count with the other returns.
 
+### Spec review
+
+- The stage `spec-review` takes the result of inspection and starts only while the SHA256 of the spec file is the one of the result; otherwise the run waits for `/mega-slam continue`.
+- On entry the stage writes `spec-v<NN>-replace.diff` from the work tree when `spec-v<NN>-files/` replaces files and the diff does not exist, so the reviewers see the diff that execution compares with. A diff already there must equal the one of the work tree, as on entry to execution; otherwise, and with a directory `spec-v<NN>-replace/` of the labelled layout, the entry stops.
+- Round 1 goes to every reviewer of the setup with `reviewer-review.md`: the spec set in the flat layout, the plan `plan-reviewer-2-<NN>-<model>.md` and the remarks file `review-2-<NN>-<model>.md`.
+  - The model part of the id names the files; reviewers that share it get the level and then a number.
+- The closed list of files: `task.md`, every summary `facts-<NN>.md`, `decisions.md`, `autonomous-decisions.md`, `criteria.md` and `deferred.md` if present, the plan of the run and the files that `task.md` and `decisions.md` name by an absolute path in backticks outside the run directory, spaces included and `:line` dropped unless the file has that name; a path that cannot be checked, such as one under a closed directory, is left out.
+- An answer goes back to the same reviewer session, with its problems in front of the assignment, when:
+  - its path is not the given remarks file, or its verdict is not the first line of the file;
+  - the plan is missing or empty, unless the file says `BLOCKED`;
+  - the remarks file is missing, empty or fails the parser of the base of remarks.
+- The reviewer fixes the same files. After three returns in a row the next refused answer goes to the human by a form, which sends it back once more with a comment or puts it off.
+- An accepted file goes to the base of remarks in the stage data, its notes to the ledger.
+- `BLOCKED` goes to the human by a form: repeat with the same reviewer, with the old plan and remarks file renamed with `-blocked` and the comment in front of the assignment; exclude the reviewer from the round, offered only while two other reviewers remain; or put it off.
+- When the core gives up on a reviewer, the round goes on without it while two others remain; otherwise the run pauses, and `/mega-slam continue` sends it the assignment again.
+  - A launch the human declined and an error of pi-subagents are no failure of the reviewer: the run pauses without dropping it, and `/mega-slam continue` sends the same request again.
+- When no reviewer works or waits for a form, the stage writes the remarks that are not closed to `remarks-2-<NN>.md` and waits for the decisions of the architect.
+- The assignments, the names of the files and the check of an answer in `src/stages/spec-review/assignments.ts` take the role, the template and the stage number as parameters, for the final review.
+
 ### Execution
 
 - The stage `execution` takes `{ path, sha256 }` of the approved `spec-v<NN>.md` from `spec-review`. While the SHA256 of the file differs, it does not start, and the run waits for `/mega-slam continue`.
