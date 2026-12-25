@@ -67,6 +67,12 @@ async function writeAsk (path: string): Promise<void> {
   const body = JSON.stringify({ questions })
   await writeFile(path, `# Вопросы\n\n\`\`\`json\n${body}\n\`\`\`\n`)
 }
+// The stage takes only a filled inquiry file of the turn that asks for the research.
+async function writeInquiry (run: Run, turn: number): Promise<string> {
+  const path = join(run.built.runDir, `inquiry-${String(turn).padStart(2, '0')}.md`)
+  await writeFile(path, '# Вопросы к инспекции\n')
+  return path
+}
 async function writeSpec (run: Run): Promise<{ path: string, sha256: string }> {
   const path = join(run.built.runDir, 'spec-v01.md')
   await writeFile(path, '# Спека\n')
@@ -121,7 +127,7 @@ void test('the fourth refused answer goes to the human, who sends it back', asyn
 })
 void test('an action without its handler waits for the human until a retry', async () => {
   const run = await started()
-  const inquiry = join(run.built.runDir, 'inquiry-01.md')
+  const inquiry = await writeInquiry(run, 1)
   await answer(run, { action: 'inspect', mode: 'all', inquiry_path: inquiry })
   assert.equal(run.controller.snapshot.prompts.length, 1)
   assert.equal(turns(run).length, 1)
@@ -141,10 +147,10 @@ void test('an action without its handler waits for the human until a retry', asy
 })
 void test('three research rounds without questions mark the human away', async () => {
   const run = await started()
-  const inquiry = join(run.built.runDir, 'inquiry-01.md')
   RESEARCH.inspect = instant([])
   try {
     for (let count = 1; count <= 3; count++) {
+      const inquiry = await writeInquiry(run, count)
       await answer(run, { action: 'inspect', mode: 'main', inquiry_path: inquiry })
       const away = lastTurn(run).includes('Пользователь сейчас: ушёл')
       assert.equal(away, count === 3, `round ${String(count)}`)
@@ -160,7 +166,7 @@ void test('three research rounds without questions mark the human away', async (
 void test('answers given during the research go with its turn', async () => {
   const run = await started()
   const ask = join(run.built.runDir, 'ask-01.md')
-  const inquiry = join(run.built.runDir, 'inquiry-01.md')
+  const inquiry = await writeInquiry(run, 1)
   RESEARCH.inspect = {
     start: async (ctx, action, paths) => {
       await ctx.request({
@@ -195,7 +201,7 @@ void test('answers given during the research go with its turn', async () => {
 // Questions asked with an instant research, answered while the next turn is out.
 async function answeredDuringTurn (run: Run): Promise<void> {
   const ask = join(run.built.runDir, 'ask-01.md')
-  const inquiry = join(run.built.runDir, 'inquiry-01.md')
+  const inquiry = await writeInquiry(run, 1)
   await writeAsk(ask)
   await answer(run, {
     action: 'inspect', mode: 'main', inquiry_path: inquiry, questions_path: ask
@@ -275,7 +281,6 @@ void test('a spec of an amendment waits for open questions', async () => {
 })
 void test('an amendment during the research brings the human back', async () => {
   const run = await started()
-  const inquiry = join(run.built.runDir, 'inquiry-01.md')
   let starts = 0
   RESEARCH.inspect = {
     start: async (ctx, action, paths) => {
@@ -294,6 +299,7 @@ void test('an amendment during the research brings the human back', async () => 
   }
   try {
     for (let count = 1; count <= 4; count++) {
+      const inquiry = await writeInquiry(run, count)
       await answer(run, { action: 'inspect', mode: 'main', inquiry_path: inquiry })
     }
     assert.ok(lastTurn(run).includes('Пользователь сейчас: ушёл'))
@@ -313,7 +319,7 @@ void test('an amendment during the research brings the human back', async () => 
 void test('an amendment spec waits for answers given in the research', async () => {
   const run = await started()
   const ask = join(run.built.runDir, 'ask-01.md')
-  const inquiry = join(run.built.runDir, 'inquiry-01.md')
+  const inquiry = await writeInquiry(run, 1)
   RESEARCH.inspect = {
     start: async (ctx, action, paths) => {
       await ctx.request({
@@ -385,7 +391,7 @@ void test('answers during an amendment keep their turn from its spec', async () 
 })
 void test('reports during an amendment keep their turn from its spec', async () => {
   const run = await started()
-  const inquiry = join(run.built.runDir, 'inquiry-01.md')
+  const inquiry = await writeInquiry(run, 1)
   RESEARCH.inspect = {
     start: async (ctx, action, paths) => {
       await ctx.request({

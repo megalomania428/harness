@@ -85,6 +85,20 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - The stage checks the spec file against its SHA256; after three refused answers returned in a row the next one goes to the human by a form.
 - Three research rounds without questions in a row mark the human away; questions, answers, amendments and forms of the stage reset the count.
 - `inspect`, `precedents` and `consult` go to the handlers of `RESEARCH` in `src/stages/inspection/research.ts`; without one a form offers a retry after an update or to tell the architect to go on without it.
+- `src/stages/inspection/scouts.ts` handles `inspect` and `precedents`; `RESEARCH` imports it.
+  - `inspect` with `all` sends the inquiry to every scout of the setup at once, with `main` to the first one.
+  - Each scout is one persistent session and writes `facts-<NN>-<model>.md`: the model part of the id, with the level only when two scouts of the round share it.
+  - `new_topic: true` of the architect compacts the scout sessions before the request.
+- `precedents` searches the specs repository by the keywords itself, writes the candidates to `precedents-<NN>.md` and hands them to every scout.
+  - Without candidates or after a failed search no scout starts, and the architect gets the reason.
+- A scout that answers `DONE` without its report gets the request back up to three times in a row and then counts as failed.
+  - Failed and `BLOCKED` scouts are named to the architect; their reports on disk count as reports whenever the round ends.
+- A round where every scout failed waits for the human, even with reports on disk.
+  - After a technical last failure the run pauses, and `/mega-slam continue` sends that scout its request again.
+  - After a last answer without its report a form offers to repeat the round, to go on without the missing reports or to put it off; going on hands over the reports on disk.
+- The stage takes `inquiry_path` only as the filled `inquiry-<NN>.md` of the turn.
+- The first answer of the architect after the reports must leave the summary `facts-<NN>.md` naming every report by its file name.
+  - A refused answer keeps the summary to check; refused inquiries and summaries count with the other returns.
 
 ### Execution
 
