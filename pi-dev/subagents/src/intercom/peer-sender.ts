@@ -35,7 +35,14 @@ interface SessionHeader {
 	parentSession?: string | null;
 }
 
-type HeaderRead = { header: SessionHeader } | { error: "missing" | "unreadable"; detail: string };
+type HeaderRead = { header: SessionHeader } | { error: "missing" | "unreadable"; detail: string; transient?: true };
+
+/** Codes of a failure that passes: a request whose sender cannot be read for now waits instead of being refused. */
+const TRANSIENT_READ_CODES = new Set(["EIO", "EMFILE", "ENFILE", "EAGAIN", "EBUSY", "EINTR"]);
+
+function unreadable(detail: string, code: string): HeaderRead {
+	return { error: "unreadable", detail, ...(TRANSIENT_READ_CODES.has(code) ? { transient: true as const } : {}) };
+}
 
 function errorCode(error: unknown): string {
 	return (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
@@ -49,7 +56,7 @@ function readSessionHeader(file: string): HeaderRead {
 	} catch (error) {
 		const code = errorCode(error);
 		if (code === "ENOENT" || code === "ENOTDIR") return { error: "missing", detail: "does not exist" };
-		return { error: "unreadable", detail: `cannot be opened (${code})` };
+		return unreadable(`cannot be opened (${code})`, code);
 	}
 	try {
 		if (!fs.fstatSync(fd).isFile()) return { error: "unreadable", detail: "is not a regular file" };
@@ -68,7 +75,7 @@ function readSessionHeader(file: string): HeaderRead {
 		return { header: { id: parsed.id, cwd: parsed.cwd, ...(parentSession !== undefined ? { parentSession } : {}) } };
 	} catch (error) {
 		if (error instanceof SyntaxError) return { error: "unreadable", detail: "does not start with a session header" };
-		return { error: "unreadable", detail: `cannot be read (${errorCode(error)})` };
+		return unreadable(`cannot be read (${errorCode(error)})`, errorCode(error));
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -119,14 +126,14 @@ export function ensureSessionFileWritten(sessionManager: object, sessionFile: st
  * that file's header, then the `parentSession` chain from the headers of the
  * parent files. Any other field of the claim is ignored.
  */
-export function verifyPeerSender(claim: unknown): { sender: PeerSender } | { error: string } {
+export function verifyPeerSender(claim: unknown): { sender: PeerSender } | { error: string; transient?: true } {
 	const sessionFile = claim && typeof claim === "object" ? (claim as { sessionFile?: unknown }).sessionFile : undefined;
 	if (typeof sessionFile !== "string" || !sessionFile) return { error: "sender.sessionFile is missing" };
 	if (!path.isAbsolute(sessionFile) || !sessionFile.endsWith(".jsonl")) return { error: "sender.sessionFile is not an absolute path of a .jsonl file" };
 	// Opened as named: lexical normalization would resolve `..` past a symbolic link differently from the OS.
 	const file = sessionFile;
 	const own = readSessionHeader(file);
-	if ("error" in own) return { error: `the sender session file ${own.detail}` };
+	if ("error" in own) return { error: `the sender session file ${own.detail}`, ...(own.transient ? { transient: true as const } : {}) };
 
 	const parents: PeerSessionLink[] = [];
 	const visited = new Set([file]);

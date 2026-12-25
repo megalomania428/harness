@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { afterEach, describe, it } from "node:test";
 import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir, sendPeerRequest } from "../../src/intercom/native-supervisor-channel.ts";
 import { ensureSessionFileWritten, MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
@@ -71,8 +72,8 @@ interface Tool {
 	execute: (id: string, params: unknown) => Promise<{ details?: Record<string, unknown> }>;
 }
 
-function receiver(input: { sessionFile?: string; appendFails?: boolean; noContext?: boolean; timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate"> } = {}) {
-	const sessionId = `session-${randomUUID()}`;
+function receiver(input: { sessionId?: string; sessionFile?: string; appendFails?: boolean; noContext?: boolean; timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate"> } = {}) {
+	const sessionId = input.sessionId ?? `session-${randomUUID()}`;
 	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean; deliverAs?: string } }> = [];
 	const events: Array<{ channel: string; data: Record<string, unknown> }> = [];
 	const entries: Array<{ customType: string; data: Record<string, unknown>; fileWritten: boolean }> = [];
@@ -106,6 +107,21 @@ function receiver(input: { sessionFile?: string; appendFails?: boolean; noContex
 	};
 	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, input.noContext ? null : ctx), { platform: "darwin", ...(input.timers ? { timers: input.timers } : {}) });
 	return { sessionId, channel, sent, events, entries, tools };
+}
+
+/** Timers whose intervals run only when the test calls them. */
+function manualTimers() {
+	const ticks: Array<() => void> = [];
+	const timers = {
+		setInterval: (callback: () => void) => {
+			ticks.push(callback);
+			return { unref: () => {} };
+		},
+		clearInterval: () => {},
+		setImmediate,
+		clearImmediate,
+	};
+	return { ticks, timers: timers as never, tick: () => { for (const callback of ticks) callback(); } };
 }
 
 function writePeerRequest(input: { to: string; channelOf?: string; sender?: unknown; reason?: "need_decision" | "interview_request" | "progress_update"; extra?: Record<string, unknown> }): { id: string; requestFile: string; replyFile: string } {
@@ -586,8 +602,9 @@ describe("peer questions to a model", () => {
 		cleanup.push(channelDir);
 		const interview = { questions: [{ id: "q1", question: "A or B?" }] };
 		const answer = "```json\n{\"q1\":\"A\"}\n```";
-		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, message: "Pick one", ask: { reason: "interview_request", interview } });
-		const refusedId = asker.channel.askPeer({ to: target.sessionId, senderFile: path.join(dir, "gone.jsonl"), message: "Decide", ask: { reason: "need_decision" } });
+		cleanup.push(resolvePeerChannelDir(asker.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Pick one", ask: { reason: "interview_request", interview } });
+		const refusedId = asker.channel.askPeer({ to: target.sessionId, senderFile: path.join(dir, "gone.jsonl"), senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
 		const replyFile = path.join(channelDir, "replies", `${requestId}.json`);
 		const refusedFile = path.join(channelDir, "replies", `${refusedId}.json`);
 		try {
@@ -655,4 +672,797 @@ describe("peer questions to a model", () => {
 			target.channel.dispose();
 		}
 	});
+});
+
+describe("pending peer requests", () => {
+	const peerReplies = (events: Array<{ channel: string; data: Record<string, unknown> }>) =>
+		events.filter((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT);
+	const replyTool = (tools: Tool[]) => tools.find((tool) => tool.name === "subagent_supervisor")!;
+	/** Make `fs[name]` throw `code` for the paths `fails` picks, in every module, until the returned restore runs. */
+	const failFs = (name: "rmSync" | "linkSync" | "readFileSync" | "openSync", code: string, fails: (file: string) => boolean) => {
+		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
+		const original = object[name];
+		object[name] = (...args: unknown[]) => {
+			if (fails(String(args[0]))) throw Object.assign(new Error(`${code}: ${name} failed`), { code });
+			return original(...args);
+		};
+		syncBuiltinESMExports();
+		return () => {
+			object[name] = original;
+			syncBuiltinESMExports();
+		};
+	};
+	/** Timers that honour clearInterval, so that a stopped outbox poller no longer ticks. */
+	/** Make a stat of the paths `fails` picks fail with EIO, `fs.existsSync` included, in every module, until the returned restore runs. */
+	/** Make `fs[name]` throw `code` on a descriptor of `file` opened meanwhile, in every module, until the returned restore runs. */
+	const failOpened = (name: "readSync" | "fstatSync", code: string, file: string) => {
+		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
+		const { openSync, closeSync } = object;
+		const original = object[name];
+		const fds = new Set<unknown>();
+		object.openSync = (...args: unknown[]) => {
+			const fd = openSync(...args);
+			if (String(args[0]) === file) fds.add(fd);
+			return fd;
+		};
+		object.closeSync = (...args: unknown[]) => {
+			fds.delete(args[0]);
+			return closeSync(...args);
+		};
+		object[name] = (...args: unknown[]) => {
+			if (fds.has(args[0])) throw Object.assign(new Error(`${code}: ${name} failed`), { code });
+			return original(...args);
+		};
+		syncBuiltinESMExports();
+		return () => {
+			object.openSync = openSync;
+			object.closeSync = closeSync;
+			object[name] = original;
+			syncBuiltinESMExports();
+		};
+	};
+	const failStat = (fails: (file: string) => boolean) => {
+		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
+		const { existsSync, statSync } = object;
+		object.existsSync = (...args: unknown[]) => (fails(String(args[0])) ? false : existsSync(...args));
+		object.statSync = (...args: unknown[]) => {
+			if (fails(String(args[0]))) throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
+			return statSync(...args);
+		};
+		syncBuiltinESMExports();
+		return () => {
+			object.existsSync = existsSync;
+			object.statSync = statSync;
+			syncBuiltinESMExports();
+		};
+	};
+	const liveTimers = () => {
+		const live = new Set<() => void>();
+		const timers = {
+			setInterval: (callback: () => void) => {
+				live.add(callback);
+				return { callback, unref: () => {} };
+			},
+			clearInterval: (handle?: { callback: () => void }) => {
+				if (handle) live.delete(handle.callback);
+			},
+			setImmediate,
+			clearImmediate,
+		};
+		return { timers: timers as never, tick: () => { for (const callback of [...live]) callback(); } };
+	};
+
+	it("turns away a reply to a question its sender cancelled, and the sender gets no event", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const channelDir = resolvePeerChannelDir(target.sessionId);
+		try {
+			target.channel.start();
+			assert.equal(target.channel.pending.has(requestId), true);
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => [entry.requestId, entry.to, entry.kind, entry.reason]), [[requestId, target.sessionId, "ask", "need_decision"]]);
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
+
+			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Too late" }), /its sender cancelled it/);
+			assert.equal(target.channel.pending.has(requestId), false);
+			assert.equal(fs.existsSync(path.join(channelDir, "replies", `${requestId}.json`)), false, "the receiver removes the marker");
+			assert.equal(fs.existsSync(path.join(channelDir, "requests", `${requestId}.json`)), false);
+			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Again" }), /its sender cancelled it/);
+
+			clock.tick();
+			assert.equal(peerReplies(asker.events).length, 0, "a cancelled question has no event");
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "not-found");
+		} finally {
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("lets a reply that came first win over a cancellation, and still gives it to the code", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		try {
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "answered");
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status, event.data.message]), [[requestId, "replied", "Done"]]);
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "answered", "a question that left the outbox is still known");
+		} finally {
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("ends a question at its expiry with status expired once, and turns a later reply away", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ttlMs: 200, ask: { reason: "need_decision" } });
+		try {
+			target.channel.start();
+			assert.equal(target.channel.pending.has(requestId), true);
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "expired", "the expiry wins over a later cancellation");
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.reason, event.data.status]), [[requestId, "need_decision", "expired"]]);
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
+
+			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Too late" }), /it expired/);
+			clock.tick();
+			assert.equal(peerReplies(asker.events).length, 1, "the expiry comes once");
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "expired");
+		} finally {
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("never delivers a message cancelled before its receiver took it, and turns away the cancellation of one it took", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const send = (message: string) => asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message, delivery: { kind: "message" } });
+		const cancelledId = send("cancelled");
+		const takenId = send("taken");
+		try {
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "cancelled");
+			target.channel.start();
+			const delivered = target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
+			assert.deepEqual(delivered, [takenId]);
+			assert.deepEqual(fs.readdirSync(path.join(resolvePeerChannelDir(target.sessionId), "requests")), [], "the taken file goes after delivery");
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, takenId), "taken");
+			clock.tick();
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, takenId), "taken", "a request that left the outbox is still known");
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "not-found");
+		} finally {
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("delivers again a message whose receiver died while delivering it, even past its expiry", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "again", ttlMs: 1, delivery: { kind: "message" } });
+		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
+		// As if a runtime took the file before its expiry and died before the delivery.
+		fs.renameSync(path.join(requestsDir, `${requestId}.json`), path.join(requestsDir, `.taking-${requestId}.json`));
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		try {
+			target.channel.start();
+			assert.deepEqual(target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId), [requestId]);
+			assert.deepEqual(fs.readdirSync(requestsDir), []);
+		} finally {
+			target.channel.dispose();
+		}
+	});
+
+	it("takes a message on a later poll when renaming its file failed", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "later", delivery: { kind: "message" } });
+		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
+		// A directory in the way makes the rename fail with EISDIR.
+		const blocker = path.join(requestsDir, `.taking-${requestId}.json`);
+		fs.mkdirSync(blocker);
+		const delivered = () => target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
+		try {
+			target.channel.start();
+			assert.deepEqual(delivered(), []);
+			assert.equal(fs.existsSync(path.join(requestsDir, `${requestId}.json`)), true);
+			fs.rmdirSync(blocker);
+			// The receiver is polled when asked for its pending requests: on darwin it runs no timer of its own.
+			target.channel.hasPendingRequests();
+			assert.deepEqual(delivered(), [requestId]);
+			assert.deepEqual(fs.readdirSync(requestsDir), []);
+		} finally {
+			target.channel.dispose();
+		}
+	});
+
+	it("removes on a later poll a delivered message whose file could not go, without delivering it again", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "once", delivery: { kind: "message" } });
+		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
+		const taking = path.join(requestsDir, `.taking-${requestId}.json`);
+		let content = "";
+		const push = target.events.push.bind(target.events);
+		target.events.push = (...items) => {
+			target.events.push = push;
+			// A directory in place of the taken file makes its removal after the delivery fail.
+			content = fs.readFileSync(taking, "utf-8");
+			fs.rmSync(taking);
+			fs.mkdirSync(taking);
+			return push(...items);
+		};
+		const delivered = () => target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
+		try {
+			target.channel.start();
+			assert.deepEqual(delivered(), [requestId]);
+			assert.equal(fs.statSync(taking).isDirectory(), true);
+			fs.rmdirSync(taking);
+			fs.writeFileSync(taking, content);
+			// The receiver is polled when asked for its pending requests: on darwin it runs no timer of its own.
+			target.channel.hasPendingRequests();
+			assert.deepEqual(delivered(), [requestId]);
+			assert.deepEqual(fs.readdirSync(requestsDir), []);
+		} finally {
+			target.channel.dispose();
+		}
+	});
+
+	it("counts a message whose listener threw as delivered and goes on with the next", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		const ids = [
+			sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "first", delivery: { kind: "message" } }),
+			sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "second", delivery: { kind: "message" } }),
+		];
+		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
+		const push = target.events.push.bind(target.events);
+		target.events.push = () => {
+			target.events.push = push;
+			throw new Error("listener failed");
+		};
+		try {
+			target.channel.start();
+			// Whichever of the two came first met the failing listener; the other still came.
+			const delivered = target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
+			assert.equal(delivered.length, 1);
+			assert.ok(ids.includes(delivered[0] as string));
+			assert.deepEqual(fs.readdirSync(requestsDir), []);
+		} finally {
+			target.channel.dispose();
+		}
+	});
+
+	it("removes old expired peer requests but keeps old ones written without expiresAt", () => {
+		const owner = `session-${randomUUID()}`;
+		const lasting = writePeerRequest({ to: owner, sender: { sessionFile: "/nowhere.jsonl" }, reason: "progress_update" });
+		const expired = writePeerRequest({ to: owner, sender: { sessionFile: "/nowhere.jsonl" }, reason: "progress_update", extra: { expiresAt: Date.now() - 40 * 24 * 60 * 60 * 1000 } });
+		const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+		fs.utimesSync(lasting.requestFile, old, old);
+		fs.utimesSync(expired.requestFile, old, old);
+		// The first poll of a root runtime cleans the channel root.
+		const watcher = receiver();
+		cleanup.push(resolvePeerChannelDir(watcher.sessionId));
+		try {
+			watcher.channel.start();
+			assert.equal(fs.existsSync(expired.requestFile), false);
+			assert.equal(fs.existsSync(lasting.requestFile), true);
+		} finally {
+			watcher.channel.dispose();
+		}
+	});
+
+	it("ends at once a question whose request file is gone without a reply", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const to = `session-${randomUUID()}`;
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
+		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		try {
+			// As if the sender died after its outbox entry and before the request file.
+			fs.rmSync(path.join(resolvePeerChannelDir(to), "requests", `${requestId}.json`));
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "expired"]]);
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
+		} finally {
+			asker.channel.dispose();
+		}
+	});
+
+	it("gives a reply that came while the asking runtime was gone to the next runtime of the session", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const asker = receiver({ timers: manualTimers().timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Pick", ask: { reason: "interview_request" } });
+		asker.channel.dispose();
+		const clock = manualTimers();
+		const reloaded = receiver({ sessionId: asker.sessionId, timers: clock.timers });
+		try {
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "{\"pick\":\"A\"}" });
+			reloaded.channel.start();
+			assert.ok(clock.ticks.length > 0, "the next runtime follows the outbox it found");
+			clock.tick();
+			assert.deepEqual(peerReplies(reloaded.events).map((event) => event.data), [{
+				requestId,
+				to: target.sessionId,
+				reason: "interview_request",
+				status: "replied",
+				message: "{\"pick\":\"A\"}",
+				structuredReply: { pick: "A" },
+			}]);
+			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`)), false);
+			assert.deepEqual(reloaded.channel.peerPending(asker.sessionId), []);
+		} finally {
+			reloaded.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("keeps following the outbox through a failed read, and peerPending follows requests queued elsewhere", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		// Timers that honour clearInterval, so that a stopped outbox poller no longer ticks.
+		const live = new Set<() => void>();
+		const timers = {
+			setInterval: (callback: () => void) => {
+				live.add(callback);
+				return { callback, unref: () => {} };
+			},
+			clearInterval: (handle?: { callback: () => void }) => {
+				if (handle) live.delete(handle.callback);
+			},
+			setImmediate,
+			clearImmediate,
+		};
+		const tick = () => {
+			for (const callback of [...live]) callback();
+		};
+		const asker = receiver({ timers: timers as never });
+		const to = `session-${randomUUID()}`;
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
+		const outboxDir = path.join(resolvePeerChannelDir(asker.sessionId), "outbox");
+		const idle = live.size;
+		try {
+			const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+			assert.equal(live.size, idle + 1, "the outbox is followed");
+			// A file in place of the outbox makes its read fail with ENOTDIR.
+			fs.renameSync(outboxDir, `${outboxDir}.away`);
+			fs.writeFileSync(outboxDir, "");
+			tick();
+			assert.equal(live.size, idle + 1, "a failed read does not end the following");
+			fs.rmSync(outboxDir);
+			fs.renameSync(`${outboxDir}.away`, outboxDir);
+			// An entry that cannot be read keeps it followed as well.
+			const unreadable = path.join(outboxDir, "unreadable.json");
+			fs.writeFileSync(unreadable, "{");
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
+			tick();
+			assert.equal(live.size, idle + 1, "an unreadable entry does not end the following");
+			fs.rmSync(unreadable);
+			tick();
+			assert.equal(live.size, idle, "an empty outbox ends the following");
+			// A request another runtime of the session queued meanwhile.
+			sendPeerRequest({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Later", delivery: { kind: "message" } });
+			assert.equal(asker.channel.peerPending(asker.sessionId).length, 1);
+			assert.equal(live.size, idle + 1, "peerPending follows it from now on");
+		} finally {
+			asker.channel.dispose();
+		}
+	});
+
+	it("keeps the marker of a cancelled question while its request cannot go, also for the next runtime", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const asker = receiver({ timers: manualTimers().timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const channelDir = resolvePeerChannelDir(target.sessionId);
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const requestFile = path.join(channelDir, "requests", `${requestId}.json`);
+		const markerFile = path.join(channelDir, "replies", `${requestId}.json`);
+		// As if requests/ of the receiver had turned read-only.
+		let restore = failFs("rmSync", "EACCES", (file) => file.startsWith(path.join(channelDir, "requests")));
+		let reloaded: ReturnType<typeof receiver> | undefined;
+		try {
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
+			target.channel.start();
+			assert.equal(target.channel.pending.has(requestId), false, "a cancelled question is not shown");
+			assert.equal(fs.existsSync(markerFile), true, "the marker stays while the request does");
+			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Late" }), /its sender cancelled it/);
+			target.channel.dispose();
+			reloaded = receiver({ sessionId: target.sessionId });
+			reloaded.channel.start();
+			assert.equal(reloaded.channel.pending.has(requestId), false, "nor by the next runtime");
+			await assert.rejects(replyTool(reloaded.tools).execute("call", { action: "reply", replyTo: requestId, message: "Late" }), /its sender cancelled it/);
+			restore();
+			restore = () => {};
+			reloaded.channel.hasPendingRequests();
+			assert.equal(fs.existsSync(requestFile), false);
+			assert.equal(fs.existsSync(markerFile), false, "both go once the request can");
+		} finally {
+			restore();
+			asker.channel.dispose();
+			(reloaded ?? target).channel.dispose();
+		}
+	});
+
+	it("keeps the requests to a peer whose channel cannot be read for now", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const to = `session-${randomUUID()}`;
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
+		const askId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const messageId = sendPeerRequest({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Note", delivery: { kind: "message" } });
+		const requestsDir = path.join(resolvePeerChannelDir(to), "requests");
+		try {
+			// A file in place of requests/ makes a stat of a request in it fail with ENOTDIR.
+			fs.renameSync(requestsDir, `${requestsDir}.away`);
+			fs.writeFileSync(requestsDir, "");
+			clock.tick();
+			assert.equal(peerReplies(asker.events).length, 0, "the question does not expire early");
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [askId, messageId], "the message is not taken as delivered");
+			fs.rmSync(requestsDir);
+			fs.renameSync(`${requestsDir}.away`, requestsDir);
+			clock.tick();
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [askId, messageId]);
+		} finally {
+			asker.channel.dispose();
+		}
+	});
+
+	it("follows the outbox at start, on peerPending and on cancelPeer while an entry cannot be read for now", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const sessionId = `session-${randomUUID()}`;
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(sessionId), resolvePeerChannelDir(target.sessionId));
+		const outboxDir = path.join(resolvePeerChannelDir(sessionId), "outbox");
+		// Each question comes from another runtime of the session.
+		const ask = (message: string) => sendPeerRequest({ to: target.sessionId, senderFile: sender.file, senderId: sessionId, message, ask: { reason: "need_decision" } });
+		const hide = (requestId: string) => {
+			const file = path.join(outboxDir, `${requestId}.json`);
+			const entry = fs.readFileSync(file, "utf-8");
+			fs.writeFileSync(file, "{");
+			return () => fs.writeFileSync(file, entry);
+		};
+		const answer = async (requestId: string, message: string) => {
+			target.channel.hasPendingRequests();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message });
+		};
+		const clock = liveTimers();
+		const asker = receiver({ sessionId, timers: clock.timers });
+		const statuses = () => peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]);
+		try {
+			target.channel.start();
+			const firstId = ask("One");
+			const showFirst = hide(firstId);
+			asker.channel.start();
+			showFirst();
+			await answer(firstId, "A");
+			clock.tick();
+			assert.deepEqual(statuses(), [[firstId, "replied"]], "start follows an outbox with an entry it cannot read");
+
+			const secondId = ask("Two");
+			const showSecond = hide(secondId);
+			assert.deepEqual(asker.channel.peerPending(sessionId), []);
+			showSecond();
+			await answer(secondId, "B");
+			clock.tick();
+			assert.deepEqual(statuses(), [[firstId, "replied"], [secondId, "replied"]], "so does peerPending");
+
+			const thirdId = ask("Three");
+			await answer(thirdId, "C");
+			assert.equal(asker.channel.cancelPeer(sessionId, thirdId), "answered");
+			clock.tick();
+			assert.deepEqual(statuses(), [[firstId, "replied"], [secondId, "replied"], [thirdId, "replied"]], "and cancelPeer of an answered question");
+		} finally {
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("gives each reply once when the code asks for its pending requests while it handles one", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const firstId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "One", ask: { reason: "need_decision" } });
+		const secondId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Two", ask: { reason: "need_decision" } });
+		try {
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: firstId, message: "A" });
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: secondId, message: "B" });
+			// A listener that asks for the pending requests as the first reply comes.
+			const push = asker.events.push.bind(asker.events);
+			let asked = false;
+			asker.events.push = (...items: typeof asker.events) => {
+				const count = push(...items);
+				if (!asked) {
+					asked = true;
+					asker.channel.peerPending(asker.sessionId);
+				}
+				return count;
+			};
+			clock.tick();
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status, event.data.message]), [[firstId, "replied", "A"], [secondId, "replied", "B"]]);
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
+		} finally {
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("gives no event for a question whose outbox entry outlived its cancellation", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
+		const restore = failFs("rmSync", "EIO", (file) => file === entryFile);
+		try {
+			target.channel.start();
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "not-found", "a repeated cancellation finds nothing");
+			restore();
+			assert.equal(fs.existsSync(entryFile), true, "the entry outlived the cancellation");
+			target.channel.hasPendingRequests();
+			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`)), false, "the receiver removed the marker");
+			clock.tick();
+			assert.equal(peerReplies(asker.events).length, 0, "a cancelled question has no event");
+			assert.equal(fs.existsSync(entryFile), false);
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
+		} finally {
+			restore();
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("ends questions by rename where hard links fail with EISDIR, as on Windows without NTFS", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const channelDir = resolvePeerChannelDir(target.sessionId);
+		const restore = failFs("linkSync", "EISDIR", (file) => file.startsWith(channelDir));
+		try {
+			const answeredId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "One", ask: { reason: "need_decision" } });
+			const cancelledId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Two", ask: { reason: "need_decision" } });
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: answeredId, message: "Done" });
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "cancelled");
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status, event.data.message]), [[answeredId, "replied", "Done"]]);
+			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: cancelledId, message: "Late" }), /its sender cancelled it/);
+		} finally {
+			restore();
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("keeps a shown question while a stat of its file fails, and takes its reply once it can", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const requestFile = path.join(resolvePeerChannelDir(target.sessionId), "requests", `${requestId}.json`);
+		let restore = () => {};
+		try {
+			target.channel.start();
+			assert.equal(target.channel.pending.has(requestId), true);
+			restore = failStat((file) => file === requestFile);
+			target.channel.hasPendingRequests();
+			assert.equal(target.channel.pending.has(requestId), true, "a failed stat does not drop the question");
+			restore();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "replied"]]);
+		} finally {
+			restore();
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("delivers a message its receiver died taking, also when the first stat of its file fails", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "again", delivery: { kind: "message" } });
+		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
+		const taking = path.join(requestsDir, `.taking-${requestId}.json`);
+		// As if a runtime took the file and died before the delivery.
+		fs.renameSync(path.join(requestsDir, `${requestId}.json`), taking);
+		let restore = failStat((file) => file === taking);
+		try {
+			target.channel.start();
+			restore();
+			restore = () => {};
+			target.channel.hasPendingRequests();
+			assert.deepEqual(target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId), [requestId]);
+			assert.deepEqual(fs.readdirSync(requestsDir), []);
+		} finally {
+			restore();
+			target.channel.dispose();
+		}
+	});
+
+	it("follows at start an outbox whose stat fails for now", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const sessionId = `session-${randomUUID()}`;
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, senderId: sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const outboxDir = path.join(resolvePeerChannelDir(sessionId), "outbox");
+		const clock = manualTimers();
+		const asker = receiver({ sessionId, timers: clock.timers });
+		let restore = failStat((file) => file === outboxDir);
+		try {
+			asker.channel.start();
+			restore();
+			restore = () => {};
+			assert.ok(clock.ticks.length > 0, "start follows the outbox");
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "replied"]]);
+		} finally {
+			restore();
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("fails a cancellation while the outbox entry cannot be read for now, rather than finding nothing", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
+		let restore = failFs("readFileSync", "EIO", (file) => file === entryFile);
+		try {
+			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), /Failed to read the pending peer request/);
+			restore();
+			restore = () => {};
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled", "the request was still there to cancel");
+		} finally {
+			restore();
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("delivers a message its receiver died taking once the sender file can be read again", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "again", delivery: { kind: "message" } });
+		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
+		const taking = path.join(requestsDir, `.taking-${requestId}.json`);
+		// As if a runtime took the file and died before the delivery.
+		fs.renameSync(path.join(requestsDir, `${requestId}.json`), taking);
+		const delivered = () => target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
+		let restore = failFs("openSync", "EIO", (file) => file === sender.file);
+		try {
+			target.channel.start();
+			assert.deepEqual(delivered(), []);
+			assert.equal(fs.existsSync(taking), true, "a sender file that cannot be read for now keeps the message");
+			restore();
+			restore = () => {};
+			target.channel.hasPendingRequests();
+			assert.deepEqual(delivered(), [requestId]);
+			assert.deepEqual(fs.readdirSync(requestsDir), []);
+		} finally {
+			restore();
+			target.channel.dispose();
+		}
+	});
+
+	it("keeps a question whose sender file cannot be opened for now, rather than refusing it", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		let restore = failFs("openSync", "EMFILE", (file) => file === sender.file);
+		try {
+			target.channel.start();
+			assert.equal(target.channel.pending.has(requestId), false);
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events), [], "the question is not refused");
+			restore();
+			restore = () => {};
+			target.channel.hasPendingRequests();
+			assert.equal(target.channel.pending.has(requestId), true);
+		} finally {
+			restore();
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	for (const name of ["readSync", "fstatSync"] as const) {
+		it(`keeps a question whose opened sender file fails ${name} for now, rather than refusing it`, () => {
+			const dir = tempDir();
+			const sender = writeSession(dir);
+			const clock = manualTimers();
+			const asker = receiver({ timers: clock.timers });
+			const target = receiver();
+			cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+			const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+			let restore = failOpened(name, "EIO", sender.file);
+			try {
+				target.channel.start();
+				assert.equal(target.channel.pending.has(requestId), false, name);
+				clock.tick();
+				assert.deepEqual(peerReplies(asker.events), [], `the question is not refused when ${name} fails`);
+				restore();
+				restore = () => {};
+				target.channel.hasPendingRequests();
+				assert.equal(target.channel.pending.has(requestId), true, name);
+			} finally {
+				restore();
+				asker.channel.dispose();
+				target.channel.dispose();
+			}
+		});
+	}
 });

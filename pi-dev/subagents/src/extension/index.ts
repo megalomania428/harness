@@ -775,6 +775,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		state,
 		supervisorReply: (input) => supervisorChannel.reply(input),
 		peerAsk: (input) => supervisorChannel.askPeer(input),
+		peerPending: (senderId) => supervisorChannel.peerPending(senderId),
+		peerCancel: (senderId, requestId) => supervisorChannel.cancelPeer(senderId, requestId),
 	});
 
 

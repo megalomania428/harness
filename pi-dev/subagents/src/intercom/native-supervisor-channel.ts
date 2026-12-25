@@ -25,6 +25,8 @@ import {
 const SUPERVISOR_CHANNEL_ROOT = path.join(TEMP_ROOT_DIR, "supervisor-channels");
 const REQUESTS_DIR = "requests";
 const REPLIES_DIR = "replies";
+/** Requests of this session's code to its peers in its own channel, until they are done. */
+const OUTBOX_DIR = "outbox";
 export const NATIVE_SUPERVISOR_TOOL_NAME = "subagent_supervisor";
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -36,6 +38,12 @@ const STALE_EMPTY_CHANNEL_AGE_MS = 60 * 1000;
 const STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS = 60 * 1000;
 const MAX_SUPERVISOR_REQUEST_CORRELATIONS = 256;
 const SUPERVISOR_REQUEST_CORRELATION_RETENTION_MS = 10 * 60 * 1000;
+/** A peer request lives a week unless its code sets `ttlMs` from a minute to 30 days. */
+export const DEFAULT_PEER_REQUEST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const MIN_PEER_REQUEST_TTL_MS = 60 * 1000;
+export const MAX_PEER_REQUEST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Files of peer channels older than any request may live: no session takes them any more. */
+const PEER_FILE_RETENTION_MS = MAX_PEER_REQUEST_TTL_MS + 24 * 60 * 60 * 1000;
 
 export type SupervisorRequestState = "pending" | "resolved" | "unknown";
 
@@ -92,7 +100,13 @@ interface SupervisorReply {
 	message: string;
 	/** Set on the refusal of a peer request whose sender could not be verified. */
 	refused?: true;
+	/** The sender of a peer question ended it here in place of a reply: `peerCancel` or its expiry. */
+	cancelled?: true;
+	expired?: true;
 }
+
+/** How a peer question ended, for a reply that comes too late. */
+type PeerRequestEnd = "cancelled" | "expired" | "answered";
 
 interface ContactSupervisorParams {
 	reason: SupervisorReason;
@@ -164,23 +178,42 @@ interface PeerAsk {
 }
 
 /** A request of this session's code for a peer: a message or note without a reply, or a question to its model. */
-export type PeerRequestInput = { to: string; message: string } & ({ delivery: PeerDelivery } | { ask: PeerAsk });
+export type PeerRequestInput = { to: string; message: string; ttlMs?: number } & ({ delivery: PeerDelivery } | { ask: PeerAsk });
+
+/** What a session sends to a peer: the request, its own session file and, to keep the request in its outbox, its id. */
+export type PeerSendInput = PeerRequestInput & { senderFile: string; senderId?: string };
+
+/** What the sender keeps of a pending request in `outbox/` of its own channel until it is delivered, answered, cancelled or expired. */
+export interface PeerOutboxEntry {
+	requestId: string;
+	to: string;
+	kind: PeerDelivery["kind"] | "ask";
+	reason?: PeerAsk["reason"];
+	createdAt: number;
+	expiresAt: number;
+}
+
+/** How `cancelPeerRequest` ended: a reply that came first, a message already taken or the expiry wins over the cancellation. */
+export type PeerCancelResult = "cancelled" | "not-found" | "answered" | "taken" | "expired";
 
 /**
  * Queue a request of this session's code in the channel of the peer session `to` and answer its id.
- * Nothing waits: a closed session takes it when it opens again, unless it closed before Pi wrote its file.
+ * Nothing waits: a closed session takes it when it opens again, until it expires after `ttlMs`, a week by default.
+ * With `senderId` the request goes into the sender's outbox first, so that it outlives the sender's runtime.
  */
-export function sendPeerRequest(input: PeerRequestInput & { senderFile: string }): string {
+export function sendPeerRequest(input: PeerSendInput): string {
 	const requestId = randomUUID();
 	// Strictly increasing, so that a receiver taking several at once keeps the order they were sent in.
 	lastPeerRequestCreatedAt = Math.max(Date.now(), lastPeerRequestCreatedAt + 1);
+	const createdAt = lastPeerRequestCreatedAt;
+	const expiresAt = createdAt + (input.ttlMs ?? DEFAULT_PEER_REQUEST_TTL_MS);
 	const request = {
 		type: "subagent.supervisor.request",
 		id: requestId,
-		createdAt: lastPeerRequestCreatedAt,
+		createdAt,
+		expiresAt,
 		reason: "ask" in input ? input.ask.reason : "progress_update",
 		message: input.message,
-		// A question has no `expiresAt`: it waits for its reply however long the receiver stays busy.
 		expectsReply: "ask" in input,
 		orchestratorSessionId: input.to,
 		sender: { sessionFile: input.senderFile },
@@ -190,9 +223,28 @@ export function sendPeerRequest(input: PeerRequestInput & { senderFile: string }
 	// Measured as `writeAtomicJson` writes the file.
 	const serialized = JSON.stringify(request, null, 2);
 	if (Buffer.byteLength(serialized, "utf-8") > MAX_MESSAGE_BYTES) throw new Error("Peer request is too large.");
-	const channelDir = resolvePeerChannelDir(input.to);
-	ensureSupervisorChannelDir(channelDir);
-	writeAtomicJson(requestPath(channelDir, requestId), request);
+	const outboxFile = input.senderId ? outboxPath(input.senderId, requestId) : undefined;
+	if (outboxFile) {
+		const entry: PeerOutboxEntry = {
+			requestId,
+			to: input.to,
+			kind: "ask" in input ? "ask" : input.delivery.kind,
+			...("ask" in input ? { reason: input.ask.reason } : {}),
+			createdAt,
+			expiresAt,
+		};
+		fs.mkdirSync(path.dirname(outboxFile), { recursive: true, mode: 0o700 });
+		writeAtomicJson(outboxFile, entry);
+	}
+	try {
+		const channelDir = resolvePeerChannelDir(input.to);
+		ensureSupervisorChannelDir(channelDir);
+		writeAtomicJson(requestPath(channelDir, requestId), request);
+	} catch (error) {
+		// A request that was never written must not wait in the outbox.
+		if (outboxFile) removeRequestFile(outboxFile);
+		throw error;
+	}
 	return requestId;
 }
 
@@ -216,6 +268,160 @@ function requestPath(channelDir: string, requestId: string): string {
 
 function replyPath(channelDir: string, requestId: string): string {
 	return path.join(channelDir, REPLIES_DIR, `${safeSegment(requestId)}.json`);
+}
+
+function peerOutboxDir(senderId: string): string {
+	return path.join(resolvePeerChannelDir(senderId), OUTBOX_DIR);
+}
+
+function outboxPath(senderId: string, requestId: string): string {
+	return path.join(peerOutboxDir(senderId), `${safeSegment(requestId)}.json`);
+}
+
+function readPeerOutboxEntry(file: string): PeerOutboxEntry | undefined {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<PeerOutboxEntry>;
+		if (typeof parsed.requestId !== "string" || !parsed.requestId || typeof parsed.to !== "string" || !parsed.to) return undefined;
+		if (parsed.kind !== "message" && parsed.kind !== "note" && parsed.kind !== "ask") return undefined;
+		if (typeof parsed.createdAt !== "number" || typeof parsed.expiresAt !== "number" || !Number.isFinite(parsed.expiresAt)) return undefined;
+		return {
+			requestId: parsed.requestId,
+			to: parsed.to,
+			kind: parsed.kind,
+			...(parsed.reason === "need_decision" || parsed.reason === "interview_request" ? { reason: parsed.reason } : {}),
+			createdAt: parsed.createdAt,
+			expiresAt: parsed.expiresAt,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/** The pending requests of the session `senderId` to its peers, oldest first. */
+export function listPeerOutbox(senderId: string): PeerOutboxEntry[] {
+	const dir = peerOutboxDir(senderId);
+	const entries: PeerOutboxEntry[] = [];
+	for (const entry of readDirectoryEntries(dir) ?? []) {
+		if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+		const parsed = readPeerOutboxEntry(path.join(dir, entry.name));
+		// Only a file named after its request counts: the request is found by that name.
+		if (parsed && `${safeSegment(parsed.requestId)}.json` === entry.name) entries.push(parsed);
+	}
+	return entries.sort((left, right) => left.createdAt - right.createdAt);
+}
+
+/** Whether `outbox/` of the session `senderId` surely holds no request: a failed read or an unreadable entry says no. */
+function peerOutboxEmpty(senderId: string): boolean {
+	const entries = readDirectoryEntries(peerOutboxDir(senderId));
+	return entries !== undefined && !entries.some((entry) => entry.name.endsWith(".json"));
+}
+
+/** Create `file` holding `value` unless it exists; false when another writer came first. */
+function createJsonExclusive(file: string, value: object): boolean {
+	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	const temp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
+	try {
+		writeJsonDurably(temp, value);
+		// A hard link never replaces an existing file, unlike the rename of `writeAtomicJson`.
+		fs.linkSync(temp, file);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EEXIST") return false;
+		// A file system without hard links (`PI_SUBAGENTS_TEMP_ROOT` may point anywhere): the written file is renamed
+		// unless the name is taken, so a reader never meets it half written; two writers within that check may both win,
+		// the later one replacing the earlier file.
+		// Windows reports one, such as FAT, as EISDIR (libuv maps ERROR_INVALID_FUNCTION so); a fresh file gets it from nothing else.
+		if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EISDIR") {
+			if (fs.existsSync(file)) return false;
+			fs.renameSync(temp, file);
+			return true;
+		}
+		throw error;
+	} finally {
+		fs.rmSync(temp, { force: true });
+	}
+}
+
+/** Create `file` exclusively with `value`, flushed to disk: once it has its name, its content must outlive a crash. */
+function writeJsonDurably(file: string, value: object): void {
+	const fd = fs.openSync(file, "wx", 0o600);
+	try {
+		fs.writeFileSync(fd, JSON.stringify(value, null, 2), "utf-8");
+		fs.fsyncSync(fd);
+	} catch (error) {
+		fs.closeSync(fd);
+		// A half written file of its own must not hold the name.
+		fs.rmSync(file, { force: true });
+		throw error;
+	}
+	fs.closeSync(fd);
+}
+
+/** End a peer question with a marker in place of its reply; nothing when a reply or another marker came first. */
+function claimPeerReply(channelDir: string, requestId: string, end: "cancelled" | "expired"): SupervisorReply | undefined {
+	const marker: SupervisorReply = {
+		type: "subagent.supervisor.reply",
+		requestId,
+		createdAt: Date.now(),
+		message: end === "cancelled" ? "The sender cancelled the request." : "The request expired before a reply.",
+		...(end === "cancelled" ? { cancelled: true as const } : { expired: true as const }),
+	};
+	return createJsonExclusive(replyPath(channelDir, requestId), marker) ? marker : undefined;
+}
+
+function peerReplyEnd(reply: SupervisorReply | undefined): PeerRequestEnd {
+	if (reply?.cancelled) return "cancelled";
+	if (reply?.expired) return "expired";
+	return "answered";
+}
+
+/** Why a reply to the peer request `requestId` is turned away; the text starts as for a request that is not pending. */
+function peerReplyRefusal(requestId: string, end: PeerRequestEnd): string {
+	const prefix = `No pending supervisor request found for replyTo '${requestId}'`;
+	if (end === "cancelled") return `${prefix}: its sender cancelled it, so the reply was not delivered.`;
+	if (end === "expired") return `${prefix}: it expired, so the reply was not delivered.`;
+	return `${prefix}: it already has a reply.`;
+}
+
+/**
+ * Cancel a pending request of the session `senderId` (RPC `peerCancel`). A question ends with a marker its receiver
+ * turns a later reply away by; a reply that came first, or the expiry, wins and still comes as `subagent:peer-reply`.
+ */
+export function cancelPeerRequest(senderId: string, requestId: string, now = Date.now()): PeerCancelResult {
+	const outboxFile = outboxPath(senderId, requestId);
+	const entry = readPeerOutboxEntry(outboxFile);
+	// A read failing otherwise than with ENOENT leaves the request where it is: the caller tries again.
+	if (!entry && !fileGone(outboxFile)) throw new Error(`Failed to read the pending peer request ${requestId}; try again.`);
+	if (!entry || entry.requestId !== requestId) return "not-found";
+	const channelDir = resolvePeerChannelDir(entry.to);
+	const requestFile = requestPath(channelDir, requestId);
+	const expired = now > entry.expiresAt;
+	if (entry.kind !== "ask") {
+		if (expired) {
+			// An expired message or note goes unread, as if its sender had noticed the expiry first.
+			removeRequestFile(requestFile);
+			removeRequestFile(outboxFile);
+			return "expired";
+		}
+		// The receiver removes a message or note before it takes it: whoever removes the file first wins.
+		let removed = true;
+		try {
+			fs.unlinkSync(requestFile);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			removed = false;
+		}
+		removeRequestFile(outboxFile);
+		return removed ? "cancelled" : "taken";
+	}
+	const marker = claimPeerReply(channelDir, requestId, expired ? "expired" : "cancelled");
+	const end = marker ? peerReplyEnd(marker) : peerReplyEnd(readPeerReply(replyPath(channelDir, requestId), requestId));
+	// The outbox keeps an answered or expired question: its reply or expiry comes as the event.
+	if (end !== "cancelled") return end;
+	removeRequestFile(requestFile);
+	removeRequestFile(outboxFile);
+	return "cancelled";
 }
 
 /** The reply in `file` to the request `requestId`; nothing while there is no such reply. */
@@ -483,10 +689,12 @@ function removeEmptyDirectory(dir: string): boolean {
 function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number): boolean {
 	const requestsDir = path.join(channelDir, REQUESTS_DIR);
 	const repliesDir = path.join(channelDir, REPLIES_DIR);
+	const outboxDir = path.join(channelDir, OUTBOX_DIR);
 	const newestKnownMtimeMs = Math.max(
 		directoryMtimeMs(channelDir),
 		directoryMtimeMs(requestsDir),
 		directoryMtimeMs(repliesDir),
+		directoryMtimeMs(outboxDir),
 	);
 	if (nowMs - newestKnownMtimeMs < STALE_EMPTY_CHANNEL_AGE_MS) return false;
 
@@ -494,11 +702,35 @@ function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number): b
 	if (!requestEntries || requestEntries.length > 0) return false;
 	const replyEntries = readDirectoryEntries(repliesDir);
 	if (!replyEntries || replyEntries.length > 0) return false;
+	const outboxEntries = readDirectoryEntries(outboxDir);
+	if (!outboxEntries || outboxEntries.length > 0) return false;
 
+	if (!removeEmptyDirectory(outboxDir)) return false;
 	if (!removeEmptyDirectory(requestsDir)) return false;
 	if (!removeEmptyDirectory(repliesDir)) return false;
 	if (!removeEmptyDirectory(channelDir)) return false;
 	return true;
+}
+
+/** Files of a peer channel older than any request may live: expired requests and replies of sessions that never open again. */
+function removeExpiredPeerFiles(channelDir: string, nowMs: number): void {
+	for (const dir of [REQUESTS_DIR, REPLIES_DIR, OUTBOX_DIR]) {
+		for (const entry of readDirectoryEntries(path.join(channelDir, dir)) ?? []) {
+			if (!entry.isFile()) continue;
+			const file = path.join(channelDir, dir, entry.name);
+			try {
+				if (nowMs - fs.statSync(file).mtimeMs <= PEER_FILE_RETENTION_MS) continue;
+				if (dir === REQUESTS_DIR && entry.name.endsWith(".json")) {
+					// A request written without `expiresAt` by other code waits however long it takes.
+					const expiresAt = (JSON.parse(fs.readFileSync(file, "utf-8")) as { expiresAt?: unknown }).expiresAt;
+					if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) continue;
+				}
+				fs.rmSync(file, { force: true });
+			} catch {
+				// Another runtime may take or remove the file meanwhile.
+			}
+		}
+	}
 }
 
 function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
@@ -514,7 +746,9 @@ function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
 	for (const entry of channelEntries) {
 		if (!entry.isDirectory()) continue;
 		try {
-			if (removeStaleEmptySupervisorChannel(path.join(SUPERVISOR_CHANNEL_ROOT, entry.name), nowMs)) removed++;
+			const channelDir = path.join(SUPERVISOR_CHANNEL_ROOT, entry.name);
+			if (entry.name.startsWith("peer-")) removeExpiredPeerFiles(channelDir, nowMs);
+			if (removeStaleEmptySupervisorChannel(channelDir, nowMs)) removed++;
 		} catch {
 			// Cleanup is opportunistic; active writers can race with us and will be picked up by a later pass.
 		}
@@ -572,13 +806,55 @@ function removeRequestFile(file: string): void {
 	}
 }
 
+/** Remove `file` if it is there; false when the removal failed. */
+function removeFileReported(file: string): boolean {
+	try {
+		fs.rmSync(file, { force: true });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Whether `file` is surely gone: a stat failing otherwise than with ENOENT says no. */
+function fileGone(file: string): boolean {
+	try {
+		fs.statSync(file);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+}
+
+/** The name a receiver gives the file of a peer's message or note while it delivers it. */
+const TAKING_PREFIX = ".taking-";
+
+/**
+ * Take the file of a peer's message or note by renaming it before delivery, so that a cancellation either wins before
+ * or fails after; a receiver that dies before removing the renamed file delivers it again when it runs again.
+ * `gone` when its sender cancelled it meanwhile, `retry` when the rename failed and the next poll tries again.
+ */
+function takePeerRequestFile(file: string): { file: string } | { gone: true } | { retry: true } {
+	// A file a runtime took before it died.
+	if (path.basename(file).startsWith(TAKING_PREFIX)) return { file };
+	const taking = path.join(path.dirname(file), `${TAKING_PREFIX}${path.basename(file)}`);
+	try {
+		fs.renameSync(file, taking);
+		return { file: taking };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { gone: true };
+		console.error(`Failed to take the peer request file ${file}; the next poll tries again:`, error);
+		return { retry: true };
+	}
+}
+
 type SupervisorRequestLifecycle = "pending" | "resolved" | "expired" | "inactive" | "missing" | "wrong-session";
 type SupervisorRequestLifecycleObserver = (request: PendingSupervisorRequest, lifecycle: SupervisorRequestLifecycle) => void;
 
 function requestExpiresAt(request: SupervisorRequest, now: number): number {
 	const expiresAt = (request as { expiresAt?: unknown }).expiresAt;
 	if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) return expiresAt;
-	// A peer's question waits for its reply however long the receiver stays busy.
+	// A peer request written without `expiresAt`, by other code than RPC, never expires.
 	if (request.sender !== undefined) return Number.POSITIVE_INFINITY;
 	return Number.isFinite(request.createdAt) ? request.createdAt + askTimeoutMs() : now;
 }
@@ -597,9 +873,13 @@ function requestRunInactive(request: SupervisorRequest, state: SubagentState): b
 
 function requestLifecycle(request: PendingSupervisorRequest, state: SubagentState, now: number, runState: SubagentState): SupervisorRequestLifecycle {
 	if (!requestMatchesOwner(request, state)) return "wrong-session";
-	if (!fs.existsSync(request.requestFile)) return "missing";
+	// A stat failing otherwise than with ENOENT keeps the request: a shown question stays, a taken message is delivered.
+	if (fileGone(request.requestFile)) return "missing";
 	if (request.expectsReply && fs.existsSync(replyPath(request.channelDir, request.id))) return "resolved";
-	if (request.expectsReply && now > requestExpiresAt(request, now)) return "expired";
+	// A peer's message or note expires too; a child's progress update never does.
+	// A message or note a receiver took before it died is delivered, however late.
+	const taken = path.basename(request.requestFile).startsWith(TAKING_PREFIX);
+	if ((request.expectsReply || (request.sender !== undefined && !taken)) && now > requestExpiresAt(request, now)) return "expired";
 	if (request.expectsReply && requestRunInactive(request, runState)) return "inactive";
 	return "pending";
 }
@@ -677,7 +957,14 @@ function writeReply(request: PendingSupervisorRequest, message: string, refused 
 		message: message.trim(),
 		...(refused ? { refused: true as const } : {}),
 	};
-	writeAtomicJson(replyPath(request.channelDir, request.id), reply);
+	const file = replyPath(request.channelDir, request.id);
+	if (request.sender === undefined) writeAtomicJson(file, reply);
+	else {
+		// A reply after the expiry loses to it even before the sender notices, which then gets the expiry.
+		if (reply.createdAt > requestExpiresAt(request, reply.createdAt)) claimPeerReply(request.channelDir, request.id, "expired");
+		// A peer's question takes only the first reply: a cancellation or expiry written first turns this one away.
+		if (!createJsonExclusive(file, reply)) throw new Error(peerReplyRefusal(request.id, peerReplyEnd(readPeerReply(file, request.id))));
+	}
 	removeRequestFile(request.requestFile);
 	return reply;
 }
@@ -719,9 +1006,11 @@ function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisor
 	}
 }
 
-function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, params: IntercomParams): PendingSupervisorRequest {
+function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, params: IntercomParams, ended: Map<string, PeerRequestEnd>): PendingSupervisorRequest {
 	if (params.replyTo) {
 		const request = pending.get(params.replyTo);
+		const end = ended.get(params.replyTo);
+		if (!request && end) throw new Error(peerReplyRefusal(params.replyTo, end));
 		if (!request) throw new Error(`No pending supervisor request found for replyTo '${params.replyTo}'.`);
 		return request;
 	}
@@ -752,7 +1041,7 @@ function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): 
 	}));
 }
 
-function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, discover: () => void, runState: (request: SupervisorRequest) => SubagentState): ToolDefinition<typeof IntercomParamsSchema, Record<string, unknown>> {
+function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, discover: () => void, runState: (request: SupervisorRequest) => SubagentState, ended: Map<string, PeerRequestEnd>): ToolDefinition<typeof IntercomParamsSchema, Record<string, unknown>> {
 	return {
 		name: NATIVE_SUPERVISOR_TOOL_NAME,
 		label: "Subagent Supervisor",
@@ -771,7 +1060,7 @@ function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, Pendin
 				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending) } };
 			}
 			if (input.action === "reply") {
-				const request = resolvePendingRequest(pending, input);
+				const request = resolvePendingRequest(pending, input, ended);
 				const reply = writeReply(request, input.message ?? "");
 				appendSupervisorReplyEntry(pi, request, reply);
 				onLifecycle(request, "resolved");
@@ -853,10 +1142,14 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	/** The calling code answers a pending request (RPC `reply`); throws when there is no such request. */
 	reply: (input: { runId: string; replyTo: string; message: string }) => { replyTo: string; runId: string; agent: string };
 	/**
-	 * Queue a request of this session's code for a peer as `sendPeerRequest` does. While this runtime lives,
-	 * the reply to a question goes to this session's code once as `subagent:peer-reply`.
+	 * Queue a request of this session's code for a peer as `sendPeerRequest` does and follow its outbox: the reply to a
+	 * question, or its expiry, goes to this session's code once as `subagent:peer-reply`, after a reload too.
 	 */
-	askPeer: (input: PeerRequestInput & { senderFile: string }) => string;
+	askPeer: (input: PeerSendInput) => string;
+	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`), after settling the finished ones. */
+	peerPending: (senderId: string) => PeerOutboxEntry[];
+	/** Cancel a pending request of the session `senderId` (RPC `peerCancel`). */
+	cancelPeer: (senderId: string, requestId: string) => PeerCancelResult;
 	/** Pi put a message into the history (`message_end`): a peer's question card there is shown. */
 	peerCardShown: (message: { role?: string; customType?: string; details?: unknown }) => void;
 	/** The session settled (`agent_settled`): cards of peers' questions Pi dropped from its queue go once into the history without a turn. */
@@ -901,39 +1194,134 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	const pending = new Map<string, PendingSupervisorRequest>();
 	/** Cards of peers' questions sent to Pi and not yet in the history: Stop drops queued messages without a word. */
 	const peerCardsInQueue = new Map<string, Parameters<ExtensionAPI["sendMessage"]>[0]>();
-	/** Questions of this session's code to peers' models by request id, until their replies come. */
-	const outgoingAsks = new Map<string, { to: string; reason: PeerAsk["reason"]; replyFile: string }>();
-	let askPoller: ReturnType<typeof setInterval> | undefined;
-	/** Only the asking session reads a peer's reply, so its file goes once the code has it. */
-	const deliverPeerReplies = (): void => {
-		for (const [requestId, ask] of outgoingAsks) {
-			const reply = readPeerReply(ask.replyFile, requestId);
-			if (!reply) continue;
-			outgoingAsks.delete(requestId);
-			const refused = reply.refused === true;
-			const structured = ask.reason === "interview_request" && !refused ? parseStructuredReply(reply.message) : undefined;
-			try {
-				(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REPLY_EVENT, {
-					requestId,
-					to: ask.to,
-					reason: ask.reason,
-					status: refused ? "refused" : "replied",
-					message: reply.message,
-					...(structured ? (structured.error ? { structuredReplyParseError: structured.error } : { structuredReply: structured.value }) : {}),
-				});
-			} catch (error) {
-				console.error(`Failed to deliver the peer reply to request ${requestId}:`, error);
-			}
-			try {
-				fs.rmSync(ask.replyFile, { force: true });
-			} catch (error) {
-				console.error(`Failed to remove the peer reply file ${ask.replyFile}:`, error);
+	/** How peers' questions to this session ended, for a reply that comes too late; the oldest go first. */
+	const endedPeerRequests = new Map<string, PeerRequestEnd>();
+	const rememberPeerEnd = (requestId: string, end: PeerRequestEnd): void => {
+		endedPeerRequests.delete(requestId);
+		endedPeerRequests.set(requestId, end);
+		while (endedPeerRequests.size > MAX_SUPERVISOR_REQUEST_CORRELATIONS) {
+			const oldest = endedPeerRequests.keys().next().value;
+			if (oldest === undefined) break;
+			endedPeerRequests.delete(oldest);
+		}
+	};
+	let outboxPoller: ReturnType<typeof setInterval> | undefined;
+	/** Questions whose event this runtime emitted while their outbox file could not go yet: the event comes once. */
+	const emittedPeerReplies = new Set<string>();
+	/**
+	 * How requests of this session's code that left its outbox ended, so that a late `peerCancel` gets `invalid_state`;
+	 * kept while this runtime lives, a few dozen bytes each.
+	 */
+	const settledPeerRequests = new Map<string, Exclude<PeerCancelResult, "cancelled" | "not-found">>();
+	/** Requests this runtime cancelled: an outbox entry that outlived the cancellation goes without an event. */
+	const cancelledPeerRequests = new Set<string>();
+	const rememberSettled = (requestId: string, end: Exclude<PeerCancelResult, "cancelled" | "not-found">): void => {
+		settledPeerRequests.set(requestId, end);
+	};
+	const emitPeerReply = (entry: PeerOutboxEntry, reply: SupervisorReply): void => {
+		if (emittedPeerReplies.has(entry.requestId)) return;
+		emittedPeerReplies.add(entry.requestId);
+		const status = reply.expired ? "expired" : reply.refused ? "refused" : "replied";
+		const structured = entry.reason === "interview_request" && status === "replied" ? parseStructuredReply(reply.message) : undefined;
+		try {
+			(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REPLY_EVENT, {
+				requestId: entry.requestId,
+				to: entry.to,
+				reason: entry.reason,
+				status,
+				message: reply.message,
+				...(structured ? (structured.error ? { structuredReplyParseError: structured.error } : { structuredReply: structured.value }) : {}),
+			});
+		} catch (error) {
+			console.error(`Failed to deliver the peer reply to request ${entry.requestId}:`, error);
+		}
+	};
+	/** Settle one pending request of this session's code; true while it still waits. */
+	const settleOutboxEntry = (senderId: string, entry: PeerOutboxEntry, now: number): boolean => {
+		const channelDir = resolvePeerChannelDir(entry.to);
+		const requestFile = requestPath(channelDir, entry.requestId);
+		const outboxFile = outboxPath(senderId, entry.requestId);
+		if (cancelledPeerRequests.has(entry.requestId)) {
+			// Unlike `removeRequestFile`, a failure leaves the entry for the next round.
+			fs.rmSync(outboxFile, { force: true });
+			cancelledPeerRequests.delete(entry.requestId);
+			removeRequestFile(requestFile);
+			return false;
+		}
+		if (entry.kind !== "ask") {
+			// The receiver takes a message or note by renaming its file; an expired one goes unread. A stat failing
+			// otherwise than with ENOENT leaves the request waiting.
+			const waits = !fileGone(requestFile);
+			if (waits && now <= entry.expiresAt) return true;
+			removeRequestFile(requestFile);
+			removeRequestFile(outboxFile);
+			rememberSettled(entry.requestId, waits ? "expired" : "taken");
+			return false;
+		}
+		const replyFile = replyPath(channelDir, entry.requestId);
+		let reply = readPeerReply(replyFile, entry.requestId);
+		// A reply that came first wins over the expiry. A question whose request file is gone without a reply was never
+		// written, as when the sender died while sending it: nobody would ever answer it, so it expires now.
+		if (!reply && (now > entry.expiresAt || fileGone(requestFile))) {
+			reply = claimPeerReply(channelDir, entry.requestId, "expired") ?? readPeerReply(replyFile, entry.requestId);
+		}
+		if (!reply) return true;
+		// The event comes before the question leaves the outbox, so that a runtime dying in between loses nothing;
+		// a cancellation cut short before its end gets no event, as `peerCancel` already answered.
+		if (!reply.cancelled) emitPeerReply(entry, reply);
+		// Unlike `removeRequestFile`, a failure leaves the question for the next round, without a second event.
+		fs.rmSync(outboxFile, { force: true });
+		emittedPeerReplies.delete(entry.requestId);
+		if (!reply.cancelled) rememberSettled(entry.requestId, reply.expired ? "expired" : "answered");
+		if (reply.cancelled || reply.expired) {
+			// The receiver removes the marker; the request goes in case the receiver never takes it.
+			removeRequestFile(requestFile);
+			return false;
+		}
+		// Only the asking session reads a peer's reply, so its file goes once the code has it.
+		try {
+			fs.rmSync(replyFile, { force: true });
+		} catch (error) {
+			console.error(`Failed to remove the peer reply file ${replyFile}:`, error);
+		}
+		return false;
+	};
+	/** Follow the outbox of this session while any request of its code waits. */
+	const followOutboxRound = (): void => {
+		const senderId = state.supervisorOwnerSessionId;
+		let waiting = 0;
+		if (senderId) {
+			const now = Date.now();
+			for (const entry of listPeerOutbox(senderId)) {
+				try {
+					if (settleOutboxEntry(senderId, entry, now)) waiting++;
+				} catch (error) {
+					waiting++;
+					console.error(`Failed to follow the peer request ${entry.requestId}:`, error);
+				}
 			}
 		}
-		if (outgoingAsks.size === 0 && askPoller) {
-			timers.clearInterval(askPoller);
-			askPoller = undefined;
+		// A failed read of the outbox, or an entry that could not be read, keeps it followed for the next tick.
+		if (waiting === 0 && outboxPoller && (!senderId || peerOutboxEmpty(senderId))) {
+			timers.clearInterval(outboxPoller);
+			outboxPoller = undefined;
 		}
+	};
+	let followingOutbox = false;
+	/** Follow the outbox once; code asking for its pending requests from within a reply event waits for the round under way. */
+	const followOutbox = (): void => {
+		if (followingOutbox) return;
+		followingOutbox = true;
+		try {
+			followOutboxRound();
+		} finally {
+			followingOutbox = false;
+		}
+	};
+	const startOutboxPoller = (): void => {
+		if (outboxPoller) return;
+		outboxPoller = timers.setInterval(followOutbox, PEER_REPLY_POLL_MS);
+		outboxPoller.unref?.();
 	};
 	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
 	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
@@ -964,6 +1352,12 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	};
 	const observeRequestLifecycle: SupervisorRequestLifecycleObserver = (request, lifecycle) => {
 		if (lifecycle !== "wrong-session") rememberResolvedRequest(request);
+		if (request.sender === undefined) return;
+		// A peer's question gone by its sender's cancellation or by expiry turns a later reply away with the reason.
+		if (lifecycle === "expired") rememberPeerEnd(request.id, "expired");
+		if (lifecycle !== "missing" && lifecycle !== "resolved") return;
+		const end = peerReplyEnd(readPeerReply(replyPath(request.channelDir, request.id), request.id));
+		if (end !== "answered") rememberPeerEnd(request.id, end);
 	};
 	const getSupervisorRequestState = (event: ControlEvent): SupervisorRequestState => {
 		if (event.currentTool === "intercom" || event.index === undefined) return "unknown";
@@ -1009,7 +1403,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	};
 
 	const registerParentTools = (): void => {
-		if (!hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) pi.registerTool(buildParentSupervisorTool(pi, pending, state, observeRequestLifecycle, () => poll(), runState));
+		if (!hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) pi.registerTool(buildParentSupervisorTool(pi, pending, state, observeRequestLifecycle, () => poll(), runState, endedPeerRequests));
 	};
 
 	const cleanupStaleChannelsIfDue = (): void => {
@@ -1024,17 +1418,45 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		}
 	};
 
+	/** Markers of questions their senders cancelled or let expire in this session's channel: the question goes, a later reply is turned away. */
+	const sweepPeerEndMarkers = (): void => {
+		const ownerId = state.supervisorOwnerSessionId;
+		if (!ownerId || deps.getChannelDirs) return;
+		const channelDir = resolvePeerChannelDir(ownerId);
+		for (const entry of readDirectoryEntries(path.join(channelDir, REPLIES_DIR)) ?? []) {
+			if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+			const file = path.join(channelDir, REPLIES_DIR, entry.name);
+			const requestId = entry.name.slice(0, -".json".length);
+			const marker = readPeerReply(file, requestId);
+			if (!marker || (!marker.cancelled && !marker.expired)) continue;
+			const request = pending.get(requestId);
+			if (request) {
+				pending.delete(requestId);
+				observeRequestLifecycle(request, "resolved");
+			}
+			rememberPeerEnd(requestId, peerReplyEnd(marker));
+			// The marker stays while the request does, so that a runtime of this session to come still turns it away.
+			if (removeFileReported(requestPath(channelDir, requestId))) removeRequestFile(file);
+		}
+	};
+
 	const poll = (): void => {
 		cleanupStaleChannelsIfDue();
 		// Only display notifications require a live UI context, not request registration.
 		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
+		sweepPeerEndMarkers();
 		const now = Date.now();
 		const channels = deps.getChannelDirs?.();
 		const taken: PendingSupervisorRequest[] = [];
 		for (const { channelDir, file } of listRequestFiles(channels?.dirs)) {
-			if (seenFiles.has(file)) continue;
+			if (seenFiles.has(file)) {
+				// A delivered message or note whose file could not go yet: it would come again after a restart.
+				if (path.basename(file).startsWith(TAKING_PREFIX)) removeRequestFile(file);
+				continue;
+			}
 			const request = parseRequestFile(file, channelDir);
-			if (request && requestMatchesOwner(request, state)) taken.push(request);
+			// A question its sender ended stays out, also while its file could not go.
+			if (request && requestMatchesOwner(request, state) && !endedPeerRequests.has(request.id)) taken.push(request);
 		}
 		// One poll may take several requests of a peer's code, which counts on the order it sent them in.
 		const sentAt = (request: PendingSupervisorRequest) => (Number.isFinite(request.createdAt) ? request.createdAt : 0);
@@ -1052,6 +1474,11 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			if (request.sender !== undefined) {
 				const verified = verifyPeerSender(request.sender);
 				if ("error" in verified) {
+					// A sender file that cannot be read for now leaves the request for a later poll, a taken message included.
+					if (verified.transient) {
+						seenFiles.delete(file);
+						continue;
+					}
 					refusePeerRequest(request, verified.error);
 					continue;
 				}
@@ -1060,8 +1487,21 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			if (!request.expectsReply) {
 				// Progress is already visible through child activity; do not inject a
 				// parent message or trigger a parent model turn. A peer's goes to the code only.
-				if (request.peer && request.peerDelivery) deliverPeerMessage(request, request.peer, request.peerDelivery);
-				else if (request.peer) emitPeerRequest(request, request.peer);
+				if (request.peer && request.peerDelivery) {
+					const take = takePeerRequestFile(file);
+					if ("retry" in take) seenFiles.delete(file);
+					if (!("file" in take)) continue;
+					seenFiles.add(take.file);
+					try {
+						deliverPeerMessage(request, request.peer, request.peerDelivery);
+					} catch (error) {
+						// A listener that throws had its delivery: the poll goes on with the other requests.
+						console.error(`A listener failed on the peer ${request.peerDelivery.kind} ${request.id}:`, error);
+					}
+					removeRequestFile(take.file);
+					continue;
+				}
+				if (request.peer) emitPeerRequest(request, request.peer);
 				removeRequestFile(request.requestFile);
 				continue;
 			}
@@ -1184,13 +1624,32 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		registerTools: registerParentTools,
 		askPeer: (input) => {
 			const requestId = sendPeerRequest(input);
-			if (!("ask" in input)) return requestId;
-			outgoingAsks.set(requestId, { to: input.to, reason: input.ask.reason, replyFile: replyPath(resolvePeerChannelDir(input.to), requestId) });
-			if (!askPoller) {
-				askPoller = timers.setInterval(deliverPeerReplies, PEER_REPLY_POLL_MS);
-				askPoller.unref?.();
-			}
+			if (input.senderId) startOutboxPoller();
 			return requestId;
+		},
+		peerPending: (senderId) => {
+			if (senderId === state.supervisorOwnerSessionId) followOutbox();
+			const entries = listPeerOutbox(senderId);
+			// Requests another runtime of this session queued are followed from now on, an entry not readable for now included.
+			if (senderId === state.supervisorOwnerSessionId && !peerOutboxEmpty(senderId)) startOutboxPoller();
+			return entries;
+		},
+		// No settling first: a reply already there must make the cancellation fail, not vanish into the event.
+		cancelPeer: (senderId, requestId) => {
+			// A request this runtime cancelled is unknown from then on, also while its outbox entry outlives the cancellation.
+			if (senderId === state.supervisorOwnerSessionId && cancelledPeerRequests.has(requestId)) return "not-found";
+			const result = cancelPeerRequest(senderId, requestId);
+			if (senderId !== state.supervisorOwnerSessionId) return result;
+			// A request this runtime saw end is no longer in the outbox, yet it is not unknown.
+			if (result === "not-found") return settledPeerRequests.get(requestId) ?? result;
+			if (result === "cancelled") {
+				settledPeerRequests.delete(requestId);
+				// Its outbox entry may have outlived the cancellation: it then goes without an event.
+				cancelledPeerRequests.add(requestId);
+			} else rememberSettled(requestId, result);
+			// A reply or expiry that won comes as the event, also for a request another runtime of this session sent.
+			if (!peerOutboxEmpty(senderId)) startOutboxPoller();
+			return result;
 		},
 		peerCardShown: (message) => {
 			if (message.role !== "custom" || message.customType !== PEER_REQUEST_MESSAGE_TYPE) return;
@@ -1258,6 +1717,9 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			started = true;
 			registerParentTools();
 			poll();
+			// Requests of this session's code that outlived its last runtime are followed again.
+			const ownerId = state.supervisorOwnerSessionId;
+			if (ownerId && !fileGone(peerOutboxDir(ownerId)) && !peerOutboxEmpty(ownerId)) startOutboxPoller();
 			if (deps.getChannelDirs) return; // Child polling starts only after a descendant launch.
 			try {
 				fs.mkdirSync(SUPERVISOR_CHANNEL_ROOT, { recursive: true });
@@ -1296,9 +1758,11 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			safetyPoller = undefined;
 			if (deferredWatcherRefresh) timers.clearImmediate(deferredWatcherRefresh);
 			deferredWatcherRefresh = undefined;
-			if (askPoller) timers.clearInterval(askPoller);
-			askPoller = undefined;
-			outgoingAsks.clear();
+			if (outboxPoller) timers.clearInterval(outboxPoller);
+			outboxPoller = undefined;
+			emittedPeerReplies.clear();
+			settledPeerRequests.clear();
+			endedPeerRequests.clear();
 			peerCardsInQueue.clear();
 			pending.clear();
 			requestCorrelations.clear();

@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { consumeStopRequestPayload, stopRequestPath, stopRequestsDir } from "../../src/runs/background/control-channel.ts";
-import { resolvePeerChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
+import { cancelPeerRequest, listPeerOutbox, resolvePeerChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
 import {
 	SUBAGENT_RPC_PROTOCOL_VERSION,
 	SUBAGENT_RPC_READY_EVENT,
@@ -145,8 +145,10 @@ describe("subagent extension RPC bridge", () => {
 			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
 			{ version: 1 },
 		);
-		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown; peerAsks?: unknown }; events?: { peerMessage?: string; peerReply?: string } } }).data;
+		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown; peerAsks?: unknown; peerLifecycle?: unknown }; events?: { peerMessage?: string; peerReply?: string } } }).data;
 		assert.ok(peerPing.methods?.includes("peerMessage") && peerPing.methods.includes("peerNote") && peerPing.methods.includes("peerAsk"));
+		assert.ok(peerPing.methods?.includes("peerPending") && peerPing.methods.includes("peerCancel"));
+		assert.deepEqual(peerPing.capabilities?.peerLifecycle, { version: 1 });
 		assert.deepEqual(peerPing.capabilities?.peerMessages, { version: 1 });
 		assert.deepEqual(peerPing.capabilities?.peerAsks, { version: 1 });
 		assert.equal(peerPing.events?.peerMessage, "subagent:peer-message");
@@ -174,6 +176,7 @@ describe("subagent extension RPC bridge", () => {
 				[messageFile.reason, messageFile.expectsReply, messageFile.orchestratorSessionId, messageFile.sender, messageFile.message, messageFile.peerDelivery],
 				["progress_update", false, to, { sessionFile: path.join(dir, "sender.jsonl") }, "hello", { kind: "message", data: { n: 1 } }],
 			);
+			assert.equal(messageFile.expiresAt, (messageFile.createdAt as number) + 7 * 24 * 60 * 60 * 1000, "a week by default");
 			const note = await request(events, "peer-note-1", "peerNote", { to, text: "done" });
 			assert.equal(note.success, true);
 			const noteFile = readPeerRequest(to, (note as { data: { requestId: string } }).data.requestId);
@@ -185,6 +188,8 @@ describe("subagent extension RPC bridge", () => {
 			bridge.dispose();
 			fs.rmSync(dir, { recursive: true, force: true });
 			fs.rmSync(resolvePeerChannelDir(to), { recursive: true, force: true });
+			// The outbox of the sending session.
+			fs.rmSync(resolvePeerChannelDir("sender-1"), { recursive: true, force: true });
 		}
 	});
 
@@ -212,6 +217,10 @@ describe("subagent extension RPC bridge", () => {
 			["peerNote", { to: "peer-x", text: "done", level: "debug" }, "invalid_params"],
 			["peerNote", { to: "peer-x", text: "done", level: null }, "invalid_params"],
 			["peerNote", { to: "peer-x", text: "done", details: 5 }, "invalid_params"],
+			["peerMessage", { to: "peer-x", message: "hello", ttlMs: 59_999 }, "invalid_params"],
+			["peerNote", { to: "peer-x", text: "done", ttlMs: 30 * 24 * 60 * 60 * 1000 + 1 }, "invalid_params"],
+			["peerMessage", { to: "peer-x", message: "hello", ttlMs: 60_000.5 }, "invalid_params"],
+			["peerMessage", { to: "peer-x", message: "hello", ttlMs: "60000" }, "invalid_params"],
 		];
 		try {
 			for (const [index, [method, params, code]] of cases.entries()) {
@@ -228,6 +237,46 @@ describe("subagent extension RPC bridge", () => {
 			bridge.dispose();
 			fs.rmSync(dir, { recursive: true, force: true });
 			fs.rmSync(resolvePeerChannelDir("peer-x"), { recursive: true, force: true });
+		}
+	});
+
+	it("lists and cancels the pending peer requests of the calling session with peerPending and peerCancel", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "peer-rpc-"));
+		const to = `peer-${path.basename(dir)}`;
+		const { ctx: senderCtx } = peerSenderContext(dir);
+		const events = new FakeEvents();
+		const bridge = registerSubagentRpcBridge({
+			events,
+			getContext: () => senderCtx,
+			execute: async () => assert.fail("peer requests should not call executor"),
+			peerPending: (senderId) => listPeerOutbox(senderId),
+			peerCancel: (senderId, requestId) => cancelPeerRequest(senderId, requestId),
+		});
+		try {
+			const sent = await request(events, "peer-pending-1", "peerMessage", { to, message: "hello", ttlMs: 60_000 });
+			assert.equal(sent.success, true);
+			const requestId = (sent as { data: { requestId: string } }).data.requestId;
+			const requestFile = readPeerRequest(to, requestId);
+			assert.equal(requestFile.expiresAt, (requestFile.createdAt as number) + 60_000);
+
+			const listed = await request(events, "peer-pending-2", "peerPending");
+			const requests = (listed as { data: { requests: Array<Record<string, unknown>> } }).data.requests;
+			assert.deepEqual(requests.map((entry) => [entry.requestId, entry.to, entry.kind, entry.expiresAt]), [[requestId, to, "message", requestFile.expiresAt]]);
+
+			const cancelled = await request(events, "peer-cancel-1", "peerCancel", { requestId });
+			assert.deepEqual((cancelled as { data: unknown }).data, { requestId, cancelled: true });
+			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(to), "requests", `${requestId}.json`)), false);
+			const again = await request(events, "peer-cancel-2", "peerCancel", { requestId });
+			assert.equal((again as { error: { code: string } }).error.code, "not_found");
+			const empty = await request(events, "peer-pending-3", "peerPending");
+			assert.deepEqual((empty as { data: { requests: unknown[] } }).data.requests, []);
+			const invalid = await request(events, "peer-cancel-3", "peerCancel", { requestId: ` ${requestId}` });
+			assert.equal((invalid as { error: { code: string } }).error.code, "invalid_params");
+		} finally {
+			bridge.dispose();
+			fs.rmSync(dir, { recursive: true, force: true });
+			fs.rmSync(resolvePeerChannelDir(to), { recursive: true, force: true });
+			fs.rmSync(resolvePeerChannelDir("sender-1"), { recursive: true, force: true });
 		}
 	});
 

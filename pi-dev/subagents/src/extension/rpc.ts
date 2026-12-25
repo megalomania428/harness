@@ -28,7 +28,15 @@ import { sanitizeDisplayText, truncateDisplayText } from "../shared/display-text
 import { readStatus } from "../shared/utils.ts";
 import { SubagentParams } from "./schemas.ts";
 import { PEER_OPENER_TYPE } from "../web/peer-open.ts";
-import { sendPeerRequest, type PeerRequestInput } from "../intercom/native-supervisor-channel.ts";
+import {
+	MAX_PEER_REQUEST_TTL_MS,
+	MIN_PEER_REQUEST_TTL_MS,
+	sendPeerRequest,
+	type PeerCancelResult,
+	type PeerOutboxEntry,
+	type PeerRequestInput,
+	type PeerSendInput,
+} from "../intercom/native-supervisor-channel.ts";
 import { ensureSessionFileWritten } from "../intercom/peer-sender.ts";
 import { isPeerNoteLevel } from "../intercom/supervisor-ui.ts";
 import { normalizePublicSubagentExecution } from "./public-execution.ts";
@@ -40,7 +48,7 @@ export const SUBAGENT_RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
 export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
 
-export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener", "peerMessage", "peerNote", "peerAsk"] as const;
+export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener", "peerMessage", "peerNote", "peerAsk", "peerPending", "peerCancel"] as const;
 export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
 
 export interface SubagentRpcRequestEnvelope {
@@ -335,8 +343,15 @@ interface RegisterSubagentRpcBridgeOptions {
 	state?: SubagentState;
 	/** Answers a pending supervisor request (RPC `reply`); throws when there is no such request. */
 	supervisorReply?: (input: SupervisorReplyInput) => { replyTo: string; runId: string; agent: string };
-	/** Queues a question of this session's code for a peer's model and watches for its reply (RPC `peerAsk`). */
-	peerAsk?: (input: PeerRequestInput & { senderFile: string }) => string;
+	/**
+	 * Queues a request of this session's code for a peer and follows it in the outbox (RPC `peerMessage`, `peerNote`
+	 * and `peerAsk`); without it messages and notes are queued unfollowed and `peerAsk` is unavailable.
+	 */
+	peerAsk?: (input: PeerSendInput) => string;
+	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`). */
+	peerPending?: (senderId: string) => PeerOutboxEntry[];
+	/** Cancels a pending request of the session `senderId` (RPC `peerCancel`). */
+	peerCancel?: (senderId: string, requestId: string) => PeerCancelResult;
 }
 
 class SubagentRpcError extends Error {
@@ -486,6 +501,7 @@ function pingData(ctx: ExtensionContext | null) {
 			peerRequests: { version: 1 },
 			peerMessages: { version: 1 },
 			peerAsks: { version: 1 },
+			peerLifecycle: { version: 1 },
 		},
 		events: {
 			ready: SUBAGENT_RPC_READY_EVENT,
@@ -662,7 +678,7 @@ function peerMessageParams(params: unknown): PeerRequestInput {
 		throw new SubagentRpcError("invalid_params", "RPC peerMessage data must be serializable as JSON.");
 	}
 	const data = input.data !== undefined ? { data: input.data } : {};
-	return { to, message: input.message, delivery: { kind: "message", ...data } };
+	return { to, message: input.message, ...peerTtl(input, "peerMessage"), delivery: { kind: "message", ...data } };
 }
 
 function peerNoteParams(params: unknown): PeerRequestInput {
@@ -679,7 +695,7 @@ function peerNoteParams(params: unknown): PeerRequestInput {
 		throw new SubagentRpcError("invalid_params", "RPC peerNote details must be a string.");
 	}
 	const details = typeof input.details === "string" && input.details ? { details: input.details } : {};
-	return { to, message: input.text, delivery: { kind: "note", level, ...details } };
+	return { to, message: input.text, ...peerTtl(input, "peerNote"), delivery: { kind: "note", level, ...details } };
 }
 
 function peerAskParams(params: unknown): PeerRequestInput {
@@ -701,7 +717,7 @@ function peerAskParams(params: unknown): PeerRequestInput {
 		throw new SubagentRpcError("invalid_params", "RPC peerAsk interview must be an object serializable as JSON.");
 	}
 	const interview = input.interview !== undefined ? { interview: input.interview } : {};
-	return { to, message, ask: { reason, ...interview } };
+	return { to, message, ...peerTtl(input, "peerAsk"), ask: { reason, ...interview } };
 }
 
 /**
@@ -712,7 +728,7 @@ function queuePeerRequest(
 	ctx: ExtensionContext,
 	method: SubagentRpcMethod,
 	input: PeerRequestInput,
-	send: (request: PeerRequestInput & { senderFile: string }) => string = sendPeerRequest,
+	send: (request: PeerSendInput) => string = sendPeerRequest,
 ): { requestId: string } {
 	const sessionFile = ctx.sessionManager.getSessionFile();
 	if (!sessionFile) {
@@ -729,11 +745,43 @@ function queuePeerRequest(
 		throw new SubagentRpcError("execution_failed", `The session file of this session could not be written out: ${sessionFile}`);
 	}
 	try {
-		return { requestId: send({ ...input, senderFile: sessionFile }) };
+		return { requestId: send({ ...input, senderFile: sessionFile, senderId: ctx.sessionManager.getSessionId() || undefined }) };
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new SubagentRpcError(/^Peer request is too large/.test(message) ? "invalid_params" : "execution_failed", message);
 	}
+}
+
+/** How long a peer request lives (`ttlMs`); the default of the channel applies without it. */
+function peerTtl(input: Record<string, unknown>, method: SubagentRpcMethod): { ttlMs?: number } {
+	if (input.ttlMs === undefined) return {};
+	const ttlMs = input.ttlMs;
+	if (typeof ttlMs !== "number" || !Number.isInteger(ttlMs) || ttlMs < MIN_PEER_REQUEST_TTL_MS || ttlMs > MAX_PEER_REQUEST_TTL_MS) {
+		throw new SubagentRpcError("invalid_params", `RPC ${method} ttlMs must be an integer from ${MIN_PEER_REQUEST_TTL_MS} to ${MAX_PEER_REQUEST_TTL_MS}.`);
+	}
+	return { ttlMs };
+}
+
+function peerSenderId(ctx: ExtensionContext, method: SubagentRpcMethod): string {
+	const sessionId = ctx.sessionManager.getSessionId();
+	if (!sessionId) throw new SubagentRpcError("no_active_session", `RPC ${method} needs a session with an id; this one has none.`);
+	return sessionId;
+}
+
+/** Cancel a pending request of this session's code; a reply that came first, a message already taken or the expiry wins. */
+function cancelPeer(ctx: ExtensionContext, params: unknown, options: RegisterSubagentRpcBridgeOptions): { requestId: string; cancelled: true } {
+	const input = assertRecordParams(params, "peerCancel");
+	const requestId = input.requestId;
+	if (typeof requestId !== "string" || !requestId.trim() || requestId !== requestId.trim()) {
+		throw new SubagentRpcError("invalid_params", "RPC peerCancel requires a requestId without edge spaces.");
+	}
+	if (!options.peerCancel) throw new SubagentRpcError("unsupported_method", "RPC peerCancel is not available in this runtime.");
+	const result = options.peerCancel(peerSenderId(ctx, "peerCancel"), requestId);
+	if (result === "not-found") throw new SubagentRpcError("not_found", `No pending peer request ${requestId} of this session.`);
+	if (result === "answered") throw new SubagentRpcError("invalid_state", `Peer request ${requestId} already has a reply; it comes as events.peerReply.`);
+	if (result === "taken") throw new SubagentRpcError("invalid_state", `Peer request ${requestId} was already taken by its receiver.`);
+	if (result === "expired") throw new SubagentRpcError("invalid_state", `Peer request ${requestId} already expired.`);
+	return { requestId, cancelled: true };
 }
 
 function replyToSupervisor(params: unknown, options: RegisterSubagentRpcBridgeOptions): { replyTo: string; runId: string; agent: string } {
@@ -971,8 +1019,14 @@ async function handleRequest(
 		return { text: opened.text, ...peer };
 	}
 	if (request.method === "peerOpener") return peerOpenerData(ctx);
-	if (request.method === "peerMessage") return queuePeerRequest(ctx, request.method, peerMessageParams(request.params));
-	if (request.method === "peerNote") return queuePeerRequest(ctx, request.method, peerNoteParams(request.params));
+	if (request.method === "peerMessage") return queuePeerRequest(ctx, request.method, peerMessageParams(request.params), options.peerAsk);
+	if (request.method === "peerNote") return queuePeerRequest(ctx, request.method, peerNoteParams(request.params), options.peerAsk);
+	if (request.method === "peerPending") {
+		assertRecordParams(request.params, request.method);
+		if (!options.peerPending) throw new SubagentRpcError("unsupported_method", "RPC peerPending is not available in this runtime.");
+		return { requests: options.peerPending(peerSenderId(ctx, request.method)) };
+	}
+	if (request.method === "peerCancel") return cancelPeer(ctx, request.params, options);
 	if (request.method === "peerAsk") {
 		const input = peerAskParams(request.params);
 		if (!options.peerAsk) throw new SubagentRpcError("unsupported_method", "RPC peerAsk is not available in this runtime.");

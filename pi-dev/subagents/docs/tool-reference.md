@@ -508,11 +508,11 @@ A session takes a request of another session of the same user through the superv
 - Only the session whose id is `orchestratorSessionId` takes it; others leave the file alone.
 - The receiver reads the sender from session file headers only: id and cwd from the header of `sender.sessionFile`, then the `parentSession` chain up to a session without a parent, nearest first. Whatever else the request says of its sender, run or child is neither read nor shown.
 - A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle` or `limit`); the request is still taken.
-- A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
+- A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`. A sender file that cannot be opened or read for now (`EIO`, `EMFILE`, `ENFILE`, `EAGAIN`, `EBUSY`, `EINTR`) leaves the request for a later poll instead.
 - A taken request waiting for a reply is a visible card with a model turn that names the sender, its file, cwd and parent sessions; `subagent_supervisor({ action: "reply", replyTo })` answers it into `replies/` of the same channel, and `to` also takes the sender's session id. A progress update gets no card.
   - A busy receiver gets the card once the work under way ends: it is queued as a follow-up and steers nothing.
     - Stop of that work drops the queued card in Pi; once the session settles, the card goes into the history without a turn, and the model sees it with the next prompt.
-  - A request without `expiresAt` waits for its reply however long the receiver stays busy.
+  - A request waits for its reply until its `expiresAt`; one written without `expiresAt` by other code than RPC waits however long the receiver stays busy. A receiver drops an expired peer request of any kind.
 - Every taken request but the [code messages and notes](#peer-code-messages) is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`).
   - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when the request waits for a reply and has one, and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
 - Sessions that watch the whole channel root take peer requests: not child-safe fanout, and on macOS only while the channel polls, so an idle session there may not take a request until its channel polls again.
@@ -524,8 +524,8 @@ The code of a session writes to a peer without a turn of either model through RP
 
 - Both queue a [peer request](#peer-requests) in the channel of the session id `to` and answer `{ requestId }` once its file is written, without waiting for the receiver.
   - The request is a progress update without a reply, with `sender.sessionFile` of the calling session and `peerDelivery` naming the kind.
-  - Any non-empty `to` without edge spaces is taken, the caller's own too; a closed session takes the request when it opens again.
-  - A session closed before Pi wrote its file never opens again, so a request to it stays queued.
+  - Any non-empty `to` without edge spaces is taken, the caller's own too; a closed session takes the request when it opens again, until the request [expires](#pending-peer-requests).
+  - A session closed before Pi wrote its file never opens again, so a request to it waits until it expires.
   - A queued request is lost if the sender's file is gone when it is taken, as after archiving or deleting that session, or if the temp root of the channels is cleaned.
 - The calling session's file is written out first when Pi has not written it yet, as the receiver reads the sender from its header; if that fails, the call gets `execution_failed`.
   - A session without a session file, as with `--no-session`, gets `no_active_session`; a request over 64 KiB, as for a child, gets `invalid_params`.
@@ -547,14 +547,30 @@ The code of a session asks the model of a peer through RPC `peerAsk` (`ping` `ca
 
 - `peerAsk` takes `to`, `reason` – `need_decision` or `interview_request` – a `message`, which only an interview may leave out, and an optional JSON object `interview`.
 - It queues a [peer request](#peer-requests) waiting for a reply and answers `{ requestId }` once the file is written, with the checks of `to`, of the caller's session file and of 64 KiB of [code messages](#peer-code-messages).
-- The request has no `expiresAt`: a busy peer takes it once the work under way ends, a closed one when it opens again.
+- A busy peer takes the request once the work under way ends, a closed one when it opens again, until it [expires](#pending-peer-requests).
 - The asking runtime checks for the reply every 250 ms, emits `subagent:peer-reply` (`ping` `events.peerReply`) once and removes the reply file.
   - The event has `requestId`, `to`, `reason`, `status`, `message` and, for an interview that was not refused, `structuredReply` or `structuredReplyParseError` parsed as for `contact_supervisor`.
-  - `status` is `refused` when the peer could not verify the sender and answered `Request refused: …`, otherwise `replied`.
-- Only the runtime that asked watches for the reply: a reply that comes after it reloaded or closed stays in the channel without an event.
+  - `status` is `refused` when the peer could not verify the sender and answered `Request refused: …`, `expired` when the question expired before a reply, otherwise `replied`.
+- The asking session keeps the question in its outbox: a reply that comes while it is closed or reloading comes as the event once it runs again.
 - On macOS an idle peer takes the question only while its channel is polled, as any [peer request](#peer-requests).
 - While a question waits for its reply, the end-of-turn drain of a peer without UI (print mode) does not wait for its background work, as with any pending request.
 - A PI WEB hosted child has no `subagent_supervisor` tool and child-safe fanout takes no peer requests, so a question to either never gets a reply.
+
+## Pending peer requests
+
+Requests that RPC `peerMessage`, `peerNote` and `peerAsk` queue stay on disk until they are delivered, answered, cancelled or expired (`ping` `capabilities.peerLifecycle`); a restart of either session loses none of them. A receiver takes a message or note by renaming its file to `.taking-<id>.json` before delivering it; one that dies in between, or could not remove the file before it closed, delivers it again when it runs again, even past its expiry if within the 31 days below. A listener that throws on a message or note had its delivery.
+
+- Each request expires `ttlMs` after it was sent, a week by default; `ttlMs` is an integer from 60000 (a minute) to 2592000000 (30 days), otherwise `invalid_params`. The request file carries the time as `expiresAt`.
+- The sending session keeps each request in `outbox/` of its own channel `peer-<sender session id>` and follows it every 250 ms while any waits, after a reload or reopening too.
+  - A message or note is done once its receiver took it; an expired one is removed unread, without an event.
+  - A question is done once its reply comes as `subagent:peer-reply`; at its expiry the event comes with `status: "expired"`, unless a reply came first. A question whose request is gone without a reply, as when its sender died while sending it, expires at once.
+  - The event comes once; only a session that dies right as it emits the event gets it again when it runs again.
+- RPC `peerPending` answers `{ requests }`, the pending requests of the calling session, oldest first, each with `requestId`, `to`, `kind` (`message`, `note` or `ask`), `reason` of a question, `createdAt` and `expiresAt`.
+- RPC `peerCancel` (`requestId`) cancels a pending request of the calling session and answers `{ requestId, cancelled: true }`.
+  - An unknown request, or one of another session, gets `not_found`; one whose entry in the outbox cannot be read for now gets `execution_failed` and stays pending; a message or note its receiver already took, a question whose reply came first and a request past its `expiresAt` get `invalid_state`, and the reply or expiry of a question still comes as the event. While the sending session runs, a request that already ended this way gets `invalid_state` too; after it reopens, `not_found`.
+- A cancelled or expired question leaves the receiver's pending requests without a word; `subagent_supervisor` `reply` to it fails with `No pending supervisor request found for replyTo '<id>': its sender cancelled it…` or `…: it expired…`, and nothing reaches the sender. The receiving session knows the reason for its last 256 ended requests while it runs; after it reopens, the text may end after the id.
+- The first of a reply, a cancellation and an expiry wins: each creates `replies/<id>.json` only if it does not exist yet. On a file system without hard links two of them within a moment may both succeed, the later file replacing the earlier one.
+- Every session that watches the channel root removes files of `peer-*` channels older than 31 days, a request without `expiresAt` excepted. A sending session closed longer than that after a request gets no event for it when it opens again: its outbox entry and the reply are gone.
 
 ## Orca progress tabs (experimental observer)
 

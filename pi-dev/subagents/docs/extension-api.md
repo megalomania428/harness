@@ -114,7 +114,7 @@ pi.events.emit("subagents:rpc:v1:request", {
 });
 ```
 
-The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, `resume`, `peerOpen`, `peerOpener`, `peerMessage`, `peerNote`, and `peerAsk`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
+The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, `resume`, `peerOpen`, `peerOpener`, `peerMessage`, `peerNote`, `peerAsk`, `peerPending`, and `peerCancel`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
 
 Method notes:
 
@@ -126,6 +126,7 @@ Method notes:
 - `peerOpen` (`message`, optional `cwd`) opens an independent top-level PI WEB session through the `peer.open` action and answers `text`, `sessionId`, `sessionFile`, and `cwd`; `peerOpener` answers `{ sessionId, sessionFile }` of the session that opened this one, or `null`. See [PI WEB peer sessions](tool-reference.md#pi-web-peer-sessions).
 - `peerMessage` and `peerNote` queue a request of the code for the peer session `to` and answer `{ requestId }`. See [Peer code messages](tool-reference.md#peer-code-messages).
 - `peerAsk` (`to`, `reason`, `message`, optional `interview`) queues a question for the model of the peer session `to` and answers `{ requestId }`; the reply comes as `events.peerReply`. See [Peer questions](tool-reference.md#peer-questions).
+- `peerMessage`, `peerNote` and `peerAsk` take an optional `ttlMs`, an integer from 60000 (a minute) to 2592000000 (30 days), a week by default. `peerPending` answers `{ requests }`, the pending requests of the calling session, and `peerCancel` (`requestId`) cancels one. See [Pending peer requests](tool-reference.md#pending-peer-requests).
 - `status` keeps targeted and rich requests on the executor-backed path. A request with no `id`, `runId`, `dir`, `index`, `view`, or `lines` may use the restored in-memory projections and a short summary; when the live state is missing, stale, session-mismatched, or not restored, it falls back to normal executor status. Status `view`, `lines`, and `index` are forwarded for targeted transcript/fleet requests. Successful replies retain `text`, `details`, `fleet`, and `asyncSnapshot`; the short summary intentionally omits canonical filesystem details, wait subscriptions, and budget annotations.
 
 Capability advertisements on `ping`:
@@ -143,6 +144,7 @@ Capability advertisements on `ping`:
 - `peerRequests: { version: 1 }` — the receiver takes peer requests with a sender verified from session file headers and emits them as `events.peerRequest`. See [Peer requests](tool-reference.md#peer-requests).
 - `peerMessages: { version: 1 }` — RPC `peerMessage` and `peerNote`; the receiver emits both as `events.peerMessage`.
 - `peerAsks: { version: 1 }` — RPC `peerAsk`; the asking runtime emits the reply as `events.peerReply`.
+- `peerLifecycle: { version: 1 }` — RPC `peerPending` and `peerCancel`, `ttlMs` of peer requests and `status: "expired"` of `events.peerReply`.
 
 Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
 
