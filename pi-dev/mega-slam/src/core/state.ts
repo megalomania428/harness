@@ -24,6 +24,13 @@ export interface WorktreeInfo {
   branch: string
   head: string
 }
+// The pi-web session that opened the regulation session; the outcome of the run goes
+// to it. reported: the request id of the queued outcome.
+export interface Coordinator {
+  sessionId: string
+  sessionFile: string
+  reported?: string
+}
 // A request the agent has not answered yet; it survives a restart of the regulation.
 export interface PendingRequest {
   // Written before the RPC call, so a restart can tell a request that may have reached
@@ -166,6 +173,7 @@ export interface RunState extends RunIdentity {
   results: Record<string, unknown>
   setup?: SetupConfig
   worktree?: WorktreeInfo
+  coordinator?: Coordinator
   paused?: { since: string, reason: string }
   // The open idle episodes of the watch by agent key.
   // pausedAt: when the watch last saw a pause, so a run its interrupt missed is not

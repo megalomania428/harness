@@ -5,6 +5,7 @@ import { basename, join, resolve } from 'node:path'
 import type {
   ExtensionAPI, ExtensionCommandContext, ExtensionContext
 } from '@earendil-works/pi-coding-agent'
+import { coordinatorText, readOpener, reportOutcome } from './coordinator/index.ts'
 import { registerAgents, type Registration } from './core/agents.ts'
 import { registerAskTool } from './core/ask-tool.ts'
 import { writeFileAtomic } from './core/fs.ts'
@@ -25,7 +26,9 @@ import { idleWatch } from './watch/index.ts'
 export const RUN_ENTRY = 'mega-slam.run'
 const AMEND_ANSWER = 'Новый ответ на вопрос'
 const AMEND_TASK = 'Новая редакция задания'
-const SUBCOMMANDS = ['status', 'pause', 'continue', 'answer', 'note', 'amend']
+const SUBCOMMANDS = [
+  'status', 'pause', 'continue', 'answer', 'note', 'amend', 'coordinator'
+]
 export type Command = { kind: 'start', task: string } | { kind: 'sub', word: string }
 // A session without a run takes the whole argument as a task, unless it is only the
 // name of a subcommand: a task may well begin with "continue".
@@ -153,6 +156,10 @@ export default function megaSlam (pi: ExtensionAPI): void {
   let bound = false
   let registrations: Registration[] = []
   let session: ExtensionContext | undefined
+  // pi-web gives its ask_user before session_start. The tool of the package may stay
+  // registered for a later session of the process, so it never counts as pi-web.
+  let web = false
+  let ownAsk = false
   const deps: ControllerDeps = {
     rpc,
     stages: STAGES,
@@ -160,7 +167,8 @@ export default function megaSlam (pi: ExtensionAPI): void {
     catalog: () => session?.modelRegistry,
     toolNames: () => pi.getAllTools().map((tool) => tool.name),
     notify: (text) => { tell(session, text) },
-    watchers: [idleWatch(), escalationWatch()]
+    watchers: [idleWatch(), escalationWatch()],
+    finished: reportOutcome
   }
   const attach = async (state: RunState, reason: string): Promise<RunController> => {
     registrations = registerAgents(pi.events)
@@ -187,10 +195,12 @@ export default function megaSlam (pi: ExtensionAPI): void {
     const ping = await rpc.ping()
     const caps = isRecord(ping.capabilities) ? ping.capabilities : {}
     if (caps.callerOwnedRuns !== true || caps.supervisorReply !== true ||
-      !isRecord(caps.statusActivity) || !isRecord(caps.statusTurns)) {
-      throw new Error('нужен pi-subagents 0.69.0-p007: callerOwnedRuns, ' +
-        'supervisorReply, statusActivity и statusTurns')
+      !isRecord(caps.statusActivity) || !isRecord(caps.statusTurns) ||
+      !isRecord(caps.peerOpen) || !isRecord(caps.peerMessages)) {
+      throw new Error('нужен pi-subagents 0.69.0-p010: callerOwnedRuns, ' +
+        'supervisorReply, statusActivity, statusTurns, peerOpen и peerMessages')
     }
+    const opener = await readOpener(rpc, web)
     const mainDir = await gitText(['rev-parse', '--show-toplevel'], { cwd: ctx.cwd })
     const candidate = resolve(ctx.cwd, argument)
     const planPath = !argument.includes('\n') && /\.md$/i.test(argument) &&
@@ -215,10 +225,12 @@ export default function megaSlam (pi: ExtensionAPI): void {
       ...names,
       sessionModel: `${model.provider}/${model.id}:${pi.getThinkingLevel()}`
     })
+    if (opener.coordinator !== undefined) state.coordinator = opener.coordinator
     await saveState(state)
     await bindSession(pi, ctx.sessionManager, nullModel, runDir)
     const created = await attach(state, `начало прогона ${runRel}, модель модератора ` +
       state.sessionModel)
+    await created.ledger.event(opener.event)
     tell(ctx, `mega-slam: прогон ${runRel} начат`)
     void created.begin({})
   }
@@ -270,10 +282,11 @@ export default function megaSlam (pi: ExtensionAPI): void {
     if (word === 'answer') await active.showPrompts()
     if (word === 'note') await note(active, ctx)
     if (word === 'amend') await amend(active, ctx)
+    if (word === 'coordinator') tell(ctx, coordinatorText(active.snapshot))
   }
   pi.registerCommand('mega-slam', {
     description: 'Run regulation: /mega-slam <task or plan path> | status | pause | ' +
-      'continue | answer | note | amend',
+      'continue | answer | note | amend | coordinator',
     handler: async (args, ctx) => {
       session ??= ctx
       try {
@@ -286,8 +299,10 @@ export default function megaSlam (pi: ExtensionAPI): void {
   pi.on('session_start', async (event, ctx) => {
     session = ctx
     const hasAsk = pi.getAllTools().some((tool) => tool.name === 'ask_user')
+    web = hasAsk && !ownAsk
     if (ctx.hasUI && !hasAsk) {
       registerAskTool(pi)
+      ownAsk = true
     }
     const runDir = boundRunDir(ctx)
     bound = runDir !== undefined
