@@ -58,18 +58,22 @@ jobs:
         with:
           name: mega-slam
           path: ${{ runner.temp }}/mega-slam-out
-      # A pull request replaces the asset of the draft v999, a pushed tag again
-      # replaces the asset of its release.
+      # A pull request adds its tarball to the draft v999 named after its branch, a pushed
+      # tag again replaces the asset of its release.
       - name: publish
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ github.ref_type == 'tag' && github.ref_name || 'v999' }}
           name: >-
-            mega-slam ${{ github.ref_type == 'tag' && github.ref_name || 'draft' }}
+            mega-slam ${{ github.ref_type == 'tag' && github.ref_name ||
+            format('branch [{0}] binaries', github.head_ref) }}
+          body: >-
+            ${{ github.ref_type != 'tag' &&
+            format('branch [{0}] build from recent commit', github.head_ref) || '' }}
           draft: ${{ github.ref_type != 'tag' }}
           allowUpdates: true
           updateOnlyUnreleased: ${{ github.ref_type != 'tag' }}
-          omitBodyDuringUpdate: true
+          omitBodyDuringUpdate: ${{ github.ref_type == 'tag' }}
           generateReleaseNotes: ${{ github.ref_type == 'tag' }}
           replacesArtifacts: true
           artifacts: ${{ runner.temp }}/mega-slam-out/*.tgz

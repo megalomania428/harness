@@ -10,7 +10,8 @@ Node runs only inside the image `ghcr.io/megalomania428/node-builder:latest`. `p
 
 - `MS_IMAGE` – image, default `ghcr.io/megalomania428/node-builder:latest`;
 - `MS_CACHE_DIR` – npm cache, default `~/.cache/mega-slam`;
-- `MS_OUT_DIR` – directory of the tarball, default `out/` of the package.
+- `MS_OUT_DIR` – directory of the tarball, default `out/` of the package;
+- `GITHUB_REF_TYPE`, `GITHUB_RUN_NUMBER`, `GITHUB_RUN_ATTEMPT` – passed on for the version of the tarball.
 
 ## Checks
 
@@ -20,7 +21,7 @@ Node runs only inside the image `ghcr.io/megalomania428/node-builder:latest`. `p
 2. `npm run typecheck` – `tsc` without output files;
 3. `npm test` – `node --test` over `test/*.test.ts`;
 4. `npm run lint` – `ts-standard`;
-5. `npm pack`, renamed to `mega-slam-<version>.tgz`, the name of the release asset.
+5. `npm pack`, named as the asset of the release or the draft, see «Releases and drafts» of `README.md`.
 
 Run it before finishing any task. `package-lock.json` is committed and `npm ci` follows it.
 

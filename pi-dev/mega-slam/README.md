@@ -179,6 +179,6 @@ The package ships its TypeScript sources: Pi loads them as they are, so there is
 - `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
 - `scripts/integration.sh` – `node --test` of `test/integration/` on the Pi and `pi-subagents` of their releases with the provider stub; `npm run test:integration` alone lacks their paths;
 - `npm run lint` – `ts-standard`;
-- `npm pack` – the tarball, renamed by `scripts/check.sh` to `mega-slam-<version>.tgz`.
+- `npm pack` – the tarball, named by `scripts/check.sh` as the release or draft asset, see the root `README.md`.
 
 The library runs `git` and `flock`; the diffs of attachments come from the `diff` package.
