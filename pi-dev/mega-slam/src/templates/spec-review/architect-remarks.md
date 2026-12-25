@@ -28,5 +28,8 @@
 ## Ответ
 
 - `next` – действие одно из: `spec` с `spec_path` и `sha256` новой версии; `run` с `request_path`; `inspect` с `mode` и `inquiry_path`; `precedents` с `keywords` и `inquiry_path`; `ask` с `questions_path`; `none`, если новая версия не нужна.
+- Решение обязательно по замечаниям с пометкой «нужно решение» – `open` и `accepted`; по `done`, `rejected` и `disputed` – только при пересмотре, по закрытым – не принимается. `done` – только для `accepted`.
+- При `inspect`, `precedents`, `run` и `ask` в `decisions` – решения, готовые уже сейчас, можно ни одного; они применяются сразу, остальное – следующим ходом. Ответ, не прошедший проверку, не применяется целиком.
+- `none` – только без `accept` и `done` в ответе и без оставшихся `accepted`, иначе `spec`. Прежнюю версию спеки не переписывать.
 
 {{> common/answer}}

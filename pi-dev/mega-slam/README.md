@@ -116,7 +116,20 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - `BLOCKED` goes to the human by a form: repeat with the same reviewer, with the old plan and remarks file renamed with `-blocked` and the comment in front of the assignment; exclude the reviewer from the round, offered only while two other reviewers remain; or put it off.
 - When the core gives up on a reviewer, the round goes on without it while two others remain; otherwise the run pauses, and `/mega-slam continue` sends it the assignment again.
   - A launch the human declined and an error of pi-subagents are no failure of the reviewer: the run pauses without dropping it, and `/mega-slam continue` sends the same request again.
-- When no reviewer works or waits for a form, the stage writes the remarks that are not closed to `remarks-2-<NN>.md` and waits for the decisions of the architect.
+- When no reviewer works or waits for a form, the stage writes the remarks that are not closed, with their earlier decisions and marks, to `remarks-2-<NN>.md` and sends the architect `architect-remarks.md`.
+- The architect must decide the `open` and `accepted` remarks; others take a decision only as a review, closed ones and unknown ids none, one decision per remark, `done` only on an `accepted` one.
+  - With `inspect`, `precedents`, `run` or `ask` the decisions may be partial; `spec` and `none` need all of them.
+  - `none` is refused while the answer accepts or marks done or an `accepted` remark is left; `spec` must be the next `spec-v<NN>.md` with its SHA256, and the reviewed version must keep its SHA256.
+- An answer that fails these checks or the files they name applies nothing and goes back to the same session with its problems; after three returns in a row a form sends it back with a comment or puts it off.
+- A passed answer goes to the base of remarks and `criteria.md`; an answer `spec` or `none` waits while questions are open or events came during the turn.
+- A new version gets `spec-v<NN>-replace.diff` by the code of the entry and `spec-v<NN>-changes.diff`; then the stage waits for the next step of the cycle.
+- The files of an architect turn are `inquiry-2-<NN>.md`, `facts-2-<NN>.md`, `ask-2-<NN>.md` and `run-2-<NN>.md`.
+  - `inspect` and `precedents` go to the scouts by the handlers of stage 1; results and answers come in front of the next assignment.
+- `run` goes to every reviewer that finished the round with `reviewer-run.md`, each writing `run-2-<NN>-<model>.md`; a refused file goes back three times, then the reviewer drops out, as a failed one does.
+  - A repeat of the request writes `run-2-<NN>.<K>-<model>.md`, so a file of an earlier run never passes for a result.
+  - A run without a single result goes to the human by a form: repeat it, go on without results or put it off.
+  - The results of a run reach the architect as reports of the scouts do: the next answer passes only with `facts-2-<NN>.md` naming each of them.
+- The checks of the questions, spec, inquiry and summary files of an architect answer live in `src/stages/architect-checks.ts` for stages 1–4.
 - The assignments, the names of the files and the check of an answer in `src/stages/spec-review/assignments.ts` take the role, the template and the stage number as parameters, for the final review.
 
 ### Execution

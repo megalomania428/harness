@@ -1,13 +1,12 @@
 // cspell:ignore спеки спеку спека спеке
-import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pad2 } from '../../core/fs.ts'
 import { modelArgument } from '../../core/models.ts'
-import { checkQuestions, type QuestionsCheck } from '../../core/questions.ts'
-import { lastJsonBlock } from '../../core/schema.ts'
 import type { AgentAnswer, Stage, StageContext, StageStep } from '../../core/stage.ts'
-import { isFile, pathStats } from '../../paths.ts'
+import { pathStats } from '../../paths.ts'
+import {
+  inquiryProblems, readQuestions, specProblems, summaryProblems
+} from '../architect-checks.ts'
 import {
   RESEARCH, type ArchitectAction, type FactsSummary, type ResearchAction,
   type ResearchStep, type TurnPaths
@@ -138,41 +137,6 @@ async function requestArchitect (
     purpose: ARCHITECT
   })
   return { ...data, step: 'architect', turn, events: [] }
-}
-async function readQuestions (path: string, expected: string): Promise<QuestionsCheck> {
-  if (path !== expected) {
-    return { ok: false, problems: [`questions_path ${path}: ожидался ${expected}`] }
-  }
-  if (!await isFile(path)) return { ok: false, problems: [`нет файла вопросов ${path}`] }
-  const block = lastJsonBlock(await readFile(path, 'utf8'))
-  if (!block.ok) return { ok: false, problems: [`${path}: ${block.problem}`] }
-  const check = checkQuestions(block.value)
-  if (check.ok) return check
-  return { ok: false, problems: check.problems.map((problem) => `${path}: ${problem}`) }
-}
-async function specProblems (
-  path: string, sha256: string, expected: string
-): Promise<string[]> {
-  if (path !== expected) return [`spec_path ${path}: ожидался ${expected}`]
-  if (!await isFile(path)) return [`нет файла спеки ${path}`]
-  const actual = createHash('sha256').update(await readFile(path)).digest('hex')
-  return actual === sha256 ? [] : [`SHA256 файла ${path} – ${actual}, в ответе ${sha256}`]
-}
-async function inquiryProblems (path: string, expected: string): Promise<string[]> {
-  if (path !== expected) return [`inquiry_path ${path}: ожидался ${expected}`]
-  if (!await isFile(path)) return [`нет файла вопросов инспекции ${path}`]
-  const text = await readFile(path, 'utf8')
-  return text.trim() === '' ? [`файл вопросов инспекции ${path} пуст`] : []
-}
-// The summary names every report by its file name, so no report drops out unseen.
-async function summaryProblems (summary: FactsSummary | undefined): Promise<string[]> {
-  if (summary === undefined) return []
-  if (!await isFile(summary.path)) return [`нет сводки фактов ${summary.path}`]
-  const text = await readFile(summary.path, 'utf8')
-  const missing = summary.reports.map((report) => basename(report))
-    .filter((name) => !text.includes(name))
-  if (missing.length === 0) return []
-  return [`сводка ${summary.path} не ссылается на отчёты ${missing.join(', ')}`]
 }
 // Why a valid spec may not end the stage yet.
 function holds (data: InspectionData): string[] {

@@ -1,20 +1,24 @@
 // cspell:ignore спека спеки ревью ревьюер ревьюера ревьюеру ревьюеров ревьюеры
 // cspell:ignore ревьюером скилла
-import { createHash, randomUUID } from 'node:crypto'
-import { readFile, rename, rm } from 'node:fs/promises'
-import { basename, join } from 'node:path'
-import { pad2, writeFileAtomic } from '../../core/fs.ts'
+import { rename } from 'node:fs/promises'
+import { basename } from 'node:path'
+import { pad2 } from '../../core/fs.ts'
 import type {
   AgentAnswer, AgentFailure, FormContext, Stage, StageContext, StageStep
 } from '../../core/stage.ts'
-import { isDirectory, isFile, pathExists } from '../../paths.ts'
-import { writeReplaceDiff } from '../../spec-files.ts'
+import { isFile } from '../../paths.ts'
 import type { InspectionResult } from '../inspection/index.ts'
 import {
-  checkReview, reviewers, reviewFiles, reviewInputs, reviewRequest, specPart, specSet
+  ARCHITECT, architectAnswer, architectForm, architectFormAnswer, architectState,
+  collected, humanAnswered, researchAnswer, researchFailure, type ArchitectState
+} from './architect.ts'
+import {
+  checkReview, reviewers, reviewFiles, reviewInputs, reviewRequest, specSet
 } from './assignments.ts'
 import type { Verdict } from './remarks-parse.ts'
 import { addRemarks, emptyRemarkDb, type RemarkDb } from './remarks.ts'
+import { DECLINED, SUBAGENTS } from './run.ts'
+import { replaceDiff, sha256Of } from './spec-version.ts'
 // Refused files go back to the same reviewer this many times in a row before the
 // human decides, as refused reports of the executor do.
 const MAX_RETURNS = 3
@@ -26,10 +30,6 @@ const AGAIN = 'Вернуть ревьюеру ещё раз'
 const REPEAT = 'Повторить этим ревьюером'
 const EXCLUDE = 'Исключить из раунда'
 const LATER = 'Отложить'
-// The reasons of the core for a launch the human declined and for an error of
-// pi-subagents, as execution tells them apart; neither is a failure of the reviewer.
-const DECLINED = 'запуск отменён человеком'
-const SUBAGENTS = 'pi-subagents: '
 interface RoundReviewer {
   model: string
   name: string
@@ -46,9 +46,13 @@ interface RoundReviewer {
   note?: string
   verdict?: Verdict
 }
+type ArchitectStep = 'architect' | 'research' | 'waiting' | 'missing' | 'stalled'
 export interface SpecReviewData {
-  // review: the round is out; collected: its remarks wait for the architect.
-  step: 'review' | 'collected'
+  // review: the round is out; architect: a request is out to the architect; research:
+  // an action of the architect works; waiting: the architect waits for answers to its
+  // questions; missing, stalled and rejected: a form of the stage waits for the human;
+  // decided: the decisions and the version wait for the next step of the cycle.
+  step: 'review' | ArchitectStep | 'rejected' | 'decided'
   spec: { path: string, sha256: string }
   // Passed on from stage 1 for the count of rounds without questions.
   presence: { threshold: number, rounds: number }
@@ -58,6 +62,7 @@ export interface SpecReviewData {
   base: { spec_set: string, inputs: string }
   db: RemarkDb
   reviewers: RoundReviewer[]
+  architect: ArchitectState
 }
 function inspectionResult (input: unknown): InspectionResult {
   const value = input as {
@@ -74,9 +79,6 @@ function inspectionResult (input: unknown): InspectionResult {
     throw new Error('spec-review needs the result of inspection')
   }
   return { spec: { path, sha256 }, presence: { threshold, rounds } }
-}
-async function sha256Of (path: string): Promise<string> {
-  return createHash('sha256').update(await readFile(path)).digest('hex')
 }
 async function request (
   ctx: StageContext, data: SpecReviewData, reviewer: RoundReviewer, preface?: string
@@ -136,45 +138,6 @@ async function setAside (path: string): Promise<string | undefined> {
   await rename(path, target)
   return target
 }
-// The diff of full replacements is computed by the regulation, as variant 05 says, so
-// the reviewers see the file execution compares its own diff with. A diff already
-// there stays only while it equals the one of the work tree, as execution checks:
-// a repeat of the handler after a crash finds its own, a diff of other attachments
-// stops the entry.
-async function replaceDiff (ctx: StageContext, specPath: string): Promise<void> {
-  const out = specPart(specPath, '-replace.diff')
-  const stop = async (problem: string): Promise<never> => {
-    await ctx.ledger.event(`этап 2 не начат: ${problem}`)
-    throw new Error(`the spec set of ${specPath} is inconsistent: ${problem}`)
-  }
-  const labelled = specPart(specPath, '-replace')
-  if (await pathExists(labelled)) await stop(`${labelled} раскладки скилла вместо ${out}`)
-  const files = specPart(specPath, '-files')
-  const present = await isFile(out)
-  if (!await isDirectory(files)) {
-    if (present) await stop(`${out} без ${files}`)
-    return
-  }
-  const wtDir = ctx.state.worktree?.wtDir
-  if (wtDir === undefined) throw new Error('the run has no work tree')
-  const temp = `${out}.${randomUUID()}.tmp`
-  try {
-    const written = await writeReplaceDiff(wtDir, files, temp)
-    if (!present) {
-      if (written) {
-        await rename(temp, out)
-        await ctx.ledger.event(`этап 2: diff полных замен – ${out}`)
-      }
-      return
-    }
-    const fresh = written ? await readFile(temp) : Buffer.alloc(0)
-    if (!fresh.equals(await readFile(out))) {
-      await stop(`${out} не совпадает с полными заменами ${files} в ${wtDir}`)
-    }
-  } finally {
-    await rm(temp, { force: true })
-  }
-}
 async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
   const result = inspectionResult(input)
   const actual = await sha256Of(result.spec.path)
@@ -187,7 +150,11 @@ async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
   if (choices.length < MIN_REVIEWERS) {
     throw new Error('the setup of the run names fewer than two reviewers')
   }
-  await replaceDiff(ctx, result.spec.path)
+  const problem = await replaceDiff(ctx, result.spec.path)
+  if (problem !== undefined) {
+    await ctx.ledger.event(`этап 2 не начат: ${problem}`)
+    throw new Error(`the spec set of ${result.spec.path} is inconsistent: ${problem}`)
+  }
   const round = 1
   const data: SpecReviewData = {
     step: 'review',
@@ -199,6 +166,7 @@ async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
       inputs: await reviewInputs(ctx.state.runDir, ctx.state.task.planPath)
     },
     db: emptyRemarkDb(),
+    architect: architectState(),
     reviewers: reviewers(choices).map((reviewer) => ({
       ...reviewer,
       ...reviewFiles(ctx.state.runDir, 'reviewer', STAGE_NO, round, reviewer),
@@ -213,30 +181,12 @@ async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
   for (const reviewer of data.reviewers) await request(ctx, data, reviewer)
   return { kind: 'continue', data }
 }
-// Task 080 replaces this call with the decisions of the architect.
-async function remarksPending (
-  ctx: StageContext, data: SpecReviewData
-): Promise<StageStep> {
-  const path = join(ctx.state.runDir, `remarks-${STAGE_NO}-${pad2(data.round)}.md`)
-  const open = data.db.remarks.filter((remark) =>
-    remark.status !== 'addressed' && remark.status !== 'settled')
-  const lines = open.map((remark) => `- ${remark.id} [${remark.severity}] ` +
-    `(${remark.status}) ${remark.text}; свойство: ${remark.property}; ` +
-    `область: ${remark.scope}\n`)
-  await writeFileAtomic(path, `# Замечания раунда ${pad2(data.round)}\n\n` +
-    (lines.length === 0 ? 'Открытых замечаний нет.\n' : lines.join('')))
-  const done = data.reviewers.filter((item) => item.state === 'done').length
-  await ctx.ledger.event(`замечания раунда ${pad2(data.round)} собраны ` +
-    `(${String(done)} файлов замечаний, открытых ${String(open.length)}), ждут ` +
-    `решений архитектора: ${path}`)
-  return { kind: 'continue', data: { ...data, step: 'collected' } }
-}
 // The round ends when no reviewer works or waits for a form.
 async function settled (ctx: StageContext, data: SpecReviewData): Promise<StageStep> {
   const open = data.reviewers.some((item) =>
     item.state === 'working' || item.state === 'rejected' || item.state === 'blocked')
   if (open) return { kind: 'continue', data }
-  return await remarksPending(ctx, data)
+  return await collected(ctx, data)
 }
 async function refused (
   ctx: StageContext, data: SpecReviewData, reviewer: RoundReviewer,
@@ -259,6 +209,8 @@ async function answered (
   ctx: StageContext, raw: unknown, answer: AgentAnswer
 ): Promise<StageStep> {
   const data = raw as SpecReviewData
+  if (answer.purpose === ARCHITECT) return await architectAnswer(ctx, data, answer)
+  if (data.step === 'research') return await researchAnswer(ctx, data, answer)
   const reviewer = data.reviewers.find((item) =>
     item.purpose === answer.purpose && item.state === 'working')
   if (data.step !== 'review' || reviewer === undefined) {
@@ -299,6 +251,7 @@ async function failed (
   ctx: StageContext, raw: unknown, failure: AgentFailure
 ): Promise<StageStep | undefined> {
   const data = raw as SpecReviewData
+  if (data.step === 'research') return await researchFailure(ctx, data, failure)
   const reviewer = data.reviewers.find((item) =>
     item.purpose === failure.purpose && item.state === 'working')
   if (reviewer === undefined) return undefined
@@ -329,6 +282,7 @@ async function form (
   ctx: FormContext, raw: unknown, tag: string
 ): Promise<unknown> {
   const data = raw as SpecReviewData
+  if (tag.startsWith('architect:')) return await architectForm(ctx, data, tag)
   const reviewer = tagged(data, tag)
   const ui = ctx.ui
   if (reviewer === undefined || ui === undefined || !ui.hasUI) return undefined
@@ -354,6 +308,9 @@ async function formAnswer (
   ctx: StageContext, raw: unknown, tag: string, value: unknown
 ): Promise<StageStep> {
   const data = raw as SpecReviewData
+  if (tag.startsWith('architect:')) {
+    return await architectFormAnswer(ctx, data, tag, value)
+  }
   const reviewer = tagged(data, tag)
   if (reviewer === undefined) return { kind: 'continue', data }
   const { action, comment } = value as { action: string, comment: string }
@@ -390,11 +347,13 @@ async function formAnswer (
   return { kind: 'continue', data: next }
 }
 // Stage 2 of the skill: the spec of stage 1 goes to every reviewer of the setup, their
-// remarks files go to the base of remarks and are collected for the architect.
+// remarks files go to the base of remarks and the architect decides on them.
 export const specReviewStage: Stage = {
   id: 'spec-review',
   enter: start,
   onAnswer: answered,
+  onHuman: async (ctx, data, tag, answers) =>
+    await humanAnswered(ctx, data as SpecReviewData, tag, answers),
   form,
   onForm: formAnswer,
   onFailure: failed
