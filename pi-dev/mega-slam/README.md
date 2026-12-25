@@ -123,6 +123,14 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - An answer that fails these checks or the files they name applies nothing and goes back to the same session with its problems; after three returns in a row a form sends it back with a comment or puts it off.
 - A passed answer goes to the base of remarks and `criteria.md`; an answer `spec` or `none` waits while questions are open or events came during the turn.
 - A new version gets `spec-v<NN>-replace.diff` by the code of the entry and `spec-v<NN>-changes.diff`; then the stage waits for the next step of the cycle.
+- `src/stages/spec-review/cycle.ts` takes the next step from the base of remarks after a final answer of the architect and after each full round or recheck, in this order:
+  - a `DISPUTED` mark of any reviewer or a decision marked `disputable` puts the stage on the step `consult`, which waits for the consultation of task 100; the ledger names each dispute;
+  - remarks to decide go to the architect as above; with none of them the architect gets no turn and no remarks file is written;
+  - a fixed `CRIT` or a rewritten mechanism takes a full round of every reviewer of the setup with `reviewer-repeat.md`, marking the remarks not closed before the previous full round;
+  - otherwise each author rechecks its fixed `WARN` and its lowered or rejected `CRIT` with `reviewer-recheck.md` in `recheck-2-<NN>-<K>-<model>.md`; these fixes and applied `INFO` go to `deferred.md`;
+  - with nothing left, more than half of at least two reviewers of the latest full round approving after the recount, the stage leaves with `{ path, sha256, db }` of the current version.
+- A recheck without a new version gets the remarks file with the decision instead of the changes. A refused recheck file goes back three times, then a form sends it back or puts it off.
+- An author that did not work in the latest full round or failed a recheck since is replaced by the first reviewer that worked in it and failed no recheck; with nobody left the run pauses.
 - The files of an architect turn are `inquiry-2-<NN>.md`, `facts-2-<NN>.md`, `ask-2-<NN>.md` and `run-2-<NN>.md`.
   - `inspect` and `precedents` go to the scouts by the handlers of stage 1; results and answers come in front of the next assignment.
 - `run` goes to every reviewer that finished the round with `reviewer-run.md`, each writing `run-2-<NN>-<model>.md`; a refused file goes back three times, then the reviewer drops out, as a failed one does.

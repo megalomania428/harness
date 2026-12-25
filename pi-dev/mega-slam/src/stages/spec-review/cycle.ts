@@ -1,0 +1,547 @@
+// cspell:ignore спека спеки ревьюер ревьюера ревьюеру ревьюеров ревьюеры перепроверка
+// cspell:ignore перепроверки перепроверку
+import { readFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
+import { pad2 } from '../../core/fs.ts'
+import type {
+  AgentAnswer, AgentFailure, FormContext, StageContext
+} from '../../core/stage.ts'
+import { isFile } from '../../paths.ts'
+import type { Role } from '../../templates.ts'
+import type { Reviewer } from './assignments.ts'
+import { parseRemarks, type Verdict } from './remarks-parse.ts'
+import {
+  addRemarks, allowedMarks, type Mark, type Remark, type RemarkDb, type RemarkDecision
+} from './remarks.ts'
+import { DECLINED, SUBAGENTS } from './run.ts'
+// Refused recheck files go back to the same reviewer this many times in a row before
+// the human decides.
+const MAX_RETURNS = 3
+// The quorum of review-cycle.md needs this many working reviewers.
+const MIN_REVIEWERS = 2
+const AGAIN = 'Вернуть ревьюеру ещё раз'
+const LATER = 'Отложить'
+const SPEC_RE = /^spec-v(\d+)\.md$/
+// A review file of a full round carries the whole name of its reviewer after the round.
+const REVIEW_RE = /^review-\d+-\d+-(.+)\.md$/
+// Not tied to stage 2: the final review hands its own stage number, role, template,
+// purpose prefix and the fields of CycleHost.base its recheck template takes.
+export interface CycleConfig {
+  stageNo: string
+  role: Role
+  prefix: string
+  recheck: { stage: string, name: string }
+  recheckData: readonly string[]
+}
+export interface CycleReviewer extends Reviewer {
+  review: string
+  state: string
+  verdict?: Verdict
+}
+export interface CycleHost {
+  round: number
+  spec: { path: string, sha256: string }
+  base: Record<string, string>
+  db: RemarkDb
+  // The reviewers of the latest full round.
+  reviewers: CycleReviewer[]
+  cycle: CycleState
+}
+export interface Dispute {
+  id: string
+  // The decision or the DISPUTED mark in the history, so each is taken once.
+  key: string
+  question: string
+  // The author of a DISPUTED remark.
+  author?: string
+}
+interface Member {
+  name: string
+  model: string
+  path: string
+  purpose: string
+  // The assignment as sent, repeated on a return.
+  data: Record<string, string>
+  ids: string[]
+  // The name of the recheck in the journal.
+  title: string
+  // rejected: a form waits for the human.
+  state: 'working' | 'done' | 'rejected' | 'failed'
+  returns: number
+  problems?: string[]
+}
+interface Batch {
+  kind: 'recheck'
+  members: Member[]
+}
+export type From = 'decided' | 'collected'
+export interface CycleState {
+  // Full rounds and recheck attempts so far: each is a round for the limit of the cycle.
+  steps: number
+  // The version the latest full round saw and the one the latest check saw.
+  reviewed: string
+  checked: string
+  // The earlier remarks the current full round marks, and the history length of those
+  // closed when it went out: the next full round marks them again only if it changed.
+  prior: string[]
+  closed: Record<string, number>
+  // What a full round after the first adds to the assignment.
+  repeat?: { changes_path: string, remarks: string }
+  // A decision since the latest full round rewrote a mechanism.
+  rewritten: boolean
+  // How much of the history of each remark the cycle has taken in.
+  seen: Record<string, number>
+  // Disputes waiting for the consultation of task 100.
+  disputes: Dispute[]
+  // Recheck attempts by round and reviewer: the K of recheck-<stage>-<NN>-<K>-<name>.md.
+  attempts: Record<string, number>
+  // Reviewers that failed a recheck: dropping out holds until the next full round.
+  gone: string[]
+  batch?: Batch
+}
+export interface Quorum {
+  working: number
+  approved: number
+  open: string[]
+  ok: boolean
+}
+export type CycleStep =
+  | { kind: 'consult' }
+  | { kind: 'architect' }
+  | { kind: 'full' }
+  | { kind: 'recheck', checks: Remark[] }
+  | { kind: 'exit', quorum: Quorum }
+export interface Batched<T> {
+  kind: 'working' | 'over'
+  host: T
+}
+export function cycleState (spec: string): CycleState {
+  return {
+    steps: 1,
+    reviewed: spec,
+    checked: spec,
+    prior: [],
+    closed: {},
+    rewritten: false,
+    seen: {},
+    disputes: [],
+    attempts: {},
+    gone: []
+  }
+}
+// Closed for the cycle: taken by its author, or rejected and never raised as a CRIT,
+// which review-cycle.md counts as decided with a reason; a rejected or lowered CRIT
+// waits for its author, and only an INFO never raised as a CRIT holds nothing.
+function closed (remark: Remark): boolean {
+  return remark.status === 'addressed' || remark.status === 'settled' ||
+    (remark.status === 'rejected' && remark.raised !== 'CRIT') ||
+    (remark.severity === 'INFO' && remark.raised !== 'CRIT')
+}
+function decisionOf (remark: Remark): RemarkDecision | undefined {
+  for (let index = remark.history.length - 1; index >= 0; index--) {
+    const event = remark.history[index]
+    if (event.kind === 'decision') return event.decision
+  }
+  return undefined
+}
+// The verdict of a review file after the decisions: REVISE stands while a CRIT or WARN
+// the file raised or held by NOT ADDRESSED or DISPUTED is open.
+export function verdictOf (
+  db: RemarkDb, file: string, verdict: Verdict | undefined
+): Verdict | undefined {
+  if (verdict !== 'REVISE') return verdict
+  const held = db.remarks.filter((remark) => remark.id.startsWith(`${file}:`) ||
+    remark.history.some((event) => event.kind === 'mark' && event.source === file &&
+      (event.mark === 'NOT ADDRESSED' || event.mark === 'DISPUTED')))
+  const open = held.some((remark) => !closed(remark))
+  return open ? 'REVISE' : 'APPROVED'
+}
+export function quorum (host: CycleHost): Quorum {
+  const working = host.reviewers.filter((item) => item.state === 'done')
+  const approved = working.filter((item) =>
+    verdictOf(host.db, basename(item.review), item.verdict) === 'APPROVED').length
+  const open = host.db.remarks.filter((item) => !closed(item)).map((item) => item.id)
+  const ok = working.length >= MIN_REVIEWERS && approved * 2 > working.length &&
+    open.length === 0
+  return { working: working.length, approved, open, ok }
+}
+function question (
+  remark: Remark, decision: RemarkDecision | undefined, tail: string
+): string {
+  const made = decision === undefined
+    ? ''
+    : ` Решение: ${decision.decision} – ${decision.reason}.`
+  return `Замечание ${remark.id} [${remark.severity}]: ${remark.text}; свойство: ` +
+    `${remark.property}; область: ${remark.scope}.${made} ${tail}`
+}
+// Takes in what the decisions and marks since the previous step mean for the cycle: a
+// rewritten mechanism, a disputable decision or a DISPUTED mark to consult. After a
+// final answer an applied INFO is closed without a check, as stage-2.md has it. Several
+// reviewers mark a remark in a full round, and the base keeps the status of the latest
+// mark: DISPUTED and NOT ADDRESSED of any of them outweigh the others. A rejected or
+// lowered CRIT is decided by the latest mark of its author or of a recheck since the
+// latest decision, whatever the others mark; a fixed lowered one waits for it as done.
+export function absorb<T extends CycleHost> (
+  host: T, from: From
+): { host: T, notes: string[], unchecked: string[] } {
+  const db = structuredClone(host.db)
+  const cycle = structuredClone(host.cycle)
+  const notes: string[] = []
+  const unchecked: string[] = []
+  for (const remark of db.remarks) {
+    const seen = cycle.seen[remark.id] ?? 0
+    let disputed: { index: number, text: string } | undefined
+    let missed = false
+    let took: Mark | undefined
+    for (const [index, event] of remark.history.entries()) {
+      if (event.kind === 'decision') took = undefined
+      if (event.kind === 'mark' && (event.source.startsWith('recheck-') ||
+        REVIEW_RE.exec(event.source)?.[1] === remark.author)) took = event.mark
+      if (index < seen) continue
+      if (event.kind === 'mark') {
+        if (event.mark === 'DISPUTED') disputed ??= { index, text: event.text }
+        missed ||= event.mark === 'NOT ADDRESSED'
+        continue
+      }
+      if (event.kind !== 'decision') continue
+      const decision = event.decision
+      if (decision.rewritten === true) cycle.rewritten = true
+      if (decision.disputable === true) {
+        cycle.disputes.push({
+          id: remark.id,
+          key: `${remark.id}#${String(index)}`,
+          question: question(remark, decision, 'Решение отступает от инструкций ' +
+            'проекта или опирается на спорное толкование.')
+        })
+      }
+    }
+    cycle.seen[remark.id] = remark.history.length
+    if (from === 'decided' && remark.severity === 'INFO' && remark.raised !== 'CRIT' &&
+      (remark.status === 'accepted' || remark.status === 'done')) {
+      remark.status = 'addressed'
+      unchecked.push(remark.id)
+      notes.push(`${remark.id} [INFO] применено без проверки`)
+    }
+    if (missed && disputed === undefined &&
+      remark.status === 'addressed') remark.status = 'accepted'
+    if (remark.raised === 'CRIT' && remark.status === 'settled' &&
+      took === undefined) remark.status = 'rejected'
+    if (remark.raised === 'CRIT' && remark.severity !== 'CRIT' &&
+      (remark.status === 'accepted' || remark.status === 'addressed')) {
+      const held = missed || from === 'decided' ? 'accepted' : 'done'
+      remark.status = took === 'ADDRESSED' && !missed ? 'addressed' : held
+    }
+    if (disputed === undefined) continue
+    remark.status = 'disputed'
+    cycle.disputes.push({
+      id: remark.id,
+      key: `${remark.id}#${String(disputed.index)}`,
+      author: remark.author,
+      question: question(remark, decisionOf(remark), `Контраргумент: ${disputed.text}`)
+    })
+  }
+  return { host: { ...host, db, cycle }, notes, unchecked }
+}
+function ending (host: CycleHost): CycleStep {
+  const result = quorum(host)
+  return result.ok ? { kind: 'exit', quorum: result } : { kind: 'full' }
+}
+// The order of the steps: a consultation, a turn of the architect, the check of the
+// version – a full round after a fixed CRIT or a rewritten mechanism, otherwise the
+// rechecks of the authors – and the end of the cycle by the quorum. decided follows a
+// final answer of the architect, collected a full round or a recheck; events are the
+// events waiting for the architect.
+export function plan (
+  host: CycleHost, from: From, events: number, unchecked: readonly string[]
+): { step: CycleStep, deferred: string[] } {
+  const remarks = host.db.remarks
+  const info = [...unchecked]
+  if (host.cycle.disputes.length > 0) return { step: { kind: 'consult' }, deferred: info }
+  if (from === 'collected') {
+    const pending = remarks.some((remark) => remark.status === 'open' ||
+      remark.status === 'accepted' || remark.status === 'disputed')
+    const waiting = remarks.filter((remark) => remark.status === 'done' ||
+      (remark.status === 'rejected' && remark.raised === 'CRIT'))
+    const step: CycleStep = events > 0 || pending
+      ? { kind: 'architect' }
+      : waiting.length > 0 ? { kind: 'recheck', checks: waiting } : ending(host)
+    return { step, deferred: [] }
+  }
+  // After a final answer every accepted remark is fixed in the current version.
+  const fixed = remarks.filter((remark) =>
+    remark.status === 'accepted' || remark.status === 'done')
+  if (host.cycle.rewritten || fixed.some((remark) => remark.severity === 'CRIT')) {
+    return { step: { kind: 'full' }, deferred: [] }
+  }
+  // The fixes no full round checks go to deferred.md for the final review.
+  const deferred = [...fixed.map((remark) => remark.id), ...unchecked]
+  const checks = [...fixed, ...remarks.filter((remark) =>
+    remark.status === 'rejected' && remark.raised === 'CRIT')]
+  if (checks.length > 0) return { step: { kind: 'recheck', checks }, deferred }
+  return { step: events > 0 ? { kind: 'architect' } : ending(host), deferred }
+}
+function remarkLines (remarks: readonly Remark[]): string {
+  if (remarks.length === 0) return 'нет'
+  return remarks.map((remark) => {
+    const decision = decisionOf(remark)
+    const severity = remark.raised === remark.severity
+      ? remark.severity
+      : `${remark.raised} → ${remark.severity}`
+    const made = decision === undefined
+      ? ''
+      : `; решение: ${decision.decision} – ${decision.reason}`
+    return `\n  - ${remark.id} [${severity}] ${remark.text}; свойство: ` +
+      `${remark.property}; область: ${remark.scope}${made}; отметки: ` +
+      allowedMarks(remark).join(', ')
+  }).join('')
+}
+// A full round after the first: the earlier remarks with a decision that were not
+// closed when the previous full round went out, one line each with the decision.
+export function fullRoundState (host: CycleHost, changes: string): CycleState {
+  const cycle = host.cycle
+  const prior = host.db.remarks.filter((remark) =>
+    allowedMarks(remark).length > 0 && cycle.closed[remark.id] !== remark.history.length)
+  const shut = host.db.remarks.filter((remark) =>
+    remark.status === 'addressed' || remark.status === 'settled')
+  return {
+    ...cycle,
+    steps: cycle.steps + 1,
+    reviewed: host.spec.path,
+    checked: host.spec.path,
+    prior: prior.map((remark) => remark.id),
+    closed: Object.fromEntries(shut.map((remark) => [remark.id, remark.history.length])),
+    repeat: { changes_path: changes, remarks: remarkLines(prior) },
+    rewritten: false,
+    gone: []
+  }
+}
+function versionOf (path: string): number {
+  return Number(SPEC_RE.exec(basename(path))?.[1] ?? '0')
+}
+// The changes diffs of the versions after since up to the current one.
+export async function changesSince (spec: string, since: string): Promise<string[]> {
+  const found: string[] = []
+  for (let n = versionOf(since) + 1; n <= versionOf(spec); n++) {
+    const path = join(dirname(spec), `spec-v${pad2(n)}-changes.diff`)
+    if (await isFile(path)) found.push(path)
+  }
+  return found
+}
+async function send (
+  ctx: StageContext, member: Member, config: CycleConfig, preface?: string
+): Promise<void> {
+  await ctx.request({
+    role: config.role,
+    model: member.model,
+    template: config.recheck,
+    stageNo: config.stageNo,
+    data: member.data,
+    purpose: member.purpose,
+    ...(preface === undefined ? {} : { preface })
+  })
+}
+// The remark files of the ids: the review and recheck files the remarks come from.
+function sources (runDir: string, ids: readonly string[]): string[] {
+  return [...new Set(ids.map((id) => join(runDir, id.slice(0, id.lastIndexOf(':')))))]
+}
+// The next attempt of the reviewer in the round; cycle is the copy being built.
+function recheckMember (
+  ctx: StageContext, host: CycleHost, cycle: CycleState, reviewer: Reviewer,
+  checks: readonly Remark[], changes: string, config: CycleConfig
+): Member {
+  const counter = `${String(host.round)}:${reviewer.name}`
+  const attempt = (cycle.attempts[counter] ?? 0) + 1
+  cycle.attempts[counter] = attempt
+  const tail = `${config.stageNo}-${pad2(host.round)}-${pad2(attempt)}-${reviewer.name}`
+  const path = join(ctx.state.runDir, `recheck-${tail}.md`)
+  const ids = checks.map((remark) => remark.id)
+  return {
+    name: reviewer.name,
+    model: reviewer.model,
+    path,
+    purpose: `${config.prefix}:recheck:${tail}`,
+    data: {
+      review_path: sources(ctx.state.runDir, ids).join(', '),
+      remarks: remarkLines(checks),
+      ...Object.fromEntries(config.recheckData.map((k) => [k, host.base[k]] as const)),
+      changes_path: changes,
+      recheck_path: path
+    },
+    ids,
+    title: `перепроверка ${basename(path)}`,
+    state: 'working',
+    returns: 0
+  }
+}
+// The reviewers of the latest full round that worked in it and failed no recheck since.
+function able (host: CycleHost): CycleReviewer[] {
+  return host.reviewers.filter((item) =>
+    item.state === 'done' && !host.cycle.gone.includes(item.name))
+}
+// Each author rechecks its own remarks; an author that did not work in the latest full
+// round or failed a recheck since is replaced by the first reviewer still able. A
+// reviewer has one recheck at a time, so a failure takes all its remarks along.
+export async function startRecheck<T extends CycleHost> (
+  ctx: StageContext, host: T, checks: readonly Remark[], changes: string,
+  config: CycleConfig
+): Promise<Batched<T>> {
+  const cycle = structuredClone(host.cycle)
+  const taken = new Map<CycleReviewer, Remark[]>()
+  for (const remark of checks) {
+    const reviewer = able(host).find((item) => item.name === remark.author) ??
+      able(host)[0]
+    if (reviewer === undefined) throw new Error(`nobody rechecks ${remark.id}`)
+    taken.set(reviewer, [...(taken.get(reviewer) ?? []), remark])
+  }
+  const members = [...taken].map(([reviewer, own]) =>
+    recheckMember(ctx, host, cycle, reviewer, own, changes, config))
+  for (const member of members) {
+    const ids = member.ids.join(', ')
+    await ctx.ledger.event(`${member.title}: ${member.name} – ${ids}; изменение – ` +
+      changes)
+    await send(ctx, member, config)
+  }
+  const batch: Batch = { kind: 'recheck', members }
+  const state = { ...cycle, steps: cycle.steps + 1, checked: host.spec.path, batch }
+  return { kind: 'working', host: { ...host, cycle: state } }
+}
+function withMember<T extends CycleHost> (
+  host: T, member: Member, patch: Partial<Member>
+): T {
+  const batch = host.cycle.batch
+  if (batch === undefined) return host
+  const members = batch.members.map((item) =>
+    item.purpose === member.purpose ? { ...item, ...patch } : item)
+  const cycle: CycleState = { ...host.cycle, batch: { ...batch, members } }
+  return { ...host, cycle }
+}
+// The recheck is over when nobody works or waits for a form.
+function finish<T extends CycleHost> (host: T): Batched<T> {
+  const batch = host.cycle.batch
+  if (batch === undefined || batch.members.some((m) =>
+    m.state === 'working' || m.state === 'rejected')) return { kind: 'working', host }
+  return { kind: 'over', host: { ...host, cycle: { ...host.cycle, batch: undefined } } }
+}
+function returnNote (
+  member: Member, problems: readonly string[], comment: string
+): string {
+  const told = comment === '' ? '' : `\nКомментарий пользователя: ${comment}\n`
+  return 'Регламент вернул ответ: файл не прошёл проверку.\n' +
+    problems.map((problem) => `- ${problem}\n`).join('') + told +
+    `\nИсправить перечисленное в том же файле ${member.path} и ответить заново по ` +
+    'схеме задания. Задание ниже повторено для справки.'
+}
+async function refused<T extends CycleHost> (
+  ctx: StageContext, host: T, member: Member, problems: string[], config: CycleConfig
+): Promise<Batched<T>> {
+  const returns = member.returns + 1
+  await ctx.ledger.event(`${member.title}: файл ${member.name} не прошёл проверку ` +
+    `(${String(returns)} подряд): ${problems.join('; ')}`)
+  if (returns <= MAX_RETURNS) {
+    await send(ctx, member, config, returnNote(member, problems, ''))
+    return { kind: 'working', host: withMember(host, member, { returns, problems }) }
+  }
+  await ctx.prompt(`Файл перепроверки ревьюера ${member.name} не прошёл проверку`,
+    `recheck:${member.purpose}`)
+  const held = withMember(host, member, { state: 'rejected', returns, problems })
+  return { kind: 'working', host: held }
+}
+export async function batchAnswer<T extends CycleHost> (
+  ctx: StageContext, host: T, answer: AgentAnswer, config: CycleConfig
+): Promise<Batched<T>> {
+  const batch = host.cycle.batch
+  const member = batch?.members.find((item) =>
+    item.purpose === answer.purpose && item.state === 'working')
+  if (batch === undefined || member === undefined) {
+    await ctx.ledger.event(`этап ${config.stageNo}: ответ ${answer.agentKey} вне шага ` +
+      'цикла – пропущен')
+    return { kind: 'working', host }
+  }
+  const path = (answer.value as { path: string }).path
+  const problems: string[] = []
+  if (path !== member.path) {
+    problems.push(`путь ответа ${path} – не файл задания ${member.path}`)
+  }
+  const text = await isFile(member.path) ? await readFile(member.path, 'utf8') : ''
+  if (text.trim() === '') problems.push(`нет файла ${member.path} или он пуст`)
+  let db = host.db
+  if (text.trim() !== '') {
+    const prior = host.db.remarks.filter((remark) => member.ids.includes(remark.id))
+    const source = { file: basename(member.path), author: member.name, round: host.round }
+    const change = addRemarks(host.db, source,
+      parseRemarks(text, { kind: 'recheck', prior }))
+    problems.push(...change.problems)
+    if (problems.length === 0) {
+      for (const note of change.notes) await ctx.ledger.event(note)
+      db = change.db
+    }
+  }
+  if (problems.length > 0) return await refused(ctx, host, member, problems, config)
+  await ctx.ledger.event(`${member.title}: ${member.name} ответил – ${member.path}`)
+  return finish(withMember({ ...host, db }, member, { state: 'done', returns: 0 }))
+}
+// Undefined pauses the run: a declined launch or an error of pi-subagents is no failure
+// of the reviewer, and a recheck nobody can take over waits for /mega-slam continue.
+export async function batchFailure<T extends CycleHost> (
+  ctx: StageContext, host: T, failure: AgentFailure, config: CycleConfig
+): Promise<Batched<T> | undefined> {
+  const batch = host.cycle.batch
+  const member = batch?.members.find((item) =>
+    item.purpose === failure.purpose && item.state === 'working')
+  if (batch === undefined || member === undefined) return undefined
+  const why = `${member.title}: ${member.name} отказал – ${failure.reason}`
+  if (failure.reason === DECLINED || failure.reason.startsWith(SUBAGENTS)) {
+    await ctx.ledger.event(`${why}; это не отказ ревьюера – пауза прогона`)
+    return undefined
+  }
+  const marked = withMember(host, member, { state: 'failed' })
+  const failed = {
+    ...marked, cycle: { ...marked.cycle, gone: [...marked.cycle.gone, member.name] }
+  }
+  // A reviewer still busy with its own recheck of the step does not take another.
+  const substitute = able(failed).find((item) => !batch.members.some((other) =>
+    other.name === item.name && ['working', 'rejected'].includes(other.state)))
+  if (substitute === undefined) {
+    await ctx.ledger.event(`${why}; заменить некем – пауза прогона`)
+    return undefined
+  }
+  const cycle = structuredClone(failed.cycle)
+  const checks = host.db.remarks.filter((remark) => member.ids.includes(remark.id))
+  const next = recheckMember(ctx, host, cycle, substitute, checks,
+    member.data.changes_path, config)
+  cycle.batch?.members.push(next)
+  await ctx.ledger.event(`${why}; перепроверку ${member.ids.join(', ')} берёт ` +
+    `${substitute.name} – ${basename(next.path)}`)
+  await send(ctx, next, config)
+  return { kind: 'working', host: { ...failed, cycle } }
+}
+function tagged (host: CycleHost, tag: string): Member | undefined {
+  const purpose = tag.slice('recheck:'.length)
+  return host.cycle.batch?.members.find((item) =>
+    item.purpose === purpose && item.state === 'rejected')
+}
+export async function batchForm (
+  ctx: FormContext, host: CycleHost, tag: string
+): Promise<unknown> {
+  const member = tagged(host, tag)
+  const ui = ctx.ui
+  if (member === undefined || ui === undefined || !ui.hasUI) return undefined
+  const choice = await ui.ui.select(`Файл перепроверки ревьюера ${member.name} ` +
+    `${String(member.returns)} раза подряд не прошёл проверку: ` +
+    `${(member.problems ?? []).join('; ')}`, [AGAIN, LATER])
+  if (choice !== AGAIN) return undefined
+  const comment = await ui.ui.input('Комментарий ревьюеру', 'можно оставить пустым')
+  return { comment: comment?.trim() ?? '' }
+}
+export async function batchFormAnswer<T extends CycleHost> (
+  ctx: StageContext, host: T, tag: string, value: unknown, config: CycleConfig
+): Promise<Batched<T>> {
+  const member = tagged(host, tag)
+  if (member === undefined) return { kind: 'working', host }
+  const { comment } = value as { comment: string }
+  await ctx.ledger.event(`${member.title}: пользователь вернул файл ревьюеру ` +
+    member.name)
+  await send(ctx, member, config, returnNote(member, member.problems ?? [], comment))
+  const again = withMember(host, member, { state: 'working', returns: 0 })
+  return { kind: 'working', host: again }
+}
