@@ -12,7 +12,7 @@ import { ledgerHeader } from '../src/core/ledger.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
 import { RunController, type ControllerDeps } from '../src/core/run.ts'
 import type {
-  Completion, Launch, RunActivity, RunTurns, Subagents, SupervisorRequest
+  Completion, Launch, PeerOpener, RunActivity, RunTurns, Subagents, SupervisorRequest
 } from '../src/core/rpc.ts'
 import type { StageRegistry, UiContext } from '../src/core/stage.ts'
 import {
@@ -85,7 +85,8 @@ export function validSetup (overrides: Partial<SetupConfig> = {}): SetupConfig {
   }
 }
 type Method =
-  'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'activity' | 'turns' | 'reply'
+  'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'activity' | 'turns' | 'reply' |
+  'peerOpener' | 'peerMessage'
 interface Call {
   method: Method
   id: string
@@ -119,7 +120,12 @@ export class FakeSubagents implements Subagents {
   ping = async (): Promise<Record<string, unknown>> =>
     ({
       capabilities: {
-        callerOwnedRuns: true, supervisorReply: true, statusActivity: {}, statusTurns: {}
+        callerOwnedRuns: true,
+        supervisorReply: true,
+        statusActivity: {},
+        statusTurns: {},
+        peerOpen: {},
+        peerMessages: {}
       }
     })
 
@@ -166,6 +172,17 @@ export class FakeSubagents implements Subagents {
 
   reply = async (runId: string, replyTo: string, message: string): Promise<void> => {
     this.calls.push({ method: 'reply', id: `${runId}/${replyTo}`, text: message })
+  }
+
+  openerValue: PeerOpener | undefined
+  peerOpener = async (): Promise<PeerOpener | undefined> => {
+    this.calls.push({ method: 'peerOpener', id: '', text: '' })
+    return this.openerValue
+  }
+
+  peerMessage = async (to: string, message: string): Promise<string> => {
+    this.calls.push({ method: 'peerMessage', id: to, text: message })
+    return `peer-${String(this.calls.length)}`
   }
 
   onComplete = (handler: (completion: Completion) => void): (() => void) => {

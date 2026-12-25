@@ -22,7 +22,7 @@ npm root -g
 
 Then add the absolute path `<npm root -g>/@raven428/mega-slam` to `packages` in `settings.json` of the agent profile and restart Pi.
 
-The extension needs `@raven428/pi-subagents` `0.69.0-p007` or later in the same profile and Pi `0.85.1`. It registers its model provider while Pi starts, so it works from the profile only. `/mega-slam <task or plan path>` starts a run, see the [README](pi-dev/mega-slam/README.md) of the package.
+The extension needs `@raven428/pi-subagents` `0.69.0-p010` or later in the same profile and Pi `0.85.1`. It registers its model provider while Pi starts, so it works from the profile only. `/mega-slam <task or plan path>` starts a run, see the [README](pi-dev/mega-slam/README.md) of the package.
 
 ## Releases and drafts
 

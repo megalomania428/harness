@@ -1959,6 +1959,41 @@ void test('a full disk at the questions of an agent leaves the run paused', asyn
   assert.equal(forms.length, 1)
   controller.close()
 })
+void test('a full disk at the save of a done run leaves its hook to continue',
+  async () => {
+    const built = await buildRun({
+      stage: { id: 'execution', data: {} },
+      setup: validSetup(),
+      worktree: true,
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    // A directory in place of state.json refuses the save of done, as a full disk does.
+    const last: Stage = {
+      ...stub,
+      id: 'execution',
+      onAnswer: async () => {
+        await rm(statePath(built.runDir), { force: true })
+        await mkdir(statePath(built.runDir))
+        return { kind: 'exit', result: { done: true } }
+      }
+    }
+    const finished: string[] = []
+    const controller = built.controller({ execution: last }, {
+      finished: async (host) => { finished.push(host.state.phase) }
+    })
+    controller.start()
+    built.subagents.complete('seed-1', WAIT)
+    await settle(controller)
+    assert.equal(controller.snapshot.phase, 'done')
+    assert.ok(controller.snapshot.paused !== undefined)
+    assert.deepEqual(finished, [])
+    await rm(statePath(built.runDir), { recursive: true })
+    await controller.resume()
+    await settle(controller)
+    assert.equal(controller.snapshot.paused, undefined)
+    assert.deepEqual(finished, ['done'])
+    controller.close()
+  })
 void test('a restart hands an amendment its contract has to the architect', async () => {
   const { built, controller } = await stubRun()
   controller.close()

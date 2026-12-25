@@ -71,6 +71,10 @@ export interface ControllerDeps {
   readonly pollMs?: number
   readonly now?: () => Date
   readonly watchers?: readonly Watcher[]
+  // Called once the run is done and on every reopening of a done run, after the
+  // effects of the operation; the hook keeps its own record of what it did and handles
+  // its own failures.
+  readonly finished?: (host: FinishHost) => Promise<void>
 }
 // What a watcher gets from the controller; its calls run in the queue of the
 // controller. A watcher changes only state.watch of the state.
@@ -105,6 +109,11 @@ export interface Watcher {
   // undefined leaves it to the next watcher.
   readonly resumeText?: (host: WatchHost, agentKey: string) => Promise<string | undefined>
 }
+// The writes of WatchHost, which a closed controller skips; open tells the hook before
+// a call to another session that the controller still owns the run.
+export type FinishHost = Pick<WatchHost, 'state' | 'ledger' | 'rpc' | 'save'> & {
+  readonly open: () => boolean
+}
 type Result = Pick<Completion, 'success' | 'state' | 'output' | 'error'>
 function schemas (): Map<string, JsonSchema> {
   const pairs = listAssignments()
@@ -137,6 +146,9 @@ export class RunController {
   // its own state, which an old save would overwrite.
   private closed = false
   private showing = false
+  // The run became done or was reopened done: the hook goes once after the first
+  // operation that leaves the run settled, so the outcome has the lines of every effect.
+  private finishDue = false
   // Agents whose status is asked again by the timer after a restart.
   private readonly watch = new Set<string>()
   // Runs this controller interrupted for a watcher: only after a restart does a run
@@ -213,6 +225,10 @@ export class RunController {
         await work()
         // A closed controller leaves the queue to the one that owns state.json now.
         if (!this.closed) await this.drainOutbox()
+        if (!this.closed && this.finishDue && this.settled()) {
+          this.finishDue = false
+          await this.finish()
+        }
       })
     } catch (error) {
       await this.serial(async () => {
@@ -474,6 +490,8 @@ export class RunController {
     if (next === undefined) {
       this.state.phase = 'done'
       this.state.stage = undefined
+      // A failed save pauses the done run; continue then sends its outcome.
+      this.finishDue = true
       await this.save()
       return
     }
@@ -501,6 +519,18 @@ export class RunController {
     } catch (error) {
       await this.ledger.event(`коммит каталога прогона не удался: ${message(error)}`)
     }
+  }
+
+  // No effect waits in the outbox, for continue or for the turn end of an agent the
+  // exit stopped or whose request it dropped.
+  private settled (): boolean {
+    return (this.state.outbox ?? []).length === 0 && this.state.paused === undefined &&
+      Object.values(this.state.agents).every((record) => record.intent === undefined)
+  }
+
+  private async finish (): Promise<void> {
+    if (this.deps.finished === undefined) return
+    await this.deps.finished({ ...this.watchHost(), open: () => !this.closed })
   }
 
   // ---- agents
@@ -1697,6 +1727,7 @@ export class RunController {
   // running agent is awaited, an idle one repeats its last answer; then the open forms.
   async reconcile (): Promise<void> {
     await this.guarded(async () => {
+      if (this.state.phase === 'done') this.finishDue = true
       // A crash between the binding of the session and the first save of setup leaves a
       // run that never entered a stage.
       if (this.state.phase === 'setup' && this.state.stage === undefined) {

@@ -76,6 +76,12 @@ export interface RunTurns {
   total: number
   items: Turn[]
 }
+// The session that opened this one by peer.open, peerOpener of pi-subagents
+// 0.69.0-p010.
+export interface PeerOpener {
+  sessionId: string
+  sessionFile: string
+}
 export interface Subagents {
   readonly ping: () => Promise<Record<string, unknown>>
   readonly spawn: (agent: string, task: string, model: string) => Promise<Launch>
@@ -86,6 +92,12 @@ export interface Subagents {
   readonly activity: (id: string) => Promise<RunActivity>
   readonly turns: (id: string, count: number) => Promise<RunTurns>
   readonly reply: (runId: string, replyTo: string, message: string) => Promise<void>
+  readonly peerOpener: () => Promise<PeerOpener | undefined>
+  // Queues a message to the code of another session and gives its request id; the
+  // queue says nothing of the delivery.
+  readonly peerMessage: (
+    to: string, message: string, data: Record<string, unknown>
+  ) => Promise<string>
   readonly onComplete: (handler: (completion: Completion) => void) => () => void
   readonly onSupervisor: (handler: (request: SupervisorRequest) => void) => () => void
 }
@@ -248,6 +260,21 @@ export function subagentsClient (events: EventBus, timeoutMs = 60_000): Subagent
       parseTurns(await request('status', { id, view: 'turns', turns: count })),
     reply: async (runId, replyTo, message) => {
       await request('reply', { runId, replyTo, message })
+    },
+    // A session nobody opened by peer.open gets null, which request reads as {}.
+    peerOpener: async () => {
+      const data = await request('peerOpener')
+      const sessionId = text(data.sessionId)
+      if (sessionId === '') return undefined
+      return { sessionId, sessionFile: text(data.sessionFile) }
+    },
+    peerMessage: async (to, message, data) => {
+      const reply = await request('peerMessage', { to, message, data })
+      const requestId = text(reply.requestId)
+      if (requestId === '') {
+        throw new RpcError('bad_reply', 'peerMessage reply without a request id')
+      }
+      return requestId
     },
     onComplete: (handler) => events.on(COMPLETE_EVENT, (data) => {
       const completion = parseCompletion(data)

@@ -42,7 +42,7 @@ Errors are `ToolkitError` subclasses with the distinction of the exit codes of t
 
 ## Run regulation
 
-`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p007` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session, and the idle watch reads the activity of a run from its status.
+`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p010` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session, the idle watch reads the activity of a run from its status, and the coordinator comes from `peer.open`.
 
 A stage is a `Stage` of `src/core/stage.ts`, registered in `src/stages/registry.ts`; `AGENTS.md` of the repository root gives the layout of the stage tasks.
 
@@ -191,6 +191,14 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - An agent that moved on while the watch still sees its episode, say after a failed poll, is asked about again only after the threshold.
 - An idle moderator pauses the run: no one else could take its question. A stopped moderator gets no escalations, which the ledger tells once per episode, also when it stopped after its answer.
 - The ledger tells whether the text of the watch went out, waits for a free session or failed to launch; a deferred text tells it again when it goes out.
+
+### Coordinator
+
+- In pi-web the session that opened the regulation session by `peer.open` of pi-subagents is the coordinator of the run: the start reads it by the RPC `peerOpener` and keeps it as `coordinator` of `state.json`.
+- The terminal, a session opened by hand and a failed read give a run without a coordinator; the ledger tells which at the start. pi-web is told by its `ask_user`: pi-web without it counts as the terminal.
+- `/mega-slam coordinator` prints the session id and the session file of the coordinator.
+- Once the run is done and settled – no effect queued, no pause, no agent stopping or dropping its request – `peerMessage` queues the outcome for the coordinator, which takes it while its session is open: the path of `ledger.md` and its lines from the entry of the last stage, cut to their tail when long, with `data` `{ type: "mega-slam.outcome", version: 1, runRel, runDir }`.
+- The ledger tells the request id of the queued outcome or why it failed. A reopened done run sends the outcome it has not sent; a crash or a close of the session right after the send may send it twice.
 
 ## Build, tests and linters
 

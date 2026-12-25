@@ -9,7 +9,7 @@ set -uo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
 releases='https://github.com/megalomania428/update-graves/releases/download'
 pi_url=${MS_PI_URL:-${releases}/pi-v0.85.1p004/pi-0_85_1-p004.tgz}
-subagents_tgz='pi-subagents-v0.69.0p007/pi-subagents-0_69_0-p007.tgz'
+subagents_tgz='pi-subagents-v0.69.0p010/pi-subagents-0_69_0-p010.tgz'
 subagents_url=${MS_SUBAGENTS_URL:-${releases}/${subagents_tgz}}
 
 run_step() {
