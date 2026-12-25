@@ -12,7 +12,7 @@ import { ledgerHeader } from '../src/core/ledger.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
 import { RunController, type ControllerDeps } from '../src/core/run.ts'
 import type {
-  Completion, Launch, RunActivity, Subagents, SupervisorRequest
+  Completion, Launch, RunActivity, RunTurns, Subagents, SupervisorRequest
 } from '../src/core/rpc.ts'
 import type { StageRegistry, UiContext } from '../src/core/stage.ts'
 import {
@@ -84,8 +84,10 @@ export function validSetup (overrides: Partial<SetupConfig> = {}): SetupConfig {
     ...overrides
   }
 }
+type Method =
+  'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'activity' | 'turns' | 'reply'
 interface Call {
-  method: 'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'activity' | 'reply'
+  method: Method
   id: string
   text: string
   runId?: string
@@ -116,7 +118,9 @@ export class FakeSubagents implements Subagents {
 
   ping = async (): Promise<Record<string, unknown>> =>
     ({
-      capabilities: { callerOwnedRuns: true, supervisorReply: true, statusActivity: {} }
+      capabilities: {
+        callerOwnedRuns: true, supervisorReply: true, statusActivity: {}, statusTurns: {}
+      }
     })
 
   spawn = async (agent: string, task: string): Promise<Launch> => {
@@ -152,6 +156,12 @@ export class FakeSubagents implements Subagents {
     if (this.activityGate !== undefined) await this.activityGate
     if (this.activityError !== undefined) throw this.activityError
     return this.activityValue
+  }
+
+  turnsValue: RunTurns = { total: 0, items: [] }
+  turns = async (id: string, count: number): Promise<RunTurns> => {
+    this.calls.push({ method: 'turns', id, text: String(count) })
+    return this.turnsValue
   }
 
   reply = async (runId: string, replyTo: string, message: string): Promise<void> => {

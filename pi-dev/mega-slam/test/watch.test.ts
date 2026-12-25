@@ -65,7 +65,9 @@ function testHost (): TestHost {
     rpc: subagents,
     now: () => new Date(at(clock.minutes)),
     save: async () => { saves.push(lines.length) },
-    interrupt: async () => false
+    interrupt: async () => false,
+    request: async () => undefined,
+    pause: async () => undefined
   }
   return { host, subagents, lines, saves, clock }
 }

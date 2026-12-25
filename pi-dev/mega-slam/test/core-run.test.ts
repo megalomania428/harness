@@ -2699,3 +2699,208 @@ void test('a pause a stop sets tells the watchers too', async () => {
   assert.ok((seen.at(-1) ?? '').includes('мог начаться'))
   controller.close()
 })
+// A turn a watcher interrupted whose end came in a pause; continue resumes it, with the
+// text of the watcher, after the given failure of the next launch.
+async function pausedWatchTurn (
+  fail?: Error
+): Promise<{ built: BuiltRun, ledger: string }> {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    paused: 'test',
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const pending = built.state.agents[AGENT].pending
+  assert.ok(pending !== undefined)
+  pending.watchFor = 'seed-1'
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 3_600_000,
+      tick: async () => undefined,
+      resumeText: async (_host, key) => key === AGENT ? 'текст надзора' : undefined
+    }]
+  })
+  controller.start()
+  built.subagents.complete('seed-1', '', PAUSED)
+  await settle(controller)
+  assert.equal(controller.snapshot.agents[AGENT].pending?.interrupted, true)
+  built.subagents.failNext = fail
+  await controller.resume()
+  await settle(controller)
+  controller.close()
+  return { built, ledger: await readFile(join(built.runDir, 'ledger.md'), 'utf8') }
+}
+void test('the text of a watcher resumes the turn a pause took over', async () => {
+  const { built, ledger } = await pausedWatchTurn()
+  const resumes = built.subagents.calls.filter((call) => call.method === 'resume')
+  assert.equal(resumes.at(-1)?.text, 'текст надзора')
+  assert.ok(ledger.includes(`${AGENT}: текст надзора отправлен`))
+})
+void test('the line of a watcher text never claims a launch that did not start',
+  async () => {
+    const busy = await pausedWatchTurn(new RpcError('failed', 'session busy'))
+    assert.ok(busy.ledger.includes(
+      `${AGENT}: текст надзора отложен до свободной сессии`))
+    assert.ok(!busy.ledger.includes(`${AGENT}: текст надзора отправлен`))
+    const failed = await pausedWatchTurn(new RpcError('failed', 'no such session'))
+    assert.ok(failed.ledger.includes(`${AGENT}: текст надзора не отправлен`))
+  })
+void test('a deferred text of a watcher that later fails to launch is cancelled',
+  async () => {
+    const built = await buildRun({
+      stage: { id: 'inspection', data: {} },
+      setup: validSetup(),
+      worktree: true,
+      paused: 'test',
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const pending = built.state.agents[AGENT].pending
+    assert.ok(pending !== undefined)
+    pending.watchFor = 'seed-1'
+    // The session is busy at continue and gone when the poll sends the text again.
+    const failures = [
+      new RpcError('failed', 'session busy'),
+      new RpcError('failed', 'no such session')
+    ]
+    const resume = built.subagents.resume
+    built.subagents.resume = async (id, message) => {
+      const failure = failures.shift()
+      if (failure !== undefined) throw failure
+      return await resume(id, message)
+    }
+    const controller = built.controller(STAGES, {
+      pollMs: 5,
+      watchers: [{
+        periodMs: 3_600_000,
+        tick: async () => undefined,
+        resumeText: async (_host, key) => key === AGENT ? 'текст надзора' : undefined
+      }]
+    })
+    controller.start()
+    built.subagents.complete('seed-1', '', PAUSED)
+    await settle(controller)
+    await controller.resume()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    await settle(controller)
+    controller.close()
+    assert.deepEqual(failures, [])
+    const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+    assert.ok(ledger.includes(`${AGENT}: текст надзора отложен до свободной сессии`))
+    assert.ok(ledger.includes(`${AGENT}: текст надзора не отправлен: запуск не удался`))
+  })
+void test('the answer of a watcher that outlives a reload leaves state.json alone',
+  async () => {
+    const built = await buildRun({
+      stage: { id: 'inspection', data: {} },
+      setup: validSetup(),
+      worktree: true,
+      agents: [{
+        role: 'scout',
+        model: WORKER,
+        running: { purpose: 'watch:idle:x', template: IDLE, stage: 'watch' }
+      }]
+    })
+    let open = (): void => undefined
+    const gate = new Promise<void>((resolve) => { open = () => { resolve() } })
+    let reached = (): void => undefined
+    const inside = new Promise<void>((resolve) => { reached = () => { resolve() } })
+    const controller = built.controller(STAGES, {
+      watchers: [{
+        periodMs: 3_600_000,
+        tick: async () => undefined,
+        answered: async () => {
+          reached()
+          await gate
+          return true
+        }
+      }]
+    })
+    controller.start()
+    built.subagents.complete('seed-1', WAIT)
+    await inside
+    // The reload: the new controller owns state.json from here on.
+    controller.close()
+    const before = await readFile(statePath(built.runDir), 'utf8')
+    open()
+    await settle(controller)
+    assert.equal(await readFile(statePath(built.runDir), 'utf8'), before)
+  })
+void test('a request a watcher queued before a reload stays for the new controller',
+  async () => {
+    const built = await buildRun({
+      stage: { id: 'inspection', data: {} },
+      setup: validSetup(),
+      worktree: true,
+      agents: [{
+        role: 'scout',
+        model: WORKER,
+        running: { purpose: 'watch:idle:x', template: IDLE, stage: 'watch' }
+      }]
+    })
+    let open = (): void => undefined
+    const gate = new Promise<void>((resolve) => { open = () => { resolve() } })
+    let reached = (): void => undefined
+    const inside = new Promise<void>((resolve) => { reached = () => { resolve() } })
+    const controller = built.controller(STAGES, {
+      watchers: [{
+        periodMs: 3_600_000,
+        tick: async () => undefined,
+        answered: async (host) => {
+          // Another escalation waits in the queue for the agent that just answered.
+          await host.request({ ...SCOUT, purpose: 'watch:idle:y' })
+          reached()
+          await gate
+          return true
+        }
+      }]
+    })
+    controller.start()
+    built.subagents.complete('seed-1', WAIT)
+    await inside
+    controller.close()
+    const before = await readFile(statePath(built.runDir), 'utf8')
+    const calls = built.subagents.calls.length
+    open()
+    await settle(controller)
+    assert.equal(await readFile(statePath(built.runDir), 'utf8'), before)
+    assert.deepEqual(built.subagents.calls.slice(calls), [])
+  })
+void test('a turn of the watch a reload closed under its watcher is not resumed',
+  async () => {
+    const built = await buildRun({
+      stage: { id: 'inspection', data: {} },
+      setup: validSetup(),
+      worktree: true,
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const pending = built.state.agents[AGENT].pending
+    assert.ok(pending !== undefined)
+    pending.watchFor = 'seed-1'
+    let open = (): void => undefined
+    const gate = new Promise<void>((resolve) => { open = () => { resolve() } })
+    let reached = (): void => undefined
+    const inside = new Promise<void>((resolve) => { reached = () => { resolve() } })
+    const controller = built.controller(STAGES, {
+      watchers: [{
+        periodMs: 3_600_000,
+        tick: async () => undefined,
+        interrupted: async () => {
+          reached()
+          await gate
+          return false
+        }
+      }]
+    })
+    controller.start()
+    built.subagents.complete('seed-1', '', PAUSED)
+    await inside
+    // The reload: the new controller owns state.json from here on.
+    controller.close()
+    const before = await readFile(statePath(built.runDir), 'utf8')
+    const calls = built.subagents.calls.length
+    open()
+    await settle(controller)
+    assert.equal(await readFile(statePath(built.runDir), 'utf8'), before)
+    assert.deepEqual(built.subagents.calls.slice(calls), [])
+  })

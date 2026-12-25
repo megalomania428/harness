@@ -110,6 +110,22 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - A watcher interrupts an agent through the controller, which saves the intent first: the interrupted turn is no Stop of the human and, unless a watcher takes the agent over, goes on as after a pause.
 - An intent of a watcher saved before a restart interrupts the still running turn again; an agent a watcher took over stays with it across a restart, and a lost completion of the interrupt is found by the status poll.
 
+### Moderator escalation
+
+- `src/watch/escalation.ts` asks the moderator once per open idle episode outside a pause, with a summary of the role, the assignment, the state and the last turns.
+- The turns come from the turns view of status, so the extension needs `statusTurns` of pi-subagents.
+- A turn shows its tools with durations and outcomes and the growth of its context, the input tokens with the cached ones; the times of a parallel batch are marked approximate.
+- The request waits in the queue while the moderator answers another one; its answer goes to the watch, not to a stage, and a request the core gives up on pauses the run.
+- `wait` asks again with a fresh summary once the episode outlasts the threshold after the answer; `details` gives 15, then 50 turns, and after 50 counts as `wait`.
+- `prompt` interrupts the agent and resumes it in its own session with the prompt and a reminder to finish its assignment, also when a pause or a restart came between; the reason and the prompt go to `ledger.md`.
+- A stopped agent, a run stopped by `stop` and an agent that moved on before the answer are neither interrupted nor resumed; the refusal goes to `ledger.md`.
+- A turn a stop ended instead of the interrupt gets no prompt: the run pauses as after a Stop of the human.
+- A request still queued for an episode that has closed leaves the queue.
+- Without a status reply no action is taken on the answer and the episode asks again after the threshold. A turn a pause interrupted needs no status: `prompt` waits for continue, other answers end the escalation.
+- An agent that moved on while the watch still sees its episode, say after a failed poll, is asked about again only after the threshold.
+- An idle moderator pauses the run: no one else could take its question. A stopped moderator gets no escalations, which the ledger tells once per episode, also when it stopped after its answer.
+- The ledger tells whether the text of the watch went out, waits for a free session or failed to launch; a deferred text tells it again when it goes out.
+
 ## Build, tests and linters
 
 The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi. `scripts/check.sh` runs every check in the image `ghcr.io/megalomania428/node-builder:latest`, see `AGENTS.md` in the repository root.
