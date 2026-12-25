@@ -510,8 +510,11 @@ A session takes a request of another session of the same user through the superv
 - A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle` or `limit`); the request is still taken.
 - A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
 - A taken request waiting for a reply is a visible card with a model turn that names the sender, its file, cwd and parent sessions; `subagent_supervisor({ action: "reply", replyTo })` answers it into `replies/` of the same channel, and `to` also takes the sender's session id. A progress update gets no card.
+  - A busy receiver gets the card once the work under way ends: it is queued as a follow-up and steers nothing.
+    - Stop of that work drops the queued card in Pi; once the session settles, the card goes into the history without a turn, and the model sees it with the next prompt.
+  - A request without `expiresAt` waits for its reply however long the receiver stays busy.
 - Every taken request but the [code messages and notes](#peer-code-messages) is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`).
-  - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when waiting for a reply and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
+  - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when the request waits for a reply and has one, and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
 - Sessions that watch the whole channel root take peer requests: not child-safe fanout, and on macOS only while the channel polls, so an idle session there may not take a request until its channel polls again.
 - The sender is the session whose file the request names: the check proves that this file exists and starts with a session header, not that the writer of the request is that session. Any process of the same user can name any session file it knows; what the check stops is a request naming its sender, run or child in other fields.
 
@@ -537,6 +540,21 @@ The code of a session writes to a peer without a turn of either model through RP
   - A receiver without a session file, as with `--no-session`, keeps the note in memory only.
   - The receiver emits a note as `subagent:peer-message` too, with `kind: "note"`, the text as `message` and `entryId` of the entry when known.
 - A receiver without this feature takes either as a plain progress update of a peer, emitted as `subagent:peer-request`.
+
+## Peer questions
+
+The code of a session asks the model of a peer through RPC `peerAsk` (`ping` `capabilities.peerAsks`) and gets the reply as an event. Models have no tool for asking; the peer's model answers with `subagent_supervisor` `reply`.
+
+- `peerAsk` takes `to`, `reason` – `need_decision` or `interview_request` – a `message`, which only an interview may leave out, and an optional JSON object `interview`.
+- It queues a [peer request](#peer-requests) waiting for a reply and answers `{ requestId }` once the file is written, with the checks of `to`, of the caller's session file and of 64 KiB of [code messages](#peer-code-messages).
+- The request has no `expiresAt`: a busy peer takes it once the work under way ends, a closed one when it opens again.
+- The asking runtime checks for the reply every 250 ms, emits `subagent:peer-reply` (`ping` `events.peerReply`) once and removes the reply file.
+  - The event has `requestId`, `to`, `reason`, `status`, `message` and, for an interview that was not refused, `structuredReply` or `structuredReplyParseError` parsed as for `contact_supervisor`.
+  - `status` is `refused` when the peer could not verify the sender and answered `Request refused: …`, otherwise `replied`.
+- Only the runtime that asked watches for the reply: a reply that comes after it reloaded or closed stays in the channel without an event.
+- On macOS an idle peer takes the question only while its channel is polled, as any [peer request](#peer-requests).
+- While a question waits for its reply, the end-of-turn drain of a peer without UI (print mode) does not wait for its background work, as with any pending request.
+- A PI WEB hosted child has no `subagent_supervisor` tool and child-safe fanout takes no peer requests, so a question to either never gets a reply.
 
 ## Orca progress tabs (experimental observer)
 

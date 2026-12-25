@@ -774,6 +774,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
 		state,
 		supervisorReply: (input) => supervisorChannel.reply(input),
+		peerAsk: (input) => supervisorChannel.askPeer(input),
 	});
 
 
@@ -1151,8 +1152,12 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		herdrStatusBridge.agentStarted();
 	});
 
+	pi.on("message_end", (event) => {
+		supervisorChannel.peerCardShown(event.message);
+	});
 	pi.on("agent_settled", () => {
 		resumeWidgetsAfterCompaction();
+		supervisorChannel.resendLostPeerCards();
 	});
 
 	pi.on("session_before_compact", (event) => {

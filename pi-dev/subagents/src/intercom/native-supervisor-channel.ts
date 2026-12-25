@@ -5,7 +5,7 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
-import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
+import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
 import { writeAtomicJson } from "../shared/atomic-json.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
 import { ensureSessionFileWritten, peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
@@ -30,6 +30,8 @@ const MAX_MESSAGE_BYTES = 64 * 1024;
 const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
 const CHANNEL_POLL_MS = Math.min(POLL_INTERVAL_MS, 500);
 const CHANNEL_SAFETY_POLL_MS = 5000;
+// As often as a child waiting for its supervisor's reply looks.
+const PEER_REPLY_POLL_MS = 250;
 const STALE_EMPTY_CHANNEL_AGE_MS = 60 * 1000;
 const STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS = 60 * 1000;
 const MAX_SUPERVISOR_REQUEST_CORRELATIONS = 256;
@@ -88,6 +90,8 @@ interface SupervisorReply {
 	requestId: string;
 	createdAt: number;
 	message: string;
+	/** Set on the refusal of a peer request whose sender could not be verified. */
+	refused?: true;
 }
 
 interface ContactSupervisorParams {
@@ -153,16 +157,20 @@ export type PeerDelivery =
 	| { kind: "message"; data?: unknown }
 	| { kind: "note"; level: PeerNoteLevel; details?: string };
 
+/** A question of a peer's code to the receiver's model, which answers it with `subagent_supervisor` `reply`. */
+interface PeerAsk {
+	reason: "need_decision" | "interview_request";
+	interview?: unknown;
+}
+
+/** A request of this session's code for a peer: a message or note without a reply, or a question to its model. */
+export type PeerRequestInput = { to: string; message: string } & ({ delivery: PeerDelivery } | { ask: PeerAsk });
+
 /**
  * Queue a request of this session's code in the channel of the peer session `to` and answer its id.
  * Nothing waits: a closed session takes it when it opens again, unless it closed before Pi wrote its file.
  */
-export function sendPeerRequest(input: {
-	to: string;
-	senderFile: string;
-	message: string;
-	delivery: PeerDelivery;
-}): string {
+export function sendPeerRequest(input: PeerRequestInput & { senderFile: string }): string {
 	const requestId = randomUUID();
 	// Strictly increasing, so that a receiver taking several at once keeps the order they were sent in.
 	lastPeerRequestCreatedAt = Math.max(Date.now(), lastPeerRequestCreatedAt + 1);
@@ -170,12 +178,14 @@ export function sendPeerRequest(input: {
 		type: "subagent.supervisor.request",
 		id: requestId,
 		createdAt: lastPeerRequestCreatedAt,
-		reason: "progress_update",
+		reason: "ask" in input ? input.ask.reason : "progress_update",
 		message: input.message,
-		expectsReply: false,
+		// A question has no `expiresAt`: it waits for its reply however long the receiver stays busy.
+		expectsReply: "ask" in input,
 		orchestratorSessionId: input.to,
 		sender: { sessionFile: input.senderFile },
-		peerDelivery: input.delivery,
+		...("ask" in input && input.ask.interview !== undefined ? { interview: input.ask.interview } : {}),
+		...("delivery" in input ? { peerDelivery: input.delivery } : {}),
 	};
 	// Measured as `writeAtomicJson` writes the file.
 	const serialized = JSON.stringify(request, null, 2);
@@ -206,6 +216,19 @@ function requestPath(channelDir: string, requestId: string): string {
 
 function replyPath(channelDir: string, requestId: string): string {
 	return path.join(channelDir, REPLIES_DIR, `${safeSegment(requestId)}.json`);
+}
+
+/** The reply in `file` to the request `requestId`; nothing while there is no such reply. */
+function readPeerReply(file: string, requestId: string): SupervisorReply | undefined {
+	// A stat while the reply is not there yet; the file is read only once it exists.
+	if (!fs.existsSync(file)) return undefined;
+	try {
+		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<SupervisorReply>;
+		if (parsed.type !== "subagent.supervisor.reply" || parsed.requestId !== requestId || typeof parsed.message !== "string") return undefined;
+		return parsed as SupervisorReply;
+	} catch {
+		return undefined;
+	}
 }
 
 function reasonHeading(reason: SupervisorReason): string {
@@ -555,6 +578,8 @@ type SupervisorRequestLifecycleObserver = (request: PendingSupervisorRequest, li
 function requestExpiresAt(request: SupervisorRequest, now: number): number {
 	const expiresAt = (request as { expiresAt?: unknown }).expiresAt;
 	if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) return expiresAt;
+	// A peer's question waits for its reply however long the receiver stays busy.
+	if (request.sender !== undefined) return Number.POSITIVE_INFINITY;
 	return Number.isFinite(request.createdAt) ? request.createdAt + askTimeoutMs() : now;
 }
 
@@ -643,13 +668,14 @@ function requestVisibleText(request: PendingSupervisorRequest): string {
 	return lines.join("\n").trimEnd();
 }
 
-function writeReply(request: PendingSupervisorRequest, message: string): SupervisorReply {
+function writeReply(request: PendingSupervisorRequest, message: string, refused = false): SupervisorReply {
 	if (!message.trim()) throw new Error("message is required for supervisor replies.");
 	const reply: SupervisorReply = {
 		type: "subagent.supervisor.reply",
 		requestId: request.id,
 		createdAt: Date.now(),
 		message: message.trim(),
+		...(refused ? { refused: true as const } : {}),
 	};
 	writeAtomicJson(replyPath(request.channelDir, request.id), reply);
 	removeRequestFile(request.requestFile);
@@ -663,7 +689,7 @@ function refusePeerRequest(request: PendingSupervisorRequest, reason: string): v
 		return;
 	}
 	try {
-		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`);
+		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`, true);
 	} catch (error) {
 		console.error(`Failed to refuse peer request ${request.id}:`, error);
 		removeRequestFile(request.requestFile);
@@ -826,6 +852,15 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
 	/** The calling code answers a pending request (RPC `reply`); throws when there is no such request. */
 	reply: (input: { runId: string; replyTo: string; message: string }) => { replyTo: string; runId: string; agent: string };
+	/**
+	 * Queue a request of this session's code for a peer as `sendPeerRequest` does. While this runtime lives,
+	 * the reply to a question goes to this session's code once as `subagent:peer-reply`.
+	 */
+	askPeer: (input: PeerRequestInput & { senderFile: string }) => string;
+	/** Pi put a message into the history (`message_end`): a peer's question card there is shown. */
+	peerCardShown: (message: { role?: string; customType?: string; details?: unknown }) => void;
+	/** The session settled (`agent_settled`): cards of peers' questions Pi dropped from its queue go once into the history without a turn. */
+	resendLostPeerCards: () => void;
 } {
 	const watch = deps.watch ?? fs.watch;
 	const timers = deps.timers ?? globalThis;
@@ -840,13 +875,14 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		runState(request).asyncJobs.get(request.runId)?.callerOwned === true || deps.isCallerOwnedRun?.(request.runId) === true;
 	/** Every taken peer request goes to the code with its verified sender. */
 	const emitPeerRequest = (request: PendingSupervisorRequest, sender: PeerSender): void => {
+		const expiresAt = requestExpiresAt(request, Date.now());
 		(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REQUEST_EVENT, {
 			requestId: request.id,
 			reason: request.reason,
 			message: request.message,
 			...(request.interview !== undefined ? { interview: request.interview } : {}),
 			expectsReply: request.expectsReply,
-			...(request.expectsReply ? { expiresAt: requestExpiresAt(request, Date.now()) } : {}),
+			...(request.expectsReply && Number.isFinite(expiresAt) ? { expiresAt } : {}),
 			sender,
 		});
 	};
@@ -863,6 +899,42 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		});
 	};
 	const pending = new Map<string, PendingSupervisorRequest>();
+	/** Cards of peers' questions sent to Pi and not yet in the history: Stop drops queued messages without a word. */
+	const peerCardsInQueue = new Map<string, Parameters<ExtensionAPI["sendMessage"]>[0]>();
+	/** Questions of this session's code to peers' models by request id, until their replies come. */
+	const outgoingAsks = new Map<string, { to: string; reason: PeerAsk["reason"]; replyFile: string }>();
+	let askPoller: ReturnType<typeof setInterval> | undefined;
+	/** Only the asking session reads a peer's reply, so its file goes once the code has it. */
+	const deliverPeerReplies = (): void => {
+		for (const [requestId, ask] of outgoingAsks) {
+			const reply = readPeerReply(ask.replyFile, requestId);
+			if (!reply) continue;
+			outgoingAsks.delete(requestId);
+			const refused = reply.refused === true;
+			const structured = ask.reason === "interview_request" && !refused ? parseStructuredReply(reply.message) : undefined;
+			try {
+				(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REPLY_EVENT, {
+					requestId,
+					to: ask.to,
+					reason: ask.reason,
+					status: refused ? "refused" : "replied",
+					message: reply.message,
+					...(structured ? (structured.error ? { structuredReplyParseError: structured.error } : { structuredReply: structured.value }) : {}),
+				});
+			} catch (error) {
+				console.error(`Failed to deliver the peer reply to request ${requestId}:`, error);
+			}
+			try {
+				fs.rmSync(ask.replyFile, { force: true });
+			} catch (error) {
+				console.error(`Failed to remove the peer reply file ${ask.replyFile}:`, error);
+			}
+		}
+		if (outgoingAsks.size === 0 && askPoller) {
+			timers.clearInterval(askPoller);
+			askPoller = undefined;
+		}
+	};
 	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
 	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
 		if (!request.toolCallId) return undefined;
@@ -997,10 +1069,12 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			pending.set(request.id, request);
 			markForegroundSupervisorAttention(request, state);
 			const callerOwned = !request.peer && callerOwnedRun(request);
+			// A peer's question waits until the work under way ends instead of steering that work.
+			const turn = request.peer ? { triggerTurn: true, deliverAs: "followUp" as const } : { triggerTurn: !callerOwned };
 			// The ask is already queued above. A sendMessage failure (no UI, stale context) must not
 			// lose it, and must not abort the loop before the remaining asks register.
 			try {
-				pi.sendMessage({
+				const card = {
 					customType: request.peer ? PEER_REQUEST_MESSAGE_TYPE : SUPERVISOR_REQUEST_MESSAGE_TYPE,
 					content: requestVisibleText(request),
 					display: true,
@@ -1015,7 +1089,10 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 						requestBody: request.message,
 						replyHint: supervisorReplyHint(request.id),
 					},
-				}, { triggerTurn: !callerOwned });
+				};
+				// Before sending: an idle session puts the card into the history while sendMessage runs.
+				if (request.peer) peerCardsInQueue.set(request.id, card);
+				pi.sendMessage(card, turn);
 			} catch (error) {
 				console.error(`Failed to surface supervisor request ${request.id} as a user turn:`, error);
 			}
@@ -1105,6 +1182,37 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 
 	return {
 		registerTools: registerParentTools,
+		askPeer: (input) => {
+			const requestId = sendPeerRequest(input);
+			if (!("ask" in input)) return requestId;
+			outgoingAsks.set(requestId, { to: input.to, reason: input.ask.reason, replyFile: replyPath(resolvePeerChannelDir(input.to), requestId) });
+			if (!askPoller) {
+				askPoller = timers.setInterval(deliverPeerReplies, PEER_REPLY_POLL_MS);
+				askPoller.unref?.();
+			}
+			return requestId;
+		},
+		peerCardShown: (message) => {
+			if (message.role !== "custom" || message.customType !== PEER_REQUEST_MESSAGE_TYPE) return;
+			const requestId = (message.details as { requestId?: unknown } | undefined)?.requestId;
+			if (typeof requestId === "string") peerCardsInQueue.delete(requestId);
+		},
+		resendLostPeerCards: () => {
+			for (const [requestId, card] of peerCardsInQueue) {
+				if (!pending.has(requestId)) {
+					peerCardsInQueue.delete(requestId);
+					continue;
+				}
+				// Stop is respected: the card is shown, and the model answers it with the next prompt. Pi tells
+				// extensions nothing of a message appended outside a run, so the card comes again only once.
+				peerCardsInQueue.delete(requestId);
+				try {
+					pi.sendMessage(card, { triggerTurn: false });
+				} catch (error) {
+					console.error(`Failed to show peer request ${requestId} again:`, error);
+				}
+			}
+		},
 		reply: (input) => {
 			poll();
 			const request = pending.get(input.replyTo);
@@ -1188,6 +1296,10 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			safetyPoller = undefined;
 			if (deferredWatcherRefresh) timers.clearImmediate(deferredWatcherRefresh);
 			deferredWatcherRefresh = undefined;
+			if (askPoller) timers.clearInterval(askPoller);
+			askPoller = undefined;
+			outgoingAsks.clear();
+			peerCardsInQueue.clear();
 			pending.clear();
 			requestCorrelations.clear();
 			seenFiles.clear();

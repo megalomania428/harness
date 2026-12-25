@@ -145,10 +145,12 @@ describe("subagent extension RPC bridge", () => {
 			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
 			{ version: 1 },
 		);
-		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown }; events?: { peerMessage?: string } } }).data;
-		assert.ok(peerPing.methods?.includes("peerMessage") && peerPing.methods.includes("peerNote"));
+		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown; peerAsks?: unknown }; events?: { peerMessage?: string; peerReply?: string } } }).data;
+		assert.ok(peerPing.methods?.includes("peerMessage") && peerPing.methods.includes("peerNote") && peerPing.methods.includes("peerAsk"));
 		assert.deepEqual(peerPing.capabilities?.peerMessages, { version: 1 });
+		assert.deepEqual(peerPing.capabilities?.peerAsks, { version: 1 });
 		assert.equal(peerPing.events?.peerMessage, "subagent:peer-message");
+		assert.equal(peerPing.events?.peerReply, "subagent:peer-reply");
 
 		bridge.dispose();
 	});

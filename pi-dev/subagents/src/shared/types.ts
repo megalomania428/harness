@@ -2393,6 +2393,8 @@ export const SUBAGENT_SUPERVISOR_REQUEST_EVENT = "subagent:supervisor-request";
 export const SUBAGENT_PEER_REQUEST_EVENT = "subagent:peer-request";
 /** A message or note of a peer's code (RPC `peerMessage`, `peerNote`) with its verified sender. */
 export const SUBAGENT_PEER_MESSAGE_EVENT = "subagent:peer-message";
+/** The reply of a peer's model to a question of this session's code (RPC `peerAsk`). */
+export const SUBAGENT_PEER_REPLY_EVENT = "subagent:peer-reply";
 export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
 export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
 export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";

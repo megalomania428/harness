@@ -7,7 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir, sendPeerRequest } from "../../src/intercom/native-supervisor-channel.ts";
 import { ensureSessionFileWritten, MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
 import { PEER_NOTE_ENTRY_TYPE, PEER_REQUEST_MESSAGE_TYPE, SUPERVISOR_REPLY_ENTRY_TYPE } from "../../src/intercom/supervisor-ui.ts";
-import { SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
+import { SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
 
 const cleanup: string[] = [];
 
@@ -71,9 +71,9 @@ interface Tool {
 	execute: (id: string, params: unknown) => Promise<{ details?: Record<string, unknown> }>;
 }
 
-function receiver(input: { sessionFile?: string; appendFails?: boolean; noContext?: boolean } = {}) {
+function receiver(input: { sessionFile?: string; appendFails?: boolean; noContext?: boolean; timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate"> } = {}) {
 	const sessionId = `session-${randomUUID()}`;
-	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean } }> = [];
+	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean; deliverAs?: string } }> = [];
 	const events: Array<{ channel: string; data: Record<string, unknown> }> = [];
 	const entries: Array<{ customType: string; data: Record<string, unknown>; fileWritten: boolean }> = [];
 	const tools: Tool[] = [];
@@ -93,7 +93,7 @@ function receiver(input: { sessionFile?: string; appendFails?: boolean; noContex
 	const pi = {
 		getAllTools: () => tools,
 		registerTool: (tool: Tool) => { tools.push(tool); },
-		sendMessage: (message: typeof sent[number]["message"], options?: { triggerTurn?: boolean }) => { sent.push({ message, options }); },
+		sendMessage: (message: typeof sent[number]["message"], options?: typeof sent[number]["options"]) => { sent.push({ message, options }); },
 		appendEntry: (customType: string, data: Record<string, unknown>) => {
 			entries.push({ customType, data, fileWritten: input.sessionFile ? fs.existsSync(input.sessionFile) : false });
 			// Pi adds an entry to memory before writing it to the session file.
@@ -104,7 +104,7 @@ function receiver(input: { sessionFile?: string; appendFails?: boolean; noContex
 			on: () => () => {},
 		},
 	};
-	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, input.noContext ? null : ctx), { platform: "darwin" });
+	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, input.noContext ? null : ctx), { platform: "darwin", ...(input.timers ? { timers: input.timers } : {}) });
 	return { sessionId, channel, sent, events, entries, tools };
 }
 
@@ -249,7 +249,7 @@ describe("peer requests on the supervisor channel", () => {
 			assert.equal(sent.length, 1);
 			const card = sent[0]!;
 			assert.equal(card.message.customType, PEER_REQUEST_MESSAGE_TYPE);
-			assert.deepEqual(card.options, { triggerTurn: true });
+			assert.deepEqual(card.options, { triggerTurn: true, deliverAs: "followUp" });
 			assert.match(card.message.content ?? "", new RegExp(`Sender session: ${fork.id}`));
 			assert.ok((card.message.content ?? "").includes(`- ${origin.id} (file ${origin.file}, cwd ${dir})`));
 			assert.doesNotMatch(card.message.content ?? "", /claimed/);
@@ -265,6 +265,7 @@ describe("peer requests on the supervisor channel", () => {
 			assert.equal(event.data.message, "Please decide");
 			assert.equal(event.data.reason, "need_decision");
 			assert.equal(event.data.expectsReply, true);
+			assert.equal(event.data.expiresAt, undefined);
 			assert.equal((event.data.sender as PeerSender).sessionId, fork.id);
 			assert.equal(events.some((candidate) => candidate.channel !== SUBAGENT_PEER_REQUEST_EVENT), false);
 			assert.equal(channel.pending.has(request.id), true);
@@ -330,8 +331,9 @@ describe("peer requests on the supervisor channel", () => {
 			assert.equal(sent.length, 0);
 			assert.equal(events.length, 0);
 			assert.equal(fs.existsSync(waiting.requestFile), false);
-			const reply = JSON.parse(fs.readFileSync(waiting.replyFile, "utf-8")) as { message?: string };
+			const reply = JSON.parse(fs.readFileSync(waiting.replyFile, "utf-8")) as { message?: string; refused?: boolean };
 			assert.match(reply.message ?? "", /^Request refused: the sender session could not be verified: the sender session file does not exist/);
+			assert.equal(reply.refused, true);
 			assert.equal(fs.existsSync(progress.requestFile), false);
 			assert.equal(fs.existsSync(progress.replyFile), false);
 			assert.equal(channel.hasPendingRequests(), false);
@@ -560,5 +562,97 @@ describe("peer code messages and notes", () => {
 			/Peer request is too large/,
 		);
 		assert.equal(fs.existsSync(resolvePeerChannelDir(to)), false);
+	});
+});
+
+describe("peer questions to a model", () => {
+	it("gives the reply of a peer's model to the asking code once, refusals included", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const ticks: Array<() => void> = [];
+		let stopped = 0;
+		const timers = {
+			setInterval: (callback: () => void) => {
+				ticks.push(callback);
+				return { unref: () => {} };
+			},
+			clearInterval: () => { stopped++; },
+			setImmediate,
+			clearImmediate,
+		};
+		const asker = receiver({ timers: timers as never });
+		const target = receiver();
+		const channelDir = resolvePeerChannelDir(target.sessionId);
+		cleanup.push(channelDir);
+		const interview = { questions: [{ id: "q1", question: "A or B?" }] };
+		const answer = "```json\n{\"q1\":\"A\"}\n```";
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, message: "Pick one", ask: { reason: "interview_request", interview } });
+		const refusedId = asker.channel.askPeer({ to: target.sessionId, senderFile: path.join(dir, "gone.jsonl"), message: "Decide", ask: { reason: "need_decision" } });
+		const replyFile = path.join(channelDir, "replies", `${requestId}.json`);
+		const refusedFile = path.join(channelDir, "replies", `${refusedId}.json`);
+		try {
+			assert.equal(ticks.length, 1, "one poller serves every question");
+			ticks[0]!();
+			assert.equal(asker.events.length, 0, "no event before a reply");
+			assert.equal(stopped, 0, "the poller keeps running while a question waits");
+
+			target.channel.start();
+			assert.equal(target.sent.length, 1);
+			assert.deepEqual(target.sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+			assert.deepEqual(target.sent[0]!.message.details?.interview, interview);
+			await target.tools.find((tool) => tool.name === "subagent_supervisor")!.execute("call", { action: "reply", replyTo: requestId, message: answer });
+			assert.equal(fs.existsSync(replyFile), true);
+			assert.equal(fs.existsSync(refusedFile), true);
+
+			ticks[0]!();
+			const replies = () => asker.events.filter((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT);
+			assert.equal(replies().length, 2);
+			assert.deepEqual(replies().find((event) => event.data.requestId === requestId)?.data, {
+				requestId,
+				to: target.sessionId,
+				reason: "interview_request",
+				status: "replied",
+				message: answer,
+				structuredReply: { q1: "A" },
+			});
+			const refusal = replies().find((event) => event.data.requestId === refusedId)?.data;
+			assert.equal(refusal?.status, "refused");
+			assert.equal(refusal?.reason, "need_decision");
+			assert.match(String(refusal?.message), /^Request refused: the sender session could not be verified/);
+			assert.equal("structuredReply" in (refusal ?? {}), false);
+			assert.equal(fs.existsSync(replyFile), false);
+			assert.equal(fs.existsSync(refusedFile), false);
+			assert.equal(stopped, 1, "the poller stops once no question waits");
+
+			ticks[0]!();
+			assert.equal(replies().length, 2, "each reply comes once");
+			assert.equal(target.events.some((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT), false, "only the asking code gets the reply");
+		} finally {
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("shows a question card Pi dropped from its queue once again without a turn, and not a shown one", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "Decide", ask: { reason: "need_decision" } });
+		sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "Pick", ask: { reason: "need_decision" } });
+		try {
+			target.channel.start();
+			assert.equal(target.sent.length, 2);
+			const [dropped, shown] = target.sent;
+			target.channel.peerCardShown({ role: "custom", ...shown!.message });
+			target.channel.resendLostPeerCards();
+			assert.equal(target.sent.length, 3, "only the card Pi did not show comes again");
+			assert.deepEqual(target.sent[2]!.message, dropped!.message);
+			assert.deepEqual(target.sent[2]!.options, { triggerTurn: false });
+			target.channel.resendLostPeerCards();
+			assert.equal(target.sent.length, 3, "a card comes again only once");
+		} finally {
+			target.channel.dispose();
+		}
 	});
 });
