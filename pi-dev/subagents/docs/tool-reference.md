@@ -510,9 +510,33 @@ A session takes a request of another session of the same user through the superv
 - A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle` or `limit`); the request is still taken.
 - A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
 - A taken request waiting for a reply is a visible card with a model turn that names the sender, its file, cwd and parent sessions; `subagent_supervisor({ action: "reply", replyTo })` answers it into `replies/` of the same channel, and `to` also takes the sender's session id. A progress update gets no card.
-- Every taken request is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`) with `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` for a request waiting for a reply, and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
+- Every taken request but the [code messages and notes](#peer-code-messages) is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`).
+  - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when waiting for a reply and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
 - Sessions that watch the whole channel root take peer requests: not child-safe fanout, and on macOS only while the channel polls, so an idle session there may not take a request until its channel polls again.
 - The sender is the session whose file the request names: the check proves that this file exists and starts with a session header, not that the writer of the request is that session. Any process of the same user can name any session file it knows; what the check stops is a request naming its sender, run or child in other fields.
+
+## Peer code messages
+
+The code of a session writes to a peer without a turn of either model through RPC `peerMessage` and `peerNote` (`ping` `capabilities.peerMessages`). Models have no tool for it.
+
+- Both queue a [peer request](#peer-requests) in the channel of the session id `to` and answer `{ requestId }` once its file is written, without waiting for the receiver.
+  - The request is a progress update without a reply, with `sender.sessionFile` of the calling session and `peerDelivery` naming the kind.
+  - Any non-empty `to` without edge spaces is taken, the caller's own too; a closed session takes the request when it opens again.
+  - A session closed before Pi wrote its file never opens again, so a request to it stays queued.
+  - A queued request is lost if the sender's file is gone when it is taken, as after archiving or deleting that session, or if the temp root of the channels is cleaned.
+- The calling session's file is written out first when Pi has not written it yet, as the receiver reads the sender from its header; if that fails, the call gets `execution_failed`.
+  - A session without a session file, as with `--no-session`, gets `no_active_session`; a request over 64 KiB, as for a child, gets `invalid_params`.
+- A message (`to`, `message`, optional JSON `data`) gets no card and no turn: the receiver emits `subagent:peer-message` (`ping` `events.peerMessage`).
+  - The event has `requestId`, `kind: "message"`, `message`, `data` and the verified `sender`.
+- A note (`to`, `text`, optional `level` – `info` by default, `warning` or `error` – and `details`) is the `custom` entry `pi-subagents.peer-note`.
+  - Its `data` is `{ version: 1, requestId, notice: { text, level, details }, sender }`, and `details` starts with the lines of the verified sender.
+  - Pi never sends a `custom` entry to the model. A terminal draws the note with the entry renderer of this package, PI WEB as a notice card.
+  - The PI WEB card shows up to 8 KiB of the text and 64 KiB of `details` and marks a cut; the entry keeps all of them.
+  - The receiver tries to write out its own session file first when Pi has not, so the note outlives a session closed before its first answer.
+  - If that fails, the note stays in memory until Pi writes the session, and the event is emitted anyway.
+  - A receiver without a session file, as with `--no-session`, keeps the note in memory only.
+  - The receiver emits a note as `subagent:peer-message` too, with `kind: "note"`, the text as `message` and `entryId` of the entry when known.
+- A receiver without this feature takes either as a plain progress update of a peer, emitted as `subagent:peer-request`.
 
 ## Orca progress tabs (experimental observer)
 

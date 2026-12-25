@@ -7,6 +7,10 @@ export const SUPERVISOR_REQUEST_MESSAGE_TYPE = "subagent_supervisor_request";
 export const SUPERVISOR_REPLY_ENTRY_TYPE = "subagent_supervisor_reply";
 /** The card of a peer request whose sender the receiver verified. */
 export const PEER_REQUEST_MESSAGE_TYPE = "subagent_peer_request";
+/** The `custom` entry of a peer note: Pi never sends it to the model, PI WEB shows its `notice` as a card. */
+export const PEER_NOTE_ENTRY_TYPE = "pi-subagents.peer-note";
+const PEER_NOTE_LEVELS = ["info", "warning", "error"] as const;
+export type PeerNoteLevel = typeof PEER_NOTE_LEVELS[number];
 
 export type SupervisorReason = "need_decision" | "interview_request" | "progress_update";
 
@@ -36,6 +40,14 @@ export interface SupervisorReplyEntryData {
 	peer?: { sessionId: string; sessionFile: string };
 	message: string;
 	createdAt: number;
+}
+
+export interface PeerNoteEntryData {
+	version: 1;
+	requestId: string;
+	/** `details` starts with the lines of the verified sender. */
+	notice: { text: string; level: PeerNoteLevel; details: string };
+	sender: PeerSender;
 }
 
 interface SupervisorMessageLike {
@@ -106,6 +118,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isSupervisorReason(value: unknown): value is SupervisorReason {
 	return value === "need_decision" || value === "interview_request" || value === "progress_update";
+}
+
+export function isPeerNoteLevel(value: unknown): value is PeerNoteLevel {
+	return typeof value === "string" && (PEER_NOTE_LEVELS as readonly string[]).includes(value);
 }
 
 function optionalString(value: unknown): boolean {
@@ -260,4 +276,37 @@ export function renderSupervisorReply(
 	const data = replyData(entry.data);
 	if (!data) return undefined;
 	return new SupervisorCardComponent(data.peer ? "↩ Supervisor reply to peer session" : "↩ Supervisor reply to child", replyLines(data, options.expanded), theme, options.expanded);
+}
+
+function peerNoteData(value: unknown): PeerNoteEntryData | undefined {
+	if (!isRecord(value) || value.version !== 1 || typeof value.requestId !== "string" || !isPeerSender(value.sender)) return undefined;
+	const notice = value.notice;
+	if (!isRecord(notice) || typeof notice.text !== "string" || !isPeerNoteLevel(notice.level) || typeof notice.details !== "string") {
+		return undefined;
+	}
+	return {
+		version: 1,
+		requestId: value.requestId,
+		notice: { text: notice.text, level: notice.level, details: notice.details },
+		sender: value.sender,
+	};
+}
+
+/** The terminal view of a peer note; PI WEB draws the same entry from `notice`. */
+export function renderPeerNote(
+	entry: SupervisorEntryLike,
+	options: EntryRenderOptions,
+	theme: Theme,
+): Component | undefined {
+	const data = peerNoteData(entry.data);
+	if (!data) return undefined;
+	const lines = [
+		`Level: ${data.notice.level}`,
+		`Request ID: ${boundedField(data.requestId)}`,
+		"",
+		displayText(data.notice.text, MAX_BODY_CHARS, options.expanded),
+		"",
+		displayText(data.notice.details, MAX_BODY_CHARS, options.expanded),
+	];
+	return new SupervisorCardComponent("✉ Note from peer session", lines, theme, options.expanded);
 }

@@ -16,6 +16,7 @@ import {
 	DIRS,
 	SUBAGENT_ASYNC_COMPLETE_EVENT,
 	SUBAGENT_CHILD_STATUS_EVENT,
+	SUBAGENT_PEER_MESSAGE_EVENT,
 	SUBAGENT_PEER_REQUEST_EVENT,
 	SUBAGENT_PROCESS_TERMINAL_EVENT,
 	SUBAGENT_SUPERVISOR_REQUEST_EVENT,
@@ -26,6 +27,9 @@ import { sanitizeDisplayText, truncateDisplayText } from "../shared/display-text
 import { readStatus } from "../shared/utils.ts";
 import { SubagentParams } from "./schemas.ts";
 import { PEER_OPENER_TYPE } from "../web/peer-open.ts";
+import { sendPeerRequest, type PeerDelivery } from "../intercom/native-supervisor-channel.ts";
+import { ensureSessionFileWritten } from "../intercom/peer-sender.ts";
+import { isPeerNoteLevel } from "../intercom/supervisor-ui.ts";
 import { normalizePublicSubagentExecution } from "./public-execution.ts";
 import { ASYNC_STATUS_SNAPSHOT_KIND, ASYNC_STATUS_SNAPSHOT_VERSION, buildAsyncStatusSnapshotForState } from "../runs/background/async-status-snapshot.ts";
 import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../runs/shared/child-identity.ts";
@@ -35,7 +39,7 @@ export const SUBAGENT_RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
 export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
 export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
 
-export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener"] as const;
+export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener", "peerMessage", "peerNote"] as const;
 export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
 
 export interface SubagentRpcRequestEnvelope {
@@ -477,6 +481,7 @@ function pingData(ctx: ExtensionContext | null) {
 			statusTurns: { version: 1 },
 			peerOpen: { version: 1 },
 			peerRequests: { version: 1 },
+			peerMessages: { version: 1 },
 		},
 		events: {
 			ready: SUBAGENT_RPC_READY_EVENT,
@@ -487,6 +492,7 @@ function pingData(ctx: ExtensionContext | null) {
 			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
 			supervisorRequest: SUBAGENT_SUPERVISOR_REQUEST_EVENT,
 			peerRequest: SUBAGENT_PEER_REQUEST_EVENT,
+			peerMessage: SUBAGENT_PEER_MESSAGE_EVENT,
 		},
 		session: sessionData(ctx),
 	};
@@ -620,6 +626,88 @@ function peerOpenerData(ctx: ExtensionContext): { sessionId: string; sessionFile
 		opener = { sessionId: data.sessionId, sessionFile: data.sessionFile };
 	}
 	return opener;
+}
+
+interface PeerRequestInput {
+	to: string;
+	message: string;
+	delivery: PeerDelivery;
+}
+
+function peerTarget(input: Record<string, unknown>, method: SubagentRpcMethod): string {
+	if (typeof input.to !== "string" || !input.to.trim()) {
+		throw new SubagentRpcError("invalid_params", `RPC ${method} requires a non-empty to.`);
+	}
+	// No session id has edge spaces, and the receiver matches `to` exactly.
+	if (input.to !== input.to.trim()) {
+		throw new SubagentRpcError("invalid_params", `RPC ${method} to must not start or end with spaces.`);
+	}
+	return input.to;
+}
+
+function peerMessageParams(params: unknown): PeerRequestInput {
+	const input = assertRecordParams(params, "peerMessage");
+	const to = peerTarget(input, "peerMessage");
+	if (typeof input.message !== "string" || !input.message.trim()) {
+		throw new SubagentRpcError("invalid_params", "RPC peerMessage requires a non-empty message.");
+	}
+	if (input.data !== undefined) {
+		let serialized: string | undefined;
+		try {
+			serialized = JSON.stringify(input.data);
+		} catch {
+			serialized = undefined;
+		}
+		if (serialized === undefined) {
+			throw new SubagentRpcError("invalid_params", "RPC peerMessage data must be serializable as JSON.");
+		}
+	}
+	const data = input.data !== undefined ? { data: input.data } : {};
+	return { to, message: input.message, delivery: { kind: "message", ...data } };
+}
+
+function peerNoteParams(params: unknown): PeerRequestInput {
+	const input = assertRecordParams(params, "peerNote");
+	const to = peerTarget(input, "peerNote");
+	if (typeof input.text !== "string" || !input.text.trim()) {
+		throw new SubagentRpcError("invalid_params", "RPC peerNote requires a non-empty text.");
+	}
+	const level = input.level === undefined ? "info" : input.level;
+	if (!isPeerNoteLevel(level)) {
+		throw new SubagentRpcError("invalid_params", "RPC peerNote level must be info, warning or error.");
+	}
+	if (input.details !== undefined && typeof input.details !== "string") {
+		throw new SubagentRpcError("invalid_params", "RPC peerNote details must be a string.");
+	}
+	const details = typeof input.details === "string" && input.details ? { details: input.details } : {};
+	return { to, message: input.text, delivery: { kind: "note", level, ...details } };
+}
+
+/**
+ * Queue a request of this session's code for a peer. The receiver reads the sender from the header of
+ * its session file, which Pi writes only with the first assistant message, so it is written out first.
+ */
+function queuePeerRequest(ctx: ExtensionContext, method: SubagentRpcMethod, input: PeerRequestInput): { requestId: string } {
+	const sessionFile = ctx.sessionManager.getSessionFile();
+	if (!sessionFile) {
+		throw new SubagentRpcError("no_active_session", `RPC ${method} needs a session with a session file; this one has none.`);
+	}
+	let written: boolean;
+	try {
+		written = ensureSessionFileWritten(ctx.sessionManager, sessionFile, ctx.sessionManager.getSessionId());
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		throw new SubagentRpcError("execution_failed", `The session file of this session could not be written out: ${reason}`);
+	}
+	if (!written) {
+		throw new SubagentRpcError("execution_failed", `The session file of this session could not be written out: ${sessionFile}`);
+	}
+	try {
+		return { requestId: sendPeerRequest({ ...input, senderFile: sessionFile }) };
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new SubagentRpcError(/^Peer request is too large/.test(message) ? "invalid_params" : "execution_failed", message);
+	}
 }
 
 function replyToSupervisor(params: unknown, options: RegisterSubagentRpcBridgeOptions): { replyTo: string; runId: string; agent: string } {
@@ -857,6 +945,8 @@ async function handleRequest(
 		return { text: opened.text, ...peer };
 	}
 	if (request.method === "peerOpener") return peerOpenerData(ctx);
+	if (request.method === "peerMessage") return queuePeerRequest(ctx, request.method, peerMessageParams(request.params));
+	if (request.method === "peerNote") return queuePeerRequest(ctx, request.method, peerNoteParams(request.params));
 	throw new SubagentRpcError("unsupported_method", `Unsupported subagent RPC method: ${String(request.method)}`);
 }
 

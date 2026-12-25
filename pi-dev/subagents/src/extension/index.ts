@@ -49,7 +49,9 @@ import { registerMainWatchdog } from "../watchdog/register-main.ts";
 import { registerSlashSubagentBridge } from "../slash/slash-bridge.ts";
 import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
 import {
+	renderPeerNote,
 	renderSupervisorReply,
+	PEER_NOTE_ENTRY_TYPE,
 	PEER_REQUEST_MESSAGE_TYPE,
 	renderSupervisorRequest,
 	SUPERVISOR_REPLY_ENTRY_TYPE,
@@ -664,6 +666,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	}).registerEntryRenderer;
 	if (typeof registerEntryRenderer === "function") {
 		registerEntryRenderer.call(pi, SUPERVISOR_REPLY_ENTRY_TYPE, renderSupervisorReply);
+		registerEntryRenderer.call(pi, PEER_NOTE_ENTRY_TYPE, renderPeerNote);
 	}
 
 	pi.registerMessageRenderer<SlashMessageDetails>(SLASH_RESULT_TYPE, (message, options, theme) => {

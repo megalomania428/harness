@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { consumeStopRequestPayload, stopRequestPath, stopRequestsDir } from "../../src/runs/background/control-channel.ts";
+import { resolvePeerChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
 import {
 	SUBAGENT_RPC_PROTOCOL_VERSION,
 	SUBAGENT_RPC_READY_EVENT,
@@ -63,6 +64,25 @@ async function request(events: FakeEvents, requestId: string, method: string, pa
 		...(params !== undefined ? { params } : {}),
 	});
 	return reply;
+}
+
+/** A sender session Pi has not written yet; `_rewriteFile` stands for Pi writing it out. */
+function peerSenderContext(dir: string, withFile = true) {
+	const sessionFile = withFile ? path.join(dir, "sender.jsonl") : undefined;
+	const sessionManager = {
+		flushed: false,
+		getSessionId: () => "sender-1",
+		getSessionFile: () => sessionFile,
+		_rewriteFile: () => {
+			if (!sessionFile) return;
+			fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "sender-1", timestamp: new Date().toISOString(), cwd: dir })}\n`);
+		},
+	};
+	return { sessionManager, ctx: { cwd: dir, sessionManager } as any };
+}
+
+function readPeerRequest(to: string, requestId: string): Record<string, unknown> {
+	return JSON.parse(fs.readFileSync(path.join(resolvePeerChannelDir(to), "requests", `${requestId}.json`), "utf-8")) as Record<string, unknown>;
 }
 
 describe("subagent extension RPC bridge", () => {
@@ -125,8 +145,88 @@ describe("subagent extension RPC bridge", () => {
 			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
 			{ version: 1 },
 		);
+		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown }; events?: { peerMessage?: string } } }).data;
+		assert.ok(peerPing.methods?.includes("peerMessage") && peerPing.methods.includes("peerNote"));
+		assert.deepEqual(peerPing.capabilities?.peerMessages, { version: 1 });
+		assert.equal(peerPing.events?.peerMessage, "subagent:peer-message");
 
 		bridge.dispose();
+	});
+
+	it("queues peerMessage and peerNote for the peer after writing out the sender's session file", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "peer-rpc-"));
+		const to = `peer-${path.basename(dir)}`;
+		const { sessionManager, ctx: senderCtx } = peerSenderContext(dir);
+		const events = new FakeEvents();
+		const bridge = registerSubagentRpcBridge({
+			events,
+			getContext: () => senderCtx,
+			execute: async () => assert.fail("peer messages should not call executor"),
+		});
+		try {
+			const message = await request(events, "peer-message-1", "peerMessage", { to, message: "hello", data: { n: 1 } });
+			assert.equal(message.success, true);
+			assert.equal(sessionManager.flushed, true);
+			const messageFile = readPeerRequest(to, (message as { data: { requestId: string } }).data.requestId);
+			assert.deepEqual(
+				[messageFile.reason, messageFile.expectsReply, messageFile.orchestratorSessionId, messageFile.sender, messageFile.message, messageFile.peerDelivery],
+				["progress_update", false, to, { sessionFile: path.join(dir, "sender.jsonl") }, "hello", { kind: "message", data: { n: 1 } }],
+			);
+			const note = await request(events, "peer-note-1", "peerNote", { to, text: "done" });
+			assert.equal(note.success, true);
+			const noteFile = readPeerRequest(to, (note as { data: { requestId: string } }).data.requestId);
+			assert.deepEqual([noteFile.orchestratorSessionId, noteFile.message, noteFile.peerDelivery], [to, "done", { kind: "note", level: "info" }]);
+			const detailed = await request(events, "peer-note-2", "peerNote", { to, text: "failed", level: "error", details: "trace" });
+			const detailedFile = readPeerRequest(to, (detailed as { data: { requestId: string } }).data.requestId);
+			assert.deepEqual(detailedFile.peerDelivery, { kind: "note", level: "error", details: "trace" });
+		} finally {
+			bridge.dispose();
+			fs.rmSync(dir, { recursive: true, force: true });
+			fs.rmSync(resolvePeerChannelDir(to), { recursive: true, force: true });
+		}
+	});
+
+	it("refuses invalid peerMessage and peerNote calls before queueing anything", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "peer-rpc-"));
+		let senderCtx = peerSenderContext(dir).ctx;
+		const events = new FakeEvents();
+		const bridge = registerSubagentRpcBridge({
+			events,
+			getContext: () => senderCtx,
+			execute: async () => assert.fail("peer messages should not call executor"),
+		});
+		const cases: Array<[string, unknown, string]> = [
+			["peerMessage", { message: "hello" }, "invalid_params"],
+			["peerMessage", { to: " ", message: "hello" }, "invalid_params"],
+			// The channel name drops edge spaces but the receiver matches its id exactly: such a request would never arrive.
+			["peerMessage", { to: " peer-x", message: "hello" }, "invalid_params"],
+			["peerMessage", { to: "peer-x ", message: "hello" }, "invalid_params"],
+			["peerNote", { to: " peer-x", text: "done" }, "invalid_params"],
+			["peerNote", { to: "peer-x\n", text: "done" }, "invalid_params"],
+			["peerMessage", { to: "peer-x", message: " " }, "invalid_params"],
+			["peerMessage", { to: "peer-x", message: "hello", data: 10n }, "invalid_params"],
+			["peerMessage", { to: "peer-x", message: "x".repeat(70 * 1024) }, "invalid_params"],
+			["peerNote", { to: "peer-x", text: "" }, "invalid_params"],
+			["peerNote", { to: "peer-x", text: "done", level: "debug" }, "invalid_params"],
+			["peerNote", { to: "peer-x", text: "done", level: null }, "invalid_params"],
+			["peerNote", { to: "peer-x", text: "done", details: 5 }, "invalid_params"],
+		];
+		try {
+			for (const [index, [method, params, code]] of cases.entries()) {
+				const reply = await request(events, `peer-invalid-${index}`, method, params);
+				assert.equal(reply.success, false, `${method} ${JSON.stringify(params, (_key, value) => typeof value === "bigint" ? String(value) : value).slice(0, 80)}`);
+				assert.equal((reply as { error: { code: string } }).error.code, code);
+			}
+			senderCtx = peerSenderContext(dir, false).ctx;
+			const noFile = await request(events, "peer-no-file", "peerMessage", { to: "peer-x", message: "hello" });
+			assert.equal(noFile.success, false);
+			assert.equal((noFile as { error: { code: string } }).error.code, "no_active_session");
+			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir("peer-x"), "requests")) && fs.readdirSync(path.join(resolvePeerChannelDir("peer-x"), "requests")).length > 0, false);
+		} finally {
+			bridge.dispose();
+			fs.rmSync(dir, { recursive: true, force: true });
+			fs.rmSync(resolvePeerChannelDir("peer-x"), { recursive: true, force: true });
+		}
 	});
 
 	it("opens a peer session through the peer.open action and answers its id, file and cwd", async () => {

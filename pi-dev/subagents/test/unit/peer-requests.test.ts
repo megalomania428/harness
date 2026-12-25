@@ -4,10 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, it } from "node:test";
-import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
-import { MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
-import { PEER_REQUEST_MESSAGE_TYPE, SUPERVISOR_REPLY_ENTRY_TYPE } from "../../src/intercom/supervisor-ui.ts";
-import { SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
+import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir, sendPeerRequest } from "../../src/intercom/native-supervisor-channel.ts";
+import { ensureSessionFileWritten, MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
+import { PEER_NOTE_ENTRY_TYPE, PEER_REQUEST_MESSAGE_TYPE, SUPERVISOR_REPLY_ENTRY_TYPE } from "../../src/intercom/supervisor-ui.ts";
+import { SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
 
 const cleanup: string[] = [];
 
@@ -71,24 +71,40 @@ interface Tool {
 	execute: (id: string, params: unknown) => Promise<{ details?: Record<string, unknown> }>;
 }
 
-function receiver() {
+function receiver(input: { sessionFile?: string; appendFails?: boolean; noContext?: boolean } = {}) {
 	const sessionId = `session-${randomUUID()}`;
 	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean } }> = [];
 	const events: Array<{ channel: string; data: Record<string, unknown> }> = [];
-	const entries: Array<{ customType: string; data: Record<string, unknown> }> = [];
+	const entries: Array<{ customType: string; data: Record<string, unknown>; fileWritten: boolean }> = [];
 	const tools: Tool[] = [];
-	const ctx = { cwd: process.cwd(), hasUI: false, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => null, getEntries: () => [] } };
+	const sessionManager = {
+		flushed: false,
+		getSessionId: () => sessionId,
+		getSessionFile: () => input.sessionFile ?? null,
+		getEntries: () => [],
+		getLeafId: () => (entries.length > 0 ? `entry-${entries.length}` : null),
+		// Stands for Pi writing out a session it has not written yet.
+		_rewriteFile: () => {
+			if (!input.sessionFile) return;
+			fs.writeFileSync(input.sessionFile, `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd: process.cwd() })}\n`);
+		},
+	};
+	const ctx = { cwd: process.cwd(), hasUI: false, sessionManager };
 	const pi = {
 		getAllTools: () => tools,
 		registerTool: (tool: Tool) => { tools.push(tool); },
 		sendMessage: (message: typeof sent[number]["message"], options?: { triggerTurn?: boolean }) => { sent.push({ message, options }); },
-		appendEntry: (customType: string, data: Record<string, unknown>) => { entries.push({ customType, data }); },
+		appendEntry: (customType: string, data: Record<string, unknown>) => {
+			entries.push({ customType, data, fileWritten: input.sessionFile ? fs.existsSync(input.sessionFile) : false });
+			// Pi adds an entry to memory before writing it to the session file.
+			if (input.appendFails) throw new Error("ENOSPC: no space left on device");
+		},
 		events: {
 			emit: (channel: string, data: Record<string, unknown>) => { events.push({ channel, data }); },
 			on: () => () => {},
 		},
 	};
-	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, ctx), { platform: "darwin" });
+	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, input.noContext ? null : ctx), { platform: "darwin" });
 	return { sessionId, channel, sent, events, entries, tools };
 }
 
@@ -341,5 +357,208 @@ describe("peer requests on the supervisor channel", () => {
 		} finally {
 			channel.dispose();
 		}
+	});
+});
+
+describe("peer code messages and notes", () => {
+	it("gives a message of a peer's code to the code only, with the verified sender", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const { sessionId, channel, sent, events, entries } = receiver();
+		cleanup.push(resolvePeerChannelDir(sessionId));
+		const requestId = sendPeerRequest({ to: sessionId, senderFile: sender.file, message: "Build is green", delivery: { kind: "message", data: { build: 42 } } });
+		try {
+			channel.start();
+			assert.equal(sent.length, 0);
+			assert.equal(entries.length, 0);
+			assert.equal(events.length, 1);
+			const event = events[0]!;
+			assert.equal(event.channel, SUBAGENT_PEER_MESSAGE_EVENT);
+			assert.deepEqual([event.data.requestId, event.data.kind, event.data.message], [requestId, "message", "Build is green"]);
+			assert.deepEqual(event.data.data, { build: 42 });
+			assert.equal(event.data.entryId, undefined);
+			assert.equal((event.data.sender as PeerSender).sessionId, sender.id);
+			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(sessionId), "requests", `${requestId}.json`)), false);
+		} finally {
+			channel.dispose();
+		}
+	});
+
+	it("records a peer note outside the model's context after writing out the receiver's session file", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const sessionFile = path.join(dir, "receiver.jsonl");
+		const { sessionId, channel, sent, events, entries } = receiver({ sessionFile });
+		cleanup.push(resolvePeerChannelDir(sessionId));
+		const requestId = sendPeerRequest({ to: sessionId, senderFile: sender.file, message: "Deploy finished", delivery: { kind: "note", level: "warning", details: "3 hosts" } });
+		try {
+			channel.start();
+			assert.equal(sent.length, 0);
+			assert.equal(entries.length, 1);
+			const entry = entries[0]!;
+			assert.equal(entry.customType, PEER_NOTE_ENTRY_TYPE);
+			assert.equal(entry.fileWritten, true, "the receiver's session file is written out before the note");
+			assert.equal(entry.data.version, 1);
+			assert.equal(entry.data.requestId, requestId);
+			assert.deepEqual(entry.data.notice, {
+				text: "Deploy finished",
+				level: "warning",
+				details: `${peerSenderLines(verified({ sessionFile: sender.file })).join("\n")}\n\n3 hosts`,
+			});
+			assert.equal((entry.data.sender as PeerSender).sessionId, sender.id);
+			assert.equal(events.length, 1);
+			const event = events[0]!;
+			assert.equal(event.channel, SUBAGENT_PEER_MESSAGE_EVENT);
+			assert.deepEqual([event.data.requestId, event.data.kind, event.data.message, event.data.entryId], [requestId, "note", "Deploy finished", "entry-1"]);
+			assert.equal((event.data.sender as PeerSender).sessionId, sender.id);
+		} finally {
+			channel.dispose();
+		}
+	});
+
+	it("gives a peer's messages and notes to the code in the order they were sent", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const { sessionId, channel, events, entries } = receiver({ sessionFile: path.join(dir, "receiver.jsonl") });
+		cleanup.push(resolvePeerChannelDir(sessionId));
+		// One poll takes them all at once.
+		const sentIds = Array.from({ length: 20 }, (_, index) => sendPeerRequest({
+			to: sessionId,
+			senderFile: sender.file,
+			message: `Step ${index}`,
+			delivery: index % 2 === 0 ? { kind: "message" } : { kind: "note", level: "info" },
+		}));
+		try {
+			channel.start();
+			assert.deepEqual(events.map((event) => event.data.requestId), sentIds);
+			assert.deepEqual(entries.map((entry) => entry.data.requestId), sentIds.filter((_, index) => index % 2 === 1));
+		} finally {
+			channel.dispose();
+		}
+	});
+
+	it("never delivers a code message of a child request or of an unverified sender", () => {
+		const { sessionId, channel, events, entries } = receiver();
+		const child = writePeerRequest({
+			to: sessionId,
+			reason: "progress_update",
+			extra: { runId: `run-${randomUUID()}`, agent: "worker", childIndex: 0, peerDelivery: { kind: "note", level: "info" } },
+		});
+		const unverified = writePeerRequest({ to: sessionId, reason: "progress_update", sender: { sessionFile: "/nowhere/gone.jsonl" }, extra: { peerDelivery: { kind: "message" } } });
+		try {
+			channel.start();
+			assert.equal(entries.length, 0);
+			assert.equal(events.length, 0);
+			assert.equal(fs.existsSync(child.requestFile), false);
+			assert.equal(fs.existsSync(unverified.requestFile), false);
+		} finally {
+			channel.dispose();
+		}
+	});
+
+	it("keeps the entry id of a note Pi added to memory before failing to write it", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const { sessionId, channel, events, entries } = receiver({ sessionFile: path.join(dir, "receiver.jsonl"), appendFails: true });
+		cleanup.push(resolvePeerChannelDir(sessionId));
+		const requestId = sendPeerRequest({ to: sessionId, senderFile: sender.file, message: "Disk is full", delivery: { kind: "note", level: "error" } });
+		try {
+			channel.start();
+			assert.equal(entries.length, 1);
+			assert.equal(events.length, 1);
+			assert.deepEqual([events[0]!.data.requestId, events[0]!.data.kind, events[0]!.data.entryId], [requestId, "note", "entry-1"]);
+		} finally {
+			channel.dispose();
+		}
+	});
+
+	it("records a note in memory and still emits it when the receiver has no session context", (t) => {
+		const errors = t.mock.method(console, "error", () => {});
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const { sessionId, channel, events, entries } = receiver({ sessionFile: path.join(dir, "receiver.jsonl"), noContext: true });
+		cleanup.push(resolvePeerChannelDir(sessionId));
+		const requestId = sendPeerRequest({ to: sessionId, senderFile: sender.file, message: "No context", delivery: { kind: "note", level: "info" } });
+		try {
+			channel.start();
+			assert.equal(entries.length, 1);
+			assert.equal(entries[0]!.fileWritten, false);
+			assert.equal(events.length, 1);
+			assert.deepEqual([events[0]!.data.requestId, events[0]!.data.kind, events[0]!.data.entryId], [requestId, "note", undefined]);
+			assert.ok(errors.mock.calls.length > 0, "the missing session context is reported");
+		} finally {
+			channel.dispose();
+		}
+	});
+
+	it("rewrites a file left by an earlier failed write-out of an unflushed session", () => {
+		const sessionFile = path.join(tempDir(), "left.jsonl");
+		const header = JSON.stringify({ type: "session", version: 3, id: "left-1", timestamp: new Date().toISOString(), cwd: process.cwd() });
+		fs.writeFileSync(sessionFile, `${header}\n`);
+		let rewrites = 0;
+		const manager = {
+			flushed: false,
+			_rewriteFile: () => {
+				rewrites++;
+				fs.writeFileSync(sessionFile, `${header}\n{"type":"custom"}\n`);
+			},
+		};
+		assert.equal(ensureSessionFileWritten(manager, sessionFile, "left-1"), true);
+		assert.equal(rewrites, 1);
+		assert.equal(manager.flushed, true);
+	});
+
+	it("keeps a file of another session when the write-out cannot open it", () => {
+		const sessionFile = path.join(tempDir(), "foreign.jsonl");
+		const foreign = `${JSON.stringify({ type: "session", version: 3, id: "other-1", timestamp: new Date().toISOString(), cwd: process.cwd() })}\n`;
+		fs.writeFileSync(sessionFile, foreign);
+		const manager = {
+			flushed: false,
+			_rewriteFile: () => {
+				throw new Error("EACCES: permission denied");
+			},
+		};
+		assert.throws(() => ensureSessionFileWritten(manager, sessionFile, "mine-1"), /EACCES/);
+		assert.equal(fs.readFileSync(sessionFile, "utf-8"), foreign);
+		assert.equal(manager.flushed, false);
+	});
+
+	it("removes a session file cut by a failed write-out, so Pi can still create it", () => {
+		const sessionFile = path.join(tempDir(), "cut.jsonl");
+		const manager = {
+			flushed: false,
+			_rewriteFile: () => {
+				fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: "cut-1", timestamp: new Date().toISOString(), cwd: process.cwd() })}\n`);
+				throw new Error("ENOSPC: no space left on device");
+			},
+		};
+		assert.throws(() => ensureSessionFileWritten(manager, sessionFile, "cut-1"), /ENOSPC/);
+		assert.equal(fs.existsSync(sessionFile), false);
+		assert.equal(manager.flushed, false);
+	});
+
+	it("refuses a peer request over 64 KiB without writing it", () => {
+		const to = `session-${randomUUID()}`;
+		assert.throws(
+			() => sendPeerRequest({ to, senderFile: "/sessions/sender.jsonl", message: "x".repeat(70 * 1024), delivery: { kind: "message" } }),
+			/Peer request is too large/,
+		);
+		assert.equal(fs.existsSync(resolvePeerChannelDir(to)), false);
+	});
+
+	it("measures a peer request as its file is written, nested data included", () => {
+		const to = `session-${randomUUID()}`;
+		// About 53 KiB with tab indents, about 77 KiB as written with two-space indents.
+		const data = Array.from({ length: 2400 }, () => ({ k: 1 }));
+		assert.throws(
+			() => sendPeerRequest({
+				to,
+				senderFile: "/sessions/sender.jsonl",
+				message: "x",
+				delivery: { kind: "message", data },
+			}),
+			/Peer request is too large/,
+		);
+		assert.equal(fs.existsSync(resolvePeerChannelDir(to)), false);
 	});
 });

@@ -2,15 +2,19 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
-import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
+import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
 import { writeAtomicJson } from "../shared/atomic-json.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
-import { peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
+import { ensureSessionFileWritten, peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
 import {
+	isPeerNoteLevel,
+	PEER_NOTE_ENTRY_TYPE,
 	PEER_REQUEST_MESSAGE_TYPE,
+	type PeerNoteEntryData,
+	type PeerNoteLevel,
 	SUPERVISOR_REQUEST_MESSAGE_TYPE,
 	SUPERVISOR_REPLY_ENTRY_TYPE,
 	supervisorReplyHint,
@@ -37,6 +41,7 @@ export type SupervisorRequestState = "pending" | "resolved" | "unknown";
 export type SupervisorRequestObserver = (request: { id: string; reason: SupervisorReason }) => void;
 
 let supervisorRequestObserver: SupervisorRequestObserver | undefined;
+let lastPeerRequestCreatedAt = 0;
 
 /** The host of this child session wants to learn of its waiting requests; `undefined` removes the observer. */
 export function setSupervisorRequestObserver(observer: SupervisorRequestObserver | undefined): void {
@@ -63,6 +68,8 @@ interface SupervisorRequest {
 	sender?: unknown;
 	/** The sender the receiver read from session file headers. */
 	peer?: PeerSender;
+	/** What a peer's code sends besides its text (RPC `peerMessage`, `peerNote`); read only with `sender`. */
+	peerDelivery?: PeerDelivery;
 }
 
 interface PendingSupervisorRequest extends SupervisorRequest {
@@ -139,6 +146,58 @@ export function ensureSupervisorChannelDir(channelDir: string): void {
 /** The channel of peer requests addressed to one session, under the common root. */
 export function resolvePeerChannelDir(receiverSessionId: string): string {
 	return path.join(SUPERVISOR_CHANNEL_ROOT, `peer-${safeSegment(receiverSessionId)}`);
+}
+
+/** What a request of a peer's code carries besides its text; an older receiver takes it as a progress update. */
+export type PeerDelivery =
+	| { kind: "message"; data?: unknown }
+	| { kind: "note"; level: PeerNoteLevel; details?: string };
+
+/**
+ * Queue a request of this session's code in the channel of the peer session `to` and answer its id.
+ * Nothing waits: a closed session takes it when it opens again, unless it closed before Pi wrote its file.
+ */
+export function sendPeerRequest(input: {
+	to: string;
+	senderFile: string;
+	message: string;
+	delivery: PeerDelivery;
+}): string {
+	const requestId = randomUUID();
+	// Strictly increasing, so that a receiver taking several at once keeps the order they were sent in.
+	lastPeerRequestCreatedAt = Math.max(Date.now(), lastPeerRequestCreatedAt + 1);
+	const request = {
+		type: "subagent.supervisor.request",
+		id: requestId,
+		createdAt: lastPeerRequestCreatedAt,
+		reason: "progress_update",
+		message: input.message,
+		expectsReply: false,
+		orchestratorSessionId: input.to,
+		sender: { sessionFile: input.senderFile },
+		peerDelivery: input.delivery,
+	};
+	// Measured as `writeAtomicJson` writes the file.
+	const serialized = JSON.stringify(request, null, 2);
+	if (Buffer.byteLength(serialized, "utf-8") > MAX_MESSAGE_BYTES) throw new Error("Peer request is too large.");
+	const channelDir = resolvePeerChannelDir(input.to);
+	ensureSupervisorChannelDir(channelDir);
+	writeAtomicJson(requestPath(channelDir, requestId), request);
+	return requestId;
+}
+
+function parsePeerDelivery(value: unknown): PeerDelivery | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const delivery = value as Record<string, unknown>;
+	if (delivery.kind === "message") {
+		return { kind: "message", ...(delivery.data !== undefined ? { data: delivery.data } : {}) };
+	}
+	if (delivery.kind !== "note") return undefined;
+	return {
+		kind: "note",
+		level: isPeerNoteLevel(delivery.level) ? delivery.level : "info",
+		...(typeof delivery.details === "string" && delivery.details ? { details: delivery.details } : {}),
+	};
 }
 
 function requestPath(channelDir: string, requestId: string): string {
@@ -322,6 +381,7 @@ function parseRequestFile(file: string, channelDir: string): PendingSupervisorRe
 				childIndex: -1,
 				toolCallId: undefined,
 				...(parsed.interview !== undefined ? { interview: parsed.interview } : {}),
+				peerDelivery: parsePeerDelivery(parsed.peerDelivery),
 				sender: parsed.sender,
 				channelDir,
 				requestFile: file,
@@ -333,6 +393,7 @@ function parseRequestFile(file: string, channelDir: string): PendingSupervisorRe
 			...(typeof parsed.toolCallId === "string" && parsed.toolCallId.length > 0 ? { toolCallId: parsed.toolCallId } : { toolCallId: undefined }),
 			// Only the poll sets `peer`, from a verified `sender`; a child request never names one.
 			peer: undefined,
+			peerDelivery: undefined,
 			channelDir,
 			requestFile: file,
 		};
@@ -697,6 +758,63 @@ function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, Pendin
 	};
 }
 
+/**
+ * Record a peer note as a `custom` entry, which Pi never sends to the model; PI WEB shows its
+ * `notice` as a card. Answers the id of the new entry when the session manager shows one.
+ */
+function appendPeerNote(
+	pi: ExtensionAPI,
+	state: SubagentState,
+	request: PendingSupervisorRequest,
+	sender: PeerSender,
+	delivery: Extract<PeerDelivery, { kind: "note" }>,
+): string | undefined {
+	const appendEntry = (pi as unknown as {
+		appendEntry?: (customType: string, data?: PeerNoteEntryData) => void;
+	}).appendEntry;
+	if (typeof appendEntry !== "function") return undefined;
+	let sessionManager: ExtensionContext["sessionManager"] | undefined;
+	let leafBefore: string | null | undefined;
+	try {
+		sessionManager = state.lastUiContext?.sessionManager;
+		if (!sessionManager) {
+			console.error(`No session context to write out the session file for peer note ${request.id}; the note stays in memory.`);
+		} else {
+			leafBefore = sessionManager.getLeafId();
+			const sessionFile = sessionManager.getSessionFile();
+			// Pi writes a session file only with the first assistant message; the note must outlive an earlier close.
+			if (sessionFile && !ensureSessionFileWritten(sessionManager, sessionFile, sessionManager.getSessionId())) {
+				console.error(`The session file ${sessionFile} was not written out for peer note ${request.id}.`);
+			}
+		}
+	} catch (error) {
+		console.error(`Failed to write out the session file for peer note ${request.id}:`, error);
+	}
+	// The sender goes first: PI WEB cuts long details at the end.
+	const senderText = peerSenderLines(sender).join("\n");
+	try {
+		appendEntry.call(pi, PEER_NOTE_ENTRY_TYPE, {
+			version: 1,
+			requestId: request.id,
+			notice: {
+				text: request.message,
+				level: delivery.level,
+				details: delivery.details ? `${senderText}\n\n${delivery.details}` : senderText,
+			},
+			sender,
+		});
+	} catch (error) {
+		// Pi adds the entry to memory before writing it, so it may be there despite the error.
+		console.error(`Failed to record peer note ${request.id}:`, error);
+	}
+	try {
+		const leafAfter = sessionManager?.getLeafId();
+		return leafAfter && leafAfter !== leafBefore ? leafAfter : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentState, deps: NativeSupervisorChannelDeps = {}): {
 	registerTools: () => void;
 	start: () => void;
@@ -729,6 +847,18 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			...(request.interview !== undefined ? { interview: request.interview } : {}),
 			expectsReply: request.expectsReply,
 			...(request.expectsReply ? { expiresAt: requestExpiresAt(request, Date.now()) } : {}),
+			sender,
+		});
+	};
+	/** A message of a peer's code goes to the code only; a note is also an entry outside the model's context. */
+	const deliverPeerMessage = (request: PendingSupervisorRequest, sender: PeerSender, delivery: PeerDelivery): void => {
+		const entryId = delivery.kind === "note" ? appendPeerNote(pi, state, request, sender, delivery) : undefined;
+		(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_MESSAGE_EVENT, {
+			requestId: request.id,
+			kind: delivery.kind,
+			message: request.message,
+			...(delivery.kind === "message" && delivery.data !== undefined ? { data: delivery.data } : {}),
+			...(entryId ? { entryId } : {}),
 			sender,
 		});
 	};
@@ -828,10 +958,17 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
 		const now = Date.now();
 		const channels = deps.getChannelDirs?.();
+		const taken: PendingSupervisorRequest[] = [];
 		for (const { channelDir, file } of listRequestFiles(channels?.dirs)) {
 			if (seenFiles.has(file)) continue;
 			const request = parseRequestFile(file, channelDir);
-			if (!request || !requestMatchesOwner(request, state)) continue;
+			if (request && requestMatchesOwner(request, state)) taken.push(request);
+		}
+		// One poll may take several requests of a peer's code, which counts on the order it sent them in.
+		const sentAt = (request: PendingSupervisorRequest) => (Number.isFinite(request.createdAt) ? request.createdAt : 0);
+		taken.sort((left, right) => sentAt(left) - sentAt(right));
+		for (const request of taken) {
+			const file = request.requestFile;
 			const lifecycle = requestLifecycle(request, state, now, runState(request));
 			if (lifecycle !== "pending") {
 				seenFiles.add(file);
@@ -851,7 +988,8 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			if (!request.expectsReply) {
 				// Progress is already visible through child activity; do not inject a
 				// parent message or trigger a parent model turn. A peer's goes to the code only.
-				if (request.peer) emitPeerRequest(request, request.peer);
+				if (request.peer && request.peerDelivery) deliverPeerMessage(request, request.peer, request.peerDelivery);
+				else if (request.peer) emitPeerRequest(request, request.peer);
 				removeRequestFile(request.requestFile);
 				continue;
 			}

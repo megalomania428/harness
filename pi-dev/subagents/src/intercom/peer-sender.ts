@@ -74,6 +74,46 @@ function readSessionHeader(file: string): HeaderRead {
 	}
 }
 
+function startsWithHeader(sessionFile: string, sessionId: string): boolean {
+	const read = readSessionHeader(sessionFile);
+	return !("error" in read) && read.header.id === sessionId;
+}
+
+/** Whether a failed write-out left `sessionFile`: it created the file, or the file is empty or this session's own. */
+function leftByWriteOut(sessionFile: string, sessionId: string, existed: boolean): boolean {
+	if (!existed) return true;
+	try {
+		if (fs.statSync(sessionFile).size === 0) return true;
+	} catch {
+		return false;
+	}
+	return startsWithHeader(sessionFile, sessionId);
+}
+
+/**
+ * Write out a session Pi has not written yet and answer whether the file now starts with its header.
+ * Pi creates an unflushed session's file with `wx`, so `flushed` decides and a failed write removes its file.
+ */
+export function ensureSessionFileWritten(sessionManager: object, sessionFile: string, sessionId: string): boolean {
+	const manager = sessionManager as { _rewriteFile?: () => void; flushed?: boolean };
+	if (manager.flushed !== true && typeof manager._rewriteFile === "function") {
+		fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+		const existed = fs.existsSync(sessionFile);
+		try {
+			manager._rewriteFile();
+		} catch (error) {
+			try {
+				if (leftByWriteOut(sessionFile, sessionId, existed)) fs.rmSync(sessionFile, { force: true });
+			} catch {
+				// The write error below matters more than the cleanup.
+			}
+			throw error;
+		}
+		manager.flushed = true;
+	}
+	return startsWithHeader(sessionFile, sessionId);
+}
+
 /**
  * Read the sender a peer request names in `sender.sessionFile`: id and cwd from
  * that file's header, then the `parentSession` chain from the headers of the

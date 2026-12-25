@@ -2391,6 +2391,8 @@ export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
 export const SUBAGENT_SUPERVISOR_REQUEST_EVENT = "subagent:supervisor-request";
 /** A peer request taken with its sender read from session file headers. */
 export const SUBAGENT_PEER_REQUEST_EVENT = "subagent:peer-request";
+/** A message or note of a peer's code (RPC `peerMessage`, `peerNote`) with its verified sender. */
+export const SUBAGENT_PEER_MESSAGE_EVENT = "subagent:peer-message";
 export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
 export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
 export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
