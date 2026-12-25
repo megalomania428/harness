@@ -138,6 +138,7 @@ Capability advertisements on `ping`:
 - `statusProjection: { version: 1, untargeted: "in-memory-when-ready", targeted: "executor" }` — untargeted status may use restored bounded projections; targeted or rich status remains executor-backed.
 - `fleetStatus: { version: 1 }` — successful `status` replies additionally include `data.fleet`.
 - `peerOpen: { version: 1 }` — RPC `peerOpen` and `peerOpener` described above.
+- `peerRequests: { version: 1 }` — the receiver takes peer requests with a sender verified from session file headers and emits them as `events.peerRequest`. See [Peer requests](tool-reference.md#peer-requests).
 
 Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
 

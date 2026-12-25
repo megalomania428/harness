@@ -1,9 +1,12 @@
 import type { EntryRenderOptions, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { safeTerminalText } from "../shared/display-text.ts";
+import { isPeerSender, peerSenderLines, type PeerSender } from "./peer-sender.ts";
 
 export const SUPERVISOR_REQUEST_MESSAGE_TYPE = "subagent_supervisor_request";
 export const SUPERVISOR_REPLY_ENTRY_TYPE = "subagent_supervisor_reply";
+/** The card of a peer request whose sender the receiver verified. */
+export const PEER_REQUEST_MESSAGE_TYPE = "subagent_peer_request";
 
 export type SupervisorReason = "need_decision" | "interview_request" | "progress_update";
 
@@ -16,6 +19,7 @@ export interface SupervisorRequestMessageDetails {
 	agent?: string;
 	childIndex?: number;
 	childTarget?: string;
+	peer?: PeerSender;
 	interview?: unknown;
 	requestBody?: string;
 	replyHint?: string;
@@ -28,6 +32,8 @@ export interface SupervisorReplyEntryData {
 	agent: string;
 	childIndex: number;
 	childTarget?: string;
+	/** The verified sender of a peer request the reply answers. */
+	peer?: { sessionId: string; sessionFile: string };
 	message: string;
 	createdAt: number;
 }
@@ -112,6 +118,7 @@ function requestDetails(value: unknown): SupervisorRequestMessageDetails | undef
 	if (value.reason !== undefined && !isSupervisorReason(value.reason)) return undefined;
 	if (value.expectsReply !== undefined && typeof value.expectsReply !== "boolean") return undefined;
 	if (value.childIndex !== undefined && (typeof value.childIndex !== "number" || !Number.isFinite(value.childIndex))) return undefined;
+	if (value.peer !== undefined && !isPeerSender(value.peer)) return undefined;
 	return value;
 }
 
@@ -120,6 +127,10 @@ function replyData(value: unknown): SupervisorReplyEntryData | undefined {
 	if (typeof value.requestId !== "string" || typeof value.runId !== "string" || typeof value.agent !== "string" || typeof value.message !== "string") return undefined;
 	if (value.reason !== undefined && !isSupervisorReason(value.reason)) return undefined;
 	if (value.childTarget !== undefined && typeof value.childTarget !== "string") return undefined;
+	const peer = isRecord(value.peer) && typeof value.peer.sessionId === "string" && typeof value.peer.sessionFile === "string"
+		? { sessionId: value.peer.sessionId, sessionFile: value.peer.sessionFile }
+		: undefined;
+	if (value.peer !== undefined && !peer) return undefined;
 	if (typeof value.childIndex !== "number" || !Number.isFinite(value.childIndex) || typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return undefined;
 	return {
 		requestId: value.requestId,
@@ -128,6 +139,7 @@ function replyData(value: unknown): SupervisorReplyEntryData | undefined {
 		agent: value.agent,
 		childIndex: value.childIndex,
 		...(value.childTarget === undefined ? {} : { childTarget: value.childTarget }),
+		...(peer ? { peer } : {}),
 		message: value.message,
 		createdAt: value.createdAt,
 	};
@@ -137,7 +149,8 @@ function withRequestId(details: SupervisorRequestMessageDetails): string {
 	return boundedField(details.requestId ?? details.id);
 }
 
-function requestHeading(reason: SupervisorReason | undefined): string {
+function requestHeading(reason: SupervisorReason | undefined, peer = false): string {
+	if (peer) return reason === "interview_request" ? "⚠ Peer session interview request" : reason === "progress_update" ? "ℹ Peer session progress update" : "⚠ Peer session decision request";
 	if (reason === "interview_request") return "⚠ Supervisor interview request";
 	if (reason === "progress_update") return "ℹ Supervisor progress update";
 	return "⚠ Supervisor decision request";
@@ -145,12 +158,13 @@ function requestHeading(reason: SupervisorReason | undefined): string {
 
 function requestLines(message: SupervisorMessageLike, details: SupervisorRequestMessageDetails, expanded: boolean): string[] {
 	const requestId = withRequestId(details);
-	const lines = [
-		`Reason: ${boundedField(details.reason)}`,
+	const lines = [`Reason: ${boundedField(details.reason)}`];
+	if (details.peer) lines.push(...peerSenderLines(details.peer).map((line) => displayText(line, MAX_FIELD_CHARS, expanded)));
+	else lines.push(
 		`Run: ${boundedField(details.runId)}`,
 		`Agent: ${boundedField(details.agent)}`,
 		`Child index: ${boundedField(details.childIndex)}`,
-	];
+	);
 	if (details.childTarget) lines.push(`Child target: ${boundedField(details.childTarget)}`);
 	lines.push(`Request ID: ${requestId}`);
 	if (details.expectsReply) lines.push(`Reply with: ${displayText(details.replyHint ?? supervisorReplyHint(requestId), MAX_BODY_CHARS, expanded)}`);
@@ -163,9 +177,14 @@ function replyLines(data: SupervisorReplyEntryData, expanded: boolean): string[]
 	const requestId = boundedField(data.requestId);
 	const lines = [
 		...(data.reason ? [`Reason: ${boundedField(data.reason)}`] : []),
-		`Run: ${boundedField(data.runId)}`,
-		`Agent: ${boundedField(data.agent)}`,
-		`Child index: ${boundedField(data.childIndex)}`,
+		...(data.peer ? [
+			`Peer session: ${displayText(data.peer.sessionId, MAX_FIELD_CHARS, expanded)}`,
+			`Peer file: ${displayText(data.peer.sessionFile, MAX_FIELD_CHARS, expanded)}`,
+		] : [
+			`Run: ${boundedField(data.runId)}`,
+			`Agent: ${boundedField(data.agent)}`,
+			`Child index: ${boundedField(data.childIndex)}`,
+		]),
 	];
 	if (data.childTarget) lines.push(`Child target: ${boundedField(data.childTarget)}`);
 	lines.push(`Reply to: ${requestId}`, "", "Reply:", displayText(data.message || "(empty reply)", MAX_BODY_CHARS, expanded));
@@ -230,7 +249,7 @@ export function renderSupervisorRequest(
 ): Component | undefined {
 	const details = requestDetails(message.details);
 	if (!details) return undefined;
-	return new SupervisorCardComponent(requestHeading(details.reason), requestLines(message, details, options.expanded), theme, options.expanded);
+	return new SupervisorCardComponent(requestHeading(details.reason, details.peer !== undefined), requestLines(message, details, options.expanded), theme, options.expanded);
 }
 
 export function renderSupervisorReply(
@@ -240,5 +259,5 @@ export function renderSupervisorReply(
 ): Component | undefined {
 	const data = replyData(entry.data);
 	if (!data) return undefined;
-	return new SupervisorCardComponent("↩ Supervisor reply to child", replyLines(data, options.expanded), theme, options.expanded);
+	return new SupervisorCardComponent(data.peer ? "↩ Supervisor reply to peer session" : "↩ Supervisor reply to child", replyLines(data, options.expanded), theme, options.expanded);
 }

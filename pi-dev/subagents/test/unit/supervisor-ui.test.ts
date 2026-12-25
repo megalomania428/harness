@@ -134,4 +134,44 @@ describe("native supervisor UI", () => {
 		assert.match(text, /END_INTERVIEW/);
 		assert.doesNotMatch(text, /\[truncated\]/);
 	});
+
+	it("keeps every peer sender field whole when expanded", () => {
+		const long = (name: string) => `/tmp/${"dir ".repeat(150)}END_${name}`;
+		const peer = {
+			sessionId: "peer-sender",
+			sessionFile: long("SENDER_FILE"),
+			cwd: long("SENDER_CWD"),
+			parents: [
+				{ sessionId: "parent-near", sessionFile: long("NEAR_FILE"), cwd: long("NEAR_CWD") },
+				{ sessionId: "parent-root", sessionFile: long("ROOT_FILE"), cwd: long("ROOT_CWD") },
+			],
+			rootReached: true,
+		};
+		const request = renderRequest({ id: "request-peer", reason: "need_decision", expectsReply: true, peer }, "Please decide", 120, true).join("\n");
+		for (const marker of ["SENDER_FILE", "SENDER_CWD", "NEAR_FILE", "NEAR_CWD", "ROOT_FILE", "ROOT_CWD"]) assert.match(request, new RegExp(`END_${marker}`));
+		assert.match(request, /parent-near/);
+		assert.match(request, /parent-root/);
+		assert.doesNotMatch(request, /\[truncated\]/);
+
+		const reply = renderReply({
+			requestId: "request-peer",
+			runId: "",
+			agent: "",
+			childIndex: -1,
+			peer: { sessionId: long("REPLY_ID"), sessionFile: long("REPLY_FILE") },
+			message: "Go ahead",
+			createdAt: 1,
+		}).join("\n");
+		assert.match(reply, /END_REPLY_ID/);
+		assert.match(reply, /END_REPLY_FILE/);
+		assert.doesNotMatch(reply, /\[truncated\]/);
+	});
+
+	it("bounds peer sender fields in a collapsed card", () => {
+		const peer = { sessionId: "peer-sender", sessionFile: `/tmp/${"x".repeat(600)}END_FILE`, cwd: "/tmp", parents: [], rootReached: true };
+		const text = renderRequest({ id: "request-peer-collapsed", reason: "need_decision", expectsReply: true, peer }, "Please decide", 120, false).join("\n");
+		assert.match(text, /peer-sender/);
+		assert.match(text, /\[truncated\]/);
+		assert.doesNotMatch(text, /END_FILE/);
+	});
 });

@@ -501,6 +501,19 @@ subagent({ action: "peer.open", cwd: "/path/to/workspace", message: "/start-revi
 
 Extensions open a peer with RPC `peerOpen` (`message`, optional `cwd`), which answers `text`, `sessionId`, `sessionFile` and `cwd`. Code in the peer reads its opener with RPC `peerOpener`: `{ sessionId, sessionFile }`, or `null` in a session the entry does not name, forks and copies of the peer included. `ping` announces both with `capabilities.peerOpen`.
 
+## Peer requests
+
+A session takes a request of another session of the same user through the supervisor channel. The request is the usual `subagent.supervisor.request` file in `requests/` of the channel `peer-<receiver session id>` under the channel root, with `orchestratorSessionId` set to the receiver's session id and `sender: { sessionFile }` naming the sender's session file; it needs no `runId`, `agent` or `childIndex`.
+
+- Only the session whose id is `orchestratorSessionId` takes it; others leave the file alone.
+- The receiver reads the sender from session file headers only: id and cwd from the header of `sender.sessionFile`, then the `parentSession` chain up to a session without a parent, nearest first. Whatever else the request says of its sender, run or child is neither read nor shown.
+- A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle` or `limit`); the request is still taken.
+- A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
+- A taken request waiting for a reply is a visible card with a model turn that names the sender, its file, cwd and parent sessions; `subagent_supervisor({ action: "reply", replyTo })` answers it into `replies/` of the same channel, and `to` also takes the sender's session id. A progress update gets no card.
+- Every taken request is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`) with `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` for a request waiting for a reply, and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
+- Sessions that watch the whole channel root take peer requests: not child-safe fanout, and on macOS only while the channel polls, so an idle session there may not take a request until its channel polls again.
+- The sender is the session whose file the request names: the check proves that this file exists and starts with a session header, not that the writer of the request is that session. Any process of the same user can name any session file it knows; what the check stops is a request naming its sender, run or child in other fields.
+
 ## Orca progress tabs (experimental observer)
 
 Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:

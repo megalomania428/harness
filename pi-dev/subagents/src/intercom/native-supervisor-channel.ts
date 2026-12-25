@@ -5,10 +5,12 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
-import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
+import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
 import { writeAtomicJson } from "../shared/atomic-json.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
+import { peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
 import {
+	PEER_REQUEST_MESSAGE_TYPE,
 	SUPERVISOR_REQUEST_MESSAGE_TYPE,
 	SUPERVISOR_REPLY_ENTRY_TYPE,
 	supervisorReplyHint,
@@ -57,6 +59,10 @@ interface SupervisorRequest {
 	toolCallId?: string;
 	childTarget?: string;
 	interview?: unknown;
+	/** A peer request names its sender's session file here; nothing else it says of its sender is read. */
+	sender?: unknown;
+	/** The sender the receiver read from session file headers. */
+	peer?: PeerSender;
 }
 
 interface PendingSupervisorRequest extends SupervisorRequest {
@@ -128,6 +134,11 @@ export function resolveSupervisorChannelDir(runId: string, agent: string, childI
 export function ensureSupervisorChannelDir(channelDir: string): void {
 	fs.mkdirSync(path.join(channelDir, REQUESTS_DIR), { recursive: true, mode: 0o700 });
 	fs.mkdirSync(path.join(channelDir, REPLIES_DIR), { recursive: true, mode: 0o700 });
+}
+
+/** The channel of peer requests addressed to one session, under the common root. */
+export function resolvePeerChannelDir(receiverSessionId: string): string {
+	return path.join(SUPERVISOR_CHANNEL_ROOT, `peer-${safeSegment(receiverSessionId)}`);
 }
 
 function requestPath(channelDir: string, requestId: string): string {
@@ -295,10 +306,33 @@ function parseRequestFile(file: string, channelDir: string): PendingSupervisorRe
 		if (typeof parsed.id !== "string" || !parsed.id) return undefined;
 		if (parsed.reason !== "need_decision" && parsed.reason !== "interview_request" && parsed.reason !== "progress_update") return undefined;
 		if (typeof parsed.message !== "string" || (!parsed.message.trim() && parsed.reason !== "interview_request")) return undefined;
+		if (parsed.sender !== undefined) {
+			// A peer request: what it says of its sender, run or child is never read; the poll verifies `sender`.
+			return {
+				type: parsed.type,
+				id: parsed.id,
+				createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Number.NaN,
+				...(typeof parsed.expiresAt === "number" ? { expiresAt: parsed.expiresAt } : {}),
+				reason: parsed.reason,
+				message: parsed.message,
+				expectsReply: parsed.reason !== "progress_update" && parsed.expectsReply === true,
+				...(typeof parsed.orchestratorSessionId === "string" ? { orchestratorSessionId: parsed.orchestratorSessionId } : {}),
+				runId: "",
+				agent: "",
+				childIndex: -1,
+				toolCallId: undefined,
+				...(parsed.interview !== undefined ? { interview: parsed.interview } : {}),
+				sender: parsed.sender,
+				channelDir,
+				requestFile: file,
+			};
+		}
 		if (typeof parsed.runId !== "string" || typeof parsed.agent !== "string" || typeof parsed.childIndex !== "number") return undefined;
 		return {
 			...parsed as SupervisorRequest,
 			...(typeof parsed.toolCallId === "string" && parsed.toolCallId.length > 0 ? { toolCallId: parsed.toolCallId } : { toolCallId: undefined }),
+			// Only the poll sets `peer`, from a verified `sender`; a child request never names one.
+			peer: undefined,
 			channelDir,
 			requestFile: file,
 		};
@@ -501,10 +535,33 @@ function refreshPendingRequests(pending: Map<string, PendingSupervisorRequest>, 
 
 function formatPendingLine(request: PendingSupervisorRequest): string {
 	const replyHint = request.expectsReply ? ` Reply: ${supervisorReplyHint(request.id)}` : "";
-	return `- ${request.id}: ${request.agent} [${request.runId}#${request.childIndex}] ${request.reason}.${replyHint}`;
+	const from = request.peer ? `peer session ${request.peer.sessionId}` : `${request.agent} [${request.runId}#${request.childIndex}]`;
+	return `- ${request.id}: ${from} ${request.reason}.${replyHint}`;
+}
+
+function peerReasonHeading(reason: SupervisorReason): string {
+	if (reason === "interview_request") return "A peer session requests a structured interview.";
+	if (reason === "progress_update") return "Peer session progress update.";
+	return "A peer session needs a decision.";
+}
+
+/** The sender lines come from session headers the receiver read, never from the request. */
+function peerRequestVisibleText(request: PendingSupervisorRequest, sender: PeerSender): string {
+	const lines = [peerReasonHeading(request.reason), ...peerSenderLines(sender), ""];
+	if (request.message) lines.push(request.message);
+	if (request.reason === "interview_request") {
+		lines.push(
+			"",
+			"Structured response requested. Reply with JSON, optionally fenced in ```json, matching the requested interview shape.",
+		);
+		if (request.interview !== undefined) lines.push(JSON.stringify(request.interview, null, "\t"));
+	}
+	if (request.expectsReply) lines.push("", `Reply with: ${supervisorReplyHint(request.id)}`);
+	return lines.join("\n").trimEnd();
 }
 
 function requestVisibleText(request: PendingSupervisorRequest): string {
+	if (request.peer) return peerRequestVisibleText(request, request.peer);
 	const lines = [
 		reasonHeading(request.reason),
 		`Run: ${request.runId}`,
@@ -538,6 +595,20 @@ function writeReply(request: PendingSupervisorRequest, message: string): Supervi
 	return reply;
 }
 
+/** A peer request whose sender is not verified reaches neither the model nor the code; a waiting sender gets the refusal. */
+function refusePeerRequest(request: PendingSupervisorRequest, reason: string): void {
+	if (!request.expectsReply) {
+		removeRequestFile(request.requestFile);
+		return;
+	}
+	try {
+		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`);
+	} catch (error) {
+		console.error(`Failed to refuse peer request ${request.id}:`, error);
+		removeRequestFile(request.requestFile);
+	}
+}
+
 function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
 	const appendEntry = (pi as unknown as {
 		appendEntry?: (customType: string, data?: SupervisorReplyEntryData) => void;
@@ -551,6 +622,7 @@ function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisor
 			agent: request.agent,
 			childIndex: request.childIndex,
 			...(request.childTarget ? { childTarget: request.childTarget } : {}),
+			...(request.peer ? { peer: { sessionId: request.peer.sessionId, sessionFile: request.peer.sessionFile } } : {}),
 			message: reply.message,
 			createdAt: reply.createdAt,
 		});
@@ -572,7 +644,8 @@ function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, p
 		const matches = requests.filter((request) =>
 			request.id.toLowerCase().startsWith(normalizedTo)
 			|| request.agent.toLowerCase() === normalizedTo
-			|| request.childTarget?.toLowerCase() === normalizedTo,
+			|| request.childTarget?.toLowerCase() === normalizedTo
+			|| request.peer?.sessionId.toLowerCase() === normalizedTo,
 		);
 		if (matches.length === 1) return matches[0]!;
 		if (matches.length > 1) throw new Error(`Multiple pending supervisor requests match '${params.to}'. Use replyTo.`);
@@ -586,9 +659,7 @@ function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, p
 function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): Array<Record<string, unknown>> {
 	return [...pending.values()].map((request) => ({
 		id: request.id,
-		runId: request.runId,
-		agent: request.agent,
-		childIndex: request.childIndex,
+		...(request.peer ? { peer: request.peer } : { runId: request.runId, agent: request.agent, childIndex: request.childIndex }),
 		reason: request.reason,
 		expectsReply: request.expectsReply,
 	}));
@@ -649,6 +720,18 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	/** A request of a caller-owned run goes to the calling code: a visible record without a turn and an event. */
 	const callerOwnedRun = (request: SupervisorRequest): boolean =>
 		runState(request).asyncJobs.get(request.runId)?.callerOwned === true || deps.isCallerOwnedRun?.(request.runId) === true;
+	/** Every taken peer request goes to the code with its verified sender. */
+	const emitPeerRequest = (request: PendingSupervisorRequest, sender: PeerSender): void => {
+		(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REQUEST_EVENT, {
+			requestId: request.id,
+			reason: request.reason,
+			message: request.message,
+			...(request.interview !== undefined ? { interview: request.interview } : {}),
+			expectsReply: request.expectsReply,
+			...(request.expectsReply ? { expiresAt: requestExpiresAt(request, Date.now()) } : {}),
+			sender,
+		});
+	};
 	const pending = new Map<string, PendingSupervisorRequest>();
 	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
 	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
@@ -757,21 +840,30 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 				continue;
 			}
 			seenFiles.add(file);
+			if (request.sender !== undefined) {
+				const verified = verifyPeerSender(request.sender);
+				if ("error" in verified) {
+					refusePeerRequest(request, verified.error);
+					continue;
+				}
+				request.peer = verified.sender;
+			}
 			if (!request.expectsReply) {
 				// Progress is already visible through child activity; do not inject a
-				// parent message or trigger a parent model turn.
+				// parent message or trigger a parent model turn. A peer's goes to the code only.
+				if (request.peer) emitPeerRequest(request, request.peer);
 				removeRequestFile(request.requestFile);
 				continue;
 			}
 			rememberPendingRequest(request);
 			pending.set(request.id, request);
 			markForegroundSupervisorAttention(request, state);
-			const callerOwned = callerOwnedRun(request);
+			const callerOwned = !request.peer && callerOwnedRun(request);
 			// The ask is already queued above. A sendMessage failure (no UI, stale context) must not
 			// lose it, and must not abort the loop before the remaining asks register.
 			try {
 				pi.sendMessage({
-					customType: SUPERVISOR_REQUEST_MESSAGE_TYPE,
+					customType: request.peer ? PEER_REQUEST_MESSAGE_TYPE : SUPERVISOR_REQUEST_MESSAGE_TYPE,
 					content: requestVisibleText(request),
 					display: true,
 					details: {
@@ -779,9 +871,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 						requestId: request.id,
 						reason: request.reason,
 						expectsReply: request.expectsReply,
-						runId: request.runId,
-						agent: request.agent,
-						childIndex: request.childIndex,
+						...(request.peer ? { peer: request.peer } : { runId: request.runId, agent: request.agent, childIndex: request.childIndex }),
 						...(request.childTarget ? { childTarget: request.childTarget } : {}),
 						...(request.interview !== undefined ? { interview: request.interview } : {}),
 						requestBody: request.message,
@@ -805,7 +895,8 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 					expiresAt: requestExpiresAt(request, Date.now()),
 				});
 			}
-			(pi as { events?: IntercomEventBus }).events?.emit(INTERCOM_DETACH_REQUEST_EVENT, {
+			if (request.peer) emitPeerRequest(request, request.peer);
+			else (pi as { events?: IntercomEventBus }).events?.emit(INTERCOM_DETACH_REQUEST_EVENT, {
 				requestId: request.id,
 				runId: request.runId,
 				agent: request.agent,
@@ -880,6 +971,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			poll();
 			const request = pending.get(input.replyTo);
 			if (!request || !request.expectsReply) throw new Error(`No pending supervisor request found for replyTo '${input.replyTo}'.`);
+			if (request.peer) throw new Error(`Supervisor request ${input.replyTo} is a peer request; answer it with subagent_supervisor reply.`);
 			if (request.runId !== input.runId) throw new Error(`Supervisor request ${input.replyTo} belongs to run ${request.runId}, not ${input.runId}.`);
 			const reply = writeReply(request, input.message);
 			appendSupervisorReplyEntry(pi, request, reply);

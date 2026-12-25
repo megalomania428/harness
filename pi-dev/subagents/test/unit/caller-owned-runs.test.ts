@@ -136,6 +136,8 @@ describe("RPC callerOwned", () => {
 			assert.equal(ping.data.capabilities.callerOwnedRuns, true);
 			assert.equal(ping.data.capabilities.supervisorReply, true);
 			assert.equal(ping.data.events.supervisorRequest, SUBAGENT_SUPERVISOR_REQUEST_EVENT);
+			assert.equal(ping.data.events.peerRequest, "subagent:peer-request");
+			assert.deepEqual(ping.data.capabilities.peerRequests, { version: 1 });
 
 			const reply = await rpc(events, "reply", "reply", { runId: "run-1", replyTo: "request-1", message: " Proceed " }) as { success: true; data: unknown };
 			assert.deepEqual(reply.data, { replyTo: "request-1", runId: "run-1", agent: "worker" });

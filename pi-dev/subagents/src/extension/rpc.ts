@@ -16,6 +16,7 @@ import {
 	DIRS,
 	SUBAGENT_ASYNC_COMPLETE_EVENT,
 	SUBAGENT_CHILD_STATUS_EVENT,
+	SUBAGENT_PEER_REQUEST_EVENT,
 	SUBAGENT_PROCESS_TERMINAL_EVENT,
 	SUBAGENT_SUPERVISOR_REQUEST_EVENT,
 	SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
@@ -475,6 +476,7 @@ function pingData(ctx: ExtensionContext | null) {
 			statusActivity: { version: 1 },
 			statusTurns: { version: 1 },
 			peerOpen: { version: 1 },
+			peerRequests: { version: 1 },
 		},
 		events: {
 			ready: SUBAGENT_RPC_READY_EVENT,
@@ -484,6 +486,7 @@ function pingData(ctx: ExtensionContext | null) {
 			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
 			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
 			supervisorRequest: SUBAGENT_SUPERVISOR_REQUEST_EVENT,
+			peerRequest: SUBAGENT_PEER_REQUEST_EVENT,
 		},
 		session: sessionData(ctx),
 	};

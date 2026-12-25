@@ -50,6 +50,7 @@ import { registerSlashSubagentBridge } from "../slash/slash-bridge.ts";
 import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
 import {
 	renderSupervisorReply,
+	PEER_REQUEST_MESSAGE_TYPE,
 	renderSupervisorRequest,
 	SUPERVISOR_REPLY_ENTRY_TYPE,
 	SUPERVISOR_REQUEST_MESSAGE_TYPE,
@@ -657,6 +658,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	executorScheduled = executor.executeScheduled;
 
 	pi.registerMessageRenderer<SupervisorRequestMessageDetails>(SUPERVISOR_REQUEST_MESSAGE_TYPE, renderSupervisorRequest);
+	pi.registerMessageRenderer<SupervisorRequestMessageDetails>(PEER_REQUEST_MESSAGE_TYPE, renderSupervisorRequest);
 	const registerEntryRenderer = (pi as unknown as {
 		registerEntryRenderer?: (customType: string, renderer: (entry: { data?: unknown }, options: { expanded: boolean }, theme: ExtensionContext["ui"]["theme"]) => Component | undefined) => void;
 	}).registerEntryRenderer;
