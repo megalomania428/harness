@@ -51,12 +51,14 @@ export const actions = {
   inspect: object({
     action: constant('inspect'),
     mode: enumOf('all', 'main'),
+    new_topic: flag,
     inquiry_path: path,
     questions_path: path
   }, ['action', 'mode', 'inquiry_path']),
   precedents: object({
     action: constant('precedents'),
     keywords: { type: 'array', items: text, minItems: 1 },
+    new_topic: flag,
     inquiry_path: path,
     questions_path: path
   }, ['action', 'keywords', 'inquiry_path']),
