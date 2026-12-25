@@ -44,6 +44,26 @@ void test('spawn and resume are caller-owned, give the run and the session', asy
     { method: 'resume', params: { id: 's1', message: 'next', callerOwned: true } }
   ])
 })
+void test('the turns of status keep the cache tokens of a turn', async () => {
+  const client = subagentsClient(answering(() => ({
+    success: true,
+    data: {
+      text: '',
+      details: {
+        turns: {
+          total: 1,
+          items: [{
+            number: 3,
+            tokens: { input: 6, output: 9, cacheRead: 20, cacheWrite: 4 }
+          }]
+        }
+      }
+    }
+  })))
+  const turns = await client.turns('s1', 5)
+  assert.deepEqual(turns.items[0]?.tokens,
+    { input: 6, output: 9, cacheRead: 20, cacheWrite: 4 })
+})
 void test('a refusal, a tool error and silence of pi-subagents are errors', async () => {
   const refused = subagentsClient(answering(() =>
     ({ success: false, error: { code: 'invalid_state', message: 'child is running' } })))

@@ -48,6 +48,34 @@ export interface RunActivity {
   currentTool: string
   openTools: number
 }
+// A tool call of a turn in the turns view of status; a missing text field is empty.
+export interface TurnTool {
+  name: string
+  args: string
+  // An upper bound when approximate: the tools of a parallel batch end together.
+  durationMs?: number
+  approximate: boolean
+  // ok, error, running or pending.
+  outcome: string
+}
+// A turn of the agent: one assistant message with its tools.
+export interface Turn {
+  number: number
+  startedAt: string
+  endedAt: string
+  stopReason: string
+  text: string
+  // input is the uncached part of the input of a provider with a prompt cache.
+  tokens: { input: number, output: number, cacheRead: number, cacheWrite: number }
+  tools: TurnTool[]
+  toolsTruncated: boolean
+}
+// The last turns of a run, details.turns of status with view "turns" in pi-subagents
+// 0.69.0-p007.
+export interface RunTurns {
+  total: number
+  items: Turn[]
+}
 export interface Subagents {
   readonly ping: () => Promise<Record<string, unknown>>
   readonly spawn: (agent: string, task: string, model: string) => Promise<Launch>
@@ -56,6 +84,7 @@ export interface Subagents {
   readonly interrupt: (id: string) => Promise<void>
   readonly status: (id: string) => Promise<string>
   readonly activity: (id: string) => Promise<RunActivity>
+  readonly turns: (id: string, count: number) => Promise<RunTurns>
   readonly reply: (runId: string, replyTo: string, message: string) => Promise<void>
   readonly onComplete: (handler: (completion: Completion) => void) => () => void
   readonly onSupervisor: (handler: (request: SupervisorRequest) => void) => () => void
@@ -121,6 +150,46 @@ function parseActivity (data: Record<string, unknown>): RunActivity {
     openTools: activity.openTools
   }
 }
+function numberOf (value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+function parseTool (value: unknown): TurnTool {
+  const tool = isRecord(value) ? value : {}
+  return {
+    name: text(tool.name),
+    args: text(tool.args),
+    ...(typeof tool.durationMs === 'number' ? { durationMs: tool.durationMs } : {}),
+    approximate: tool.approximate === true,
+    outcome: text(tool.outcome)
+  }
+}
+function parseTurn (value: unknown): Turn {
+  const turn = isRecord(value) ? value : {}
+  const tokens = isRecord(turn.tokens) ? turn.tokens : {}
+  return {
+    number: numberOf(turn.number),
+    startedAt: text(turn.startedAt),
+    endedAt: text(turn.endedAt),
+    stopReason: text(turn.stopReason),
+    text: text(turn.text),
+    tokens: {
+      input: numberOf(tokens.input),
+      output: numberOf(tokens.output),
+      cacheRead: numberOf(tokens.cacheRead),
+      cacheWrite: numberOf(tokens.cacheWrite)
+    },
+    tools: Array.isArray(turn.tools) ? turn.tools.map(parseTool) : [],
+    toolsTruncated: turn.toolsTruncated === true
+  }
+}
+function parseTurns (data: Record<string, unknown>): RunTurns {
+  const details = isRecord(data.details) ? data.details : {}
+  const turns = isRecord(details.turns) ? details.turns : {}
+  if (!Array.isArray(turns.items)) {
+    throw new RpcError('bad_reply', 'status reply without turns')
+  }
+  return { total: numberOf(turns.total), items: turns.items.map(parseTurn) }
+}
 // The RPC of pi-subagents on the event bus of this Pi process: the reply listener goes
 // up before the request, every run is caller-owned, so no completion wakes the model of
 // the regulation session.
@@ -175,6 +244,8 @@ export function subagentsClient (events: EventBus, timeoutMs = 60_000): Subagent
     interrupt: async (id) => { await request('interrupt', { id }) },
     status: async (id) => contentText(await request('status', { id })),
     activity: async (id) => parseActivity(await request('status', { id })),
+    turns: async (id, count) =>
+      parseTurns(await request('status', { id, view: 'turns', turns: count })),
     reply: async (runId, replyTo, message) => {
       await request('reply', { runId, replyTo, message })
     },

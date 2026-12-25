@@ -55,6 +55,8 @@ export interface PendingRequest {
   asking?: boolean
   // pi-subagents refused a resume of a running child; the request goes out again later.
   deferred?: string
+  // The deferred message is the text of a watcher: its later send tells its outcome.
+  deferredWatch?: boolean
   // Waits for /mega-slam continue after a failure or a launch of unknown outcome.
   stale?: boolean
   // pi-subagents may have started the launch: no new one without a check or the human.
@@ -116,6 +118,22 @@ export interface IdleEpisode {
   // The tool status showed open when the episode opened; empty without one.
   tool: string
 }
+// The escalation of an idle episode to the moderator, kept across restarts.
+export interface Escalation {
+  runId: string
+  // The start of its episode: a new episode of the same run escalates anew.
+  start: string
+  // asked: the request to the moderator is queued or out; waiting: the moderator said
+  // wait at the time at; prompting: the agent is interrupted for the prompt.
+  status: 'asked' | 'waiting' | 'prompting'
+  at: string
+  // The turns of the last summary.
+  turns: number
+  reason?: string
+  prompt?: string
+  // The ledger has told that the moderator is stopped.
+  stopped?: boolean
+}
 export type RunPhase = 'setup' | 'stage' | 'waiting' | 'done' | 'stopped'
 // An amendment on its way to task.md or decisions.md; the offset is the size of the file
 // before the first try, so a write a crash left unrecorded is not repeated.
@@ -152,7 +170,12 @@ export interface RunState extends RunIdentity {
   // The open idle episodes of the watch by agent key.
   // pausedAt: when the watch last saw a pause, so a run its interrupt missed is not
   // idle for the time of the pause.
-  watch?: { episodes: Record<string, IdleEpisode>, pausedAt?: string }
+  // escalations: the escalations of the episodes to the moderator by agent key.
+  watch?: {
+    episodes: Record<string, IdleEpisode>
+    pausedAt?: string
+    escalations?: Record<string, Escalation>
+  }
   committed: boolean
   agents: Record<string, AgentRecord>
   prompts: PendingPrompt[]

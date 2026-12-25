@@ -35,6 +35,8 @@ export const MAX_CORRECTIONS = 3
 export const MAX_FAILURES = 2
 export const DEFAULT_VARIANT = '06'
 const AMEND_PURPOSE = 'core:amend'
+// The stage of the requests of the watchers: their answers go to the watchers.
+const WATCH_STAGE = 'watch'
 const STAGE_NUMBERS: Readonly<Record<string, string>> = {
   setup: '0', inspection: '1', 'spec-review': '2', execution: '3', watch: '0'
 }
@@ -82,6 +84,10 @@ export interface WatchHost {
   // completion is no Stop of the human; false when there is no turn to interrupt or
   // the interrupt failed.
   readonly interrupt: (agentKey: string) => Promise<boolean>
+  // Queues a request to an agent as a stage effect does; its answer goes to
+  // Watcher.answered, and a request the core gives up on pauses the run.
+  readonly request: (spec: RequestSpec) => Promise<void>
+  readonly pause: (reason: string) => Promise<void>
 }
 // A watcher of the run beside the stages, ticking on a timer of its own.
 export interface Watcher {
@@ -93,6 +99,11 @@ export interface Watcher {
   // The turn its interrupt ended; true when the watcher takes the agent over,
   // otherwise the turn goes on as after a pause.
   readonly interrupted?: (host: WatchHost, agentKey: string) => Promise<boolean>
+  // An answer to a request of a watcher; true when the watcher took it.
+  readonly answered?: (host: WatchHost, answer: AgentAnswer) => Promise<boolean>
+  // The text that resumes an interrupted turn of the agent instead of the common one;
+  // undefined leaves it to the next watcher.
+  readonly resumeText?: (host: WatchHost, agentKey: string) => Promise<string | undefined>
 }
 type Result = Pick<Completion, 'success' | 'state' | 'output' | 'error'>
 function schemas (): Map<string, JsonSchema> {
@@ -200,7 +211,8 @@ export class RunController {
     try {
       await this.serial(async () => {
         await work()
-        await this.drainOutbox()
+        // A closed controller leaves the queue to the one that owns state.json now.
+        if (!this.closed) await this.drainOutbox()
       })
     } catch (error) {
       await this.serial(async () => {
@@ -567,6 +579,7 @@ export class RunController {
     // A refusal of a busy session defers the message again; a crash during the call
     // leaves a launch of unknown outcome, which only a check or the human repeats.
     pending.deferred = undefined
+    pending.deferredWatch = undefined
     await this.save()
     // The launch counts from the call: an event of the run may come before its reply.
     const sentAt = (this.deps.now?.() ?? new Date()).toISOString()
@@ -675,7 +688,7 @@ export class RunController {
       await this.ledger.event(`${record.key}: ход прерван${ours ? ' паузой' : ''}`)
       if (ours && this.state.paused === undefined) {
         // The run went on before the interrupt of its pause landed.
-        await this.send(record, MESSAGES.resumed)
+        await this.resumeTurn(record)
         return
       }
       pending.interrupted = true
@@ -776,6 +789,8 @@ export class RunController {
     try {
       if (inbox.answer.purpose === AMEND_PURPOSE) {
         await this.onAmendAnswer(inbox.stage, inbox.answer.value)
+      } else if (inbox.stage === WATCH_STAGE) {
+        await this.watchAnswered(inbox.answer)
       } else {
         await this.dispatch(inbox.stage, async (stage, context, data) =>
           await stage.onAnswer(context, data, inbox.answer))
@@ -785,6 +800,8 @@ export class RunController {
       if (amend !== undefined) this.state.amends.unshift(amend)
       throw error
     }
+    // A reload during the answer of a watcher leaves state.json to the new controller.
+    if (inbox.stage === WATCH_STAGE && this.closed) return
     await this.save()
   }
 
@@ -926,7 +943,9 @@ export class RunController {
       rpc: this.deps.rpc,
       now: () => this.deps.now?.() ?? new Date(),
       save: async () => { await this.watchSave() },
-      interrupt: async (agentKey) => await this.interruptForWatch(agentKey)
+      interrupt: async (agentKey) => await this.interruptForWatch(agentKey),
+      request: async (spec) => { await this.requestForWatch(spec) },
+      pause: async (reason) => { await this.pauseForWatch(reason) }
     }
   }
 
@@ -982,7 +1001,63 @@ export class RunController {
     for (const watcher of this.deps.watchers ?? []) {
       if (await watcher.interrupted?.(this.watchHost(), record.key) === true) return
     }
-    await this.send(record, MESSAGES.resumed)
+    // A reload may close the controller while a watcher asks about the agent; the
+    // reloaded run takes the turn up from its saved intent.
+    if (this.closed) return
+    await this.resumeTurn(record)
+  }
+
+  // Saved like the effects of a stage handler: the drain after the operation sends it
+  // once the agent is free.
+  private async requestForWatch (spec: RequestSpec): Promise<void> {
+    if (this.closed) return
+    const outbox = this.state.outbox ?? []
+    outbox.push({ kind: 'request', stage: WATCH_STAGE, spec })
+    this.state.outbox = outbox
+    await this.save()
+  }
+
+  private async pauseForWatch (reason: string): Promise<void> {
+    if (!this.closed) await this.pauseRun(reason)
+  }
+
+  private async watchAnswered (answer: AgentAnswer): Promise<void> {
+    for (const watcher of this.deps.watchers ?? []) {
+      if (await watcher.answered?.(this.watchHost(), answer) === true) return
+    }
+    await this.watchEvent(
+      `${answer.agentKey}: ответ надзору пропущен (${answer.purpose})`)
+  }
+
+  // A watcher may resume the turn it interrupted with its own text, also after a pause
+  // or a restart took the interrupt over; the line after the send tells its outcome.
+  private async resumeTurn (record: AgentRecord): Promise<void> {
+    let text: string | undefined
+    for (const watcher of this.deps.watchers ?? []) {
+      text = await watcher.resumeText?.(this.watchHost(), record.key)
+      if (text !== undefined) break
+    }
+    await this.send(record, text ?? MESSAGES.resumed)
+    if (text !== undefined) await this.watchOutcome(record)
+  }
+
+  // The line after a send of a text of a watcher; a deferred text tells it again when the
+  // poll sends it.
+  private async watchOutcome (record: AgentRecord): Promise<void> {
+    if (this.closed) return
+    const pending = record.pending
+    if (pending?.deferred !== undefined) {
+      pending.deferredWatch = true
+      await this.save()
+    }
+    const outcome = pending?.runId !== undefined
+      ? 'отправлен'
+      : pending?.deferred !== undefined
+        ? 'отложен до свободной сессии'
+        : pending?.unknownLaunch === true
+          ? 'отправлен с неизвестным исходом запуска'
+          : 'не отправлен: запуск не удался'
+    await this.ledger.event(`${record.key}: текст надзора ${outcome}`)
   }
 
   // A failed watcher leaves the pause it reacts to in place.
@@ -1326,7 +1401,7 @@ export class RunController {
       if (pending === undefined) continue
       if (pending.interrupted === true) {
         pending.interrupted = undefined
-        await this.send(record, MESSAGES.resumed)
+        await this.resumeTurn(record)
       } else if (pending.stale === true) {
         await this.retry(record)
       } else if (this.watch.has(record.key) && pending.runId !== undefined &&
@@ -1691,7 +1766,7 @@ export class RunController {
       const ours = pending.pauseFor === pending.runId
       pending.pauseFor = undefined
       if (ours) {
-        await this.send(record, MESSAGES.resumed)
+        await this.resumeTurn(record)
         return
       }
       pending.interrupted = true
@@ -1750,7 +1825,9 @@ export class RunController {
       // A launch of unknown outcome goes out again only through retry: after status or
       // the word of the human.
       if (pending.deferred !== undefined && pending.stale !== true) {
+        const watched = pending.deferredWatch === true
         await this.send(record, pending.deferred)
+        if (watched) await this.watchOutcome(record)
       } else if (this.watch.has(record.key)) {
         this.watch.delete(record.key)
         if (pending.stale === true) await this.retry(record)

@@ -15,7 +15,7 @@ interface Probed { activity: RunActivity, at: Date }
 type Probe = Probed | { error: string }
 // The run of the turn the agent owes: a request is out and nothing of the regulation
 // or the human holds it – no question, pause, stop, drop or interrupt on its way.
-function owedRun (record: AgentRecord): string | undefined {
+export function owedRun (record: AgentRecord): string | undefined {
   const pending = record.pending
   if (pending?.runId === undefined || record.sessionKey === undefined ||
     record.intent !== undefined || record.retired === true) return undefined
@@ -32,7 +32,7 @@ function stamp (text: string | undefined): number {
   const value = Date.parse(text ?? '')
   return Number.isNaN(value) ? 0 : value
 }
-async function within<T> (work: Promise<T>, ms: number): Promise<T> {
+export async function within<T> (work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const late = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => { // DevSkim: ignore DS172411
