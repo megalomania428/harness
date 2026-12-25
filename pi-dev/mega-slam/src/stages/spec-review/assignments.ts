@@ -121,6 +121,8 @@ export function reviewRequest (
     stageNo: string
     data: Readonly<Record<string, string>>
     purpose: string
+    // A repeated round writes no plan, so its template has no plan_path.
+    plan?: boolean
   },
   preface?: string
 ): RequestSpec {
@@ -129,7 +131,11 @@ export function reviewRequest (
     model: reviewer.model,
     template: base.template,
     stageNo: base.stageNo,
-    data: { ...base.data, plan_path: files.plan, review_path: files.review },
+    data: {
+      ...base.data,
+      ...(base.plan === false ? {} : { plan_path: files.plan }),
+      review_path: files.review
+    },
     purpose: base.purpose,
     ...(preface === undefined ? {} : { preface })
   }

@@ -79,7 +79,7 @@ function presence (data: SpecReviewData): string {
   return `ушёл – ${String(rounds)} раунда без вопросов подряд; развилки решать без ` +
     'него по правилам решений без пользователя'
 }
-function remarksPath (ctx: StageContext, data: SpecReviewData): string {
+export function remarksPath (ctx: StageContext, data: SpecReviewData): string {
   return join(ctx.state.runDir, `remarks-${STAGE_NO}-${pad2(data.round)}.md`)
 }
 // The files of one architect turn carry the stage number, so they never meet the
@@ -143,12 +143,12 @@ export async function collected (
     `архитектору: ${remarksPath(ctx, data)}`)
   return { kind: 'continue', data: await requestArchitect(ctx, data) }
 }
-// Task 090 replaces this call with the next step of the cycle.
+// The stage takes the next step of the cycle from step decided in the same handler.
 async function decided (
   ctx: StageContext, data: SpecReviewData, outcome: string
 ): Promise<StageStep> {
   await ctx.ledger.event(`этап 2: решения раунда ${pad2(data.round)} применены, ` +
-    `${outcome}; ждёт следующего шага цикла`)
+    outcome)
   return { kind: 'continue', data: { ...data, step: 'decided' } }
 }
 async function rejected (

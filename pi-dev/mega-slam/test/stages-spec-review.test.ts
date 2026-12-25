@@ -354,7 +354,7 @@ void test('accepted decisions and a new version reach the base and criteria.md',
     })
     await settle(controller)
     const data = stageData(controller)
-    assert.equal(data.step, 'decided')
+    assert.equal(data.step, 'recheck')
     assert.deepEqual(data.spec, { path: spec, sha256: V2_SHA })
     assert.equal(data.db.remarks[0].status, 'accepted')
     assert.equal(await readFile(join(built.runDir, 'criteria.md'), 'utf8'),
@@ -362,7 +362,7 @@ void test('accepted decisions and a new version reach the base and criteria.md',
     assert.ok(existsSync(join(built.runDir, 'spec-v02-changes.diff')))
     const log = await ledger(built)
     assert.ok(log.includes(`версия спеки: ${spec} ${V2_SHA}`))
-    assert.ok(log.includes('ждёт следующего шага цикла'))
+    assert.ok(log.includes('решения раунда 01 применены, версия spec-v02.md принята'))
     controller.close()
   })
 void test('an answer that fails the checks applies nothing and goes back', async () => {
@@ -464,7 +464,7 @@ void test('the answer after run passes only with a summary of every result',
     await write(facts, '# Сводка\n- run-2-01-worker.md\n- run-2-01-lead.md\n')
     decide(built, value)
     await settle(controller)
-    assert.equal(stageData(controller).step, 'decided')
+    assert.equal(stageData(controller).step, 'recheck')
     assert.equal(stageData(controller).db.remarks[0].status, 'accepted')
     controller.close()
   })
@@ -484,7 +484,7 @@ void test('the summary after run names only the results that passed', async () =
   await write(facts, '# Сводка\n- run-2-01-worker.md\n')
   decide(built, value)
   await settle(controller)
-  assert.equal(stageData(controller).step, 'decided')
+  assert.equal(stageData(controller).step, 'recheck')
   controller.close()
 })
 void test('a final none after the reviewed version changed in place goes back',
@@ -505,8 +505,13 @@ void test('a final none after the reviewed version changed in place goes back',
     await write(reviewed, '# Спека\n')
     decide(built, value)
     await settle(controller)
-    assert.equal(stageData(controller).step, 'decided')
-    assert.equal(stageData(controller).db.remarks[0].status, 'rejected')
+    assert.equal(controller.snapshot.phase, 'waiting')
+    assert.equal(controller.snapshot.next?.id, 'execution')
+    const result = controller.snapshot.results['spec-review'] as
+      SpecReviewData['spec'] & { db: SpecReviewData['db'] }
+    assert.equal(result.path, built.spec?.path)
+    assert.equal(result.sha256, built.spec?.sha256)
+    assert.equal(result.db.remarks[0].status, 'rejected')
     controller.close()
   })
 // Nothing of an answer applies: the base, criteria.md and the ledger line of decisions.
@@ -534,7 +539,7 @@ void test('an answer spec with empty edits goes back, then a fresh diff is kept'
     await rm(edits, { recursive: true })
     decide(built, value)
     await settle(controller)
-    assert.equal(stageData(controller).step, 'decided')
+    assert.equal(stageData(controller).step, 'recheck')
     assert.ok(existsSync(join(built.runDir, 'criteria.md')))
     const text = await readFile(changes, 'utf8')
     assert.ok(!text.includes('прежний ответ'))

@@ -2,21 +2,31 @@
 // cspell:ignore ревьюером скилла
 import { rename } from 'node:fs/promises'
 import { basename } from 'node:path'
-import { pad2 } from '../../core/fs.ts'
+import { pad2, writeFileAtomic } from '../../core/fs.ts'
 import type {
   AgentAnswer, AgentFailure, FormContext, Stage, StageContext, StageStep
 } from '../../core/stage.ts'
 import { isFile } from '../../paths.ts'
+import type { ApprovedSpec } from '../execution/executor.ts'
 import type { InspectionResult } from '../inspection/index.ts'
 import {
   ARCHITECT, architectAnswer, architectForm, architectFormAnswer, architectState,
-  collected, humanAnswered, researchAnswer, researchFailure, type ArchitectState
+  collected, humanAnswered, remarksPath, researchAnswer, researchFailure,
+  type ArchitectState
 } from './architect.ts'
 import {
   checkReview, reviewers, reviewFiles, reviewInputs, reviewRequest, specSet
 } from './assignments.ts'
+import {
+  absorb, batchAnswer, batchFailure, batchForm, batchFormAnswer, changesSince,
+  cycleState, fullRoundState, plan, startRecheck, type Batched, type CycleConfig,
+  type CycleState, type From, type Quorum
+} from './cycle.ts'
+import { remarksText } from './decisions.ts'
 import type { Verdict } from './remarks-parse.ts'
-import { addRemarks, emptyRemarkDb, type RemarkDb } from './remarks.ts'
+import {
+  addRemarks, deferFixes, emptyRemarkDb, writeRemarkFiles, type RemarkDb
+} from './remarks.ts'
 import { DECLINED, SUBAGENTS } from './run.ts'
 import { replaceDiff, sha256Of } from './spec-version.ts'
 // Refused files go back to the same reviewer this many times in a row before the
@@ -26,6 +36,14 @@ const MAX_RETURNS = 3
 const MIN_REVIEWERS = 2
 const STAGE_NO = '2'
 const TEMPLATE = { stage: 'spec-review', name: 'reviewer-review' }
+const REPEAT_TEMPLATE = { stage: 'spec-review', name: 'reviewer-repeat' }
+const CYCLE: CycleConfig = {
+  stageNo: STAGE_NO,
+  role: 'reviewer',
+  prefix: 'spec-review',
+  recheck: { stage: 'spec-review', name: 'reviewer-recheck' },
+  recheckData: ['spec_set']
+}
 const AGAIN = 'Вернуть ревьюеру ещё раз'
 const REPEAT = 'Повторить этим ревьюером'
 const EXCLUDE = 'Исключить из раунда'
@@ -48,21 +66,26 @@ interface RoundReviewer {
 }
 type ArchitectStep = 'architect' | 'research' | 'waiting' | 'missing' | 'stalled'
 export interface SpecReviewData {
-  // review: the round is out; architect: a request is out to the architect; research:
-  // an action of the architect works; waiting: the architect waits for answers to its
-  // questions; missing, stalled and rejected: a form of the stage waits for the human;
-  // decided: the decisions and the version wait for the next step of the cycle.
-  step: 'review' | ArchitectStep | 'rejected' | 'decided'
+  // review: a full round is out; recheck: the rechecks of the authors are out;
+  // consult: disputes wait for the consultation of task 100; architect: a request is
+  // out to the architect; research: an action of the architect works; waiting: the
+  // architect waits for answers to its questions; missing, stalled and rejected: a
+  // form of the stage waits for the human; decided: a final answer of the architect
+  // applied, for the next step of the cycle in the same handler.
+  step: 'review' | 'recheck' | 'consult' | ArchitectStep | 'rejected' | 'decided'
   spec: { path: string, sha256: string }
   // Passed on from stage 1 for the count of rounds without questions.
   presence: { threshold: number, rounds: number }
+  // The number of the latest full round.
   round: number
   // The data of the assignment besides the files of each reviewer, kept so a returned
   // request repeats the assignment as it was.
   base: { spec_set: string, inputs: string }
   db: RemarkDb
+  // The reviewers of the latest full round.
   reviewers: RoundReviewer[]
   architect: ArchitectState
+  cycle: CycleState
 }
 function inspectionResult (input: unknown): InspectionResult {
   const value = input as {
@@ -83,12 +106,15 @@ function inspectionResult (input: unknown): InspectionResult {
 async function request (
   ctx: StageContext, data: SpecReviewData, reviewer: RoundReviewer, preface?: string
 ): Promise<void> {
+  // A full round after the first marks the earlier remarks and writes no plan.
+  const repeat = data.round === 1 ? undefined : data.cycle.repeat
   await ctx.request(reviewRequest(reviewer, reviewer, {
     role: 'reviewer',
-    template: TEMPLATE,
+    template: repeat === undefined ? TEMPLATE : REPEAT_TEMPLATE,
     stageNo: STAGE_NO,
-    data: data.base,
-    purpose: reviewer.purpose
+    data: repeat === undefined ? data.base : { ...data.base, ...repeat },
+    purpose: reviewer.purpose,
+    plan: repeat === undefined
   }, preface))
 }
 function replaced (
@@ -106,21 +132,26 @@ function others (data: SpecReviewData, reviewer: RoundReviewer): number {
 function label (data: SpecReviewData, reviewer: RoundReviewer): string {
   return `ревьюер ${reviewer.name}, раунд ${pad2(data.round)}`
 }
+// Only the first full round writes a plan.
+function answerFiles (data: SpecReviewData, reviewer: RoundReviewer): string {
+  return data.round === 1 ? `${reviewer.plan} и ${reviewer.review}` : reviewer.review
+}
 function returnNote (
-  reviewer: RoundReviewer, problems: readonly string[], comment: string
+  files: string, problems: readonly string[], comment: string
 ): string {
   const told = comment === '' ? '' : `\nКомментарий пользователя: ${comment}\n`
   return 'Регламент вернул ответ: файлы ревью не прошли проверку.\n' +
     problems.map((problem) => `- ${problem}\n`).join('') + told +
-    `\nИсправить перечисленное в тех же файлах ${reviewer.plan} и ${reviewer.review} ` +
+    `\nИсправить перечисленное в тех же файлах ${files} ` +
     'и ответить заново по схеме задания. Задание ниже повторено для справки.'
 }
-function blockedNote (reviewer: RoundReviewer, comment: string): string {
+function blockedNote (
+  reviewer: RoundReviewer, files: string, comment: string
+): string {
   const told = comment === '' ? '' : `Дополнение пользователя: ${comment}\n`
   return `Регламент повторяет ревью после BLOCKED: ${reviewer.note ?? ''}\n${told}` +
-    'Прежние план и файл замечаний, какие были, переименованы с суффиксом -blocked; ' +
-    'записать план и замечания заново по путям задания. Задание ниже повторено для ' +
-    'справки.'
+    'Прежние файлы, какие были, переименованы с суффиксом -blocked; записать заново ' +
+    `${files} по путям задания. Задание ниже повторено для справки.`
 }
 // The first free name with -blocked before .md, so a second BLOCKED in the round keeps
 // the first files.
@@ -137,6 +168,17 @@ async function setAside (path: string): Promise<string | undefined> {
   const target = await blockedPath(path)
   await rename(path, target)
   return target
+}
+// Every reviewer of the setup takes each full round: dropping out holds for one round.
+function roundReviewers (ctx: StageContext, round: number): RoundReviewer[] {
+  const choices = ctx.state.setup?.models.reviewer ?? []
+  return reviewers(choices).map((reviewer): RoundReviewer => ({
+    ...reviewer,
+    ...reviewFiles(ctx.state.runDir, 'reviewer', STAGE_NO, round, reviewer),
+    purpose: `spec-review:${pad2(round)}:${reviewer.name}`,
+    state: 'working',
+    returns: 0
+  }))
 }
 async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
   const result = inspectionResult(input)
@@ -167,13 +209,8 @@ async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
     },
     db: emptyRemarkDb(),
     architect: architectState(),
-    reviewers: reviewers(choices).map((reviewer) => ({
-      ...reviewer,
-      ...reviewFiles(ctx.state.runDir, 'reviewer', STAGE_NO, round, reviewer),
-      purpose: `spec-review:${pad2(round)}:${reviewer.name}`,
-      state: 'working',
-      returns: 0
-    }))
+    reviewers: roundReviewers(ctx, round),
+    cycle: cycleState(result.spec.path)
   }
   const models = data.reviewers.map((item) => item.model).join(', ')
   await ctx.ledger.event(`этап 2, раунд ${pad2(round)}: спека ${result.spec.path} ` +
@@ -181,12 +218,103 @@ async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
   for (const reviewer of data.reviewers) await request(ctx, data, reviewer)
   return { kind: 'continue', data }
 }
+// A full round of every reviewer after a fixed CRIT, a rewritten mechanism or a quorum
+// not reached.
+async function fullRound (ctx: StageContext, raw: SpecReviewData): Promise<StageStep> {
+  const changes = await changesSince(raw.spec.path, raw.cycle.reviewed)
+  const shown = changes.length > 0 ? changes.join(', ') : await decisionFile(ctx, raw)
+  const round = raw.round + 1
+  const data: SpecReviewData = {
+    ...raw,
+    step: 'review',
+    round,
+    reviewers: roundReviewers(ctx, round),
+    cycle: fullRoundState(raw, shown)
+  }
+  const models = data.reviewers.map((item) => item.model).join(', ')
+  await ctx.ledger.event(`этап 2, раунд ${pad2(round)}: полный раунд, спека ` +
+    `${data.spec.path} ${data.spec.sha256}, прежних замечаний к отметке ` +
+    `${String(data.cycle.prior.length)}, ревьюеры ${models}`)
+  for (const reviewer of data.reviewers) await request(ctx, data, reviewer)
+  return { kind: 'continue', data }
+}
+// A step without a new version shows the decisions instead of the changes.
+async function decisionFile (ctx: StageContext, data: SpecReviewData): Promise<string> {
+  const path = remarksPath(ctx, data)
+  const title = `Замечания раунда ${pad2(data.round)}`
+  await writeFileAtomic(path, remarksText(data.db, title))
+  return path
+}
+// Task 100 replaces this call with the consultation of the disputes.
+async function consult (ctx: StageContext, data: SpecReviewData): Promise<StageStep> {
+  for (const dispute of data.cycle.disputes) {
+    await ctx.ledger.event(`этап 2: спор ${dispute.key} ждёт консультации – ` +
+      dispute.question)
+  }
+  return { kind: 'continue', data: { ...data, step: 'consult' } }
+}
+// The cycle is over: the current version leaves the stage with its SHA256 and the base.
+async function exit (
+  ctx: StageContext, data: SpecReviewData, quorum: Quorum
+): Promise<StageStep> {
+  await ctx.ledger.event(`этап 2: цикл ревью пройден – ${String(quorum.approved)} из ` +
+    `${String(quorum.working)} ревьюеров последнего полного раунда APPROVED после ` +
+    `пересчёта, открытых CRIT и WARN нет; спека ${data.spec.path} ${data.spec.sha256}`)
+  const result: ApprovedSpec & { db: RemarkDb } = {
+    path: data.spec.path, sha256: data.spec.sha256, db: data.db
+  }
+  return { kind: 'exit', result }
+}
+// The next step of the cycle by the base of remarks: decided follows a final answer of
+// the architect, collected a full round or a recheck.
+async function advance (
+  ctx: StageContext, raw: SpecReviewData, from: From
+): Promise<StageStep> {
+  const taken = absorb(raw, from)
+  for (const note of taken.notes) await ctx.ledger.event(note)
+  let data = taken.host
+  const next = plan(data, from, data.architect.events.length, taken.unchecked)
+  const name = basename(data.spec.path)
+  // A version gets one entry, even when its step is taken again.
+  if (next.deferred.length > 0 && !data.db.deferred.some((item) => item.spec === name)) {
+    const change = deferFixes(data.db, name, next.deferred)
+    for (const note of change.notes) await ctx.ledger.event(note)
+    for (const problem of change.problems) {
+      await ctx.ledger.event(`deferred.md не дописан: ${problem}`)
+    }
+    data = { ...data, db: change.db }
+    await writeRemarkFiles(ctx.state.runDir, change.db)
+  }
+  const step = next.step
+  if (step.kind === 'consult') return await consult(ctx, data)
+  if (step.kind === 'architect') return await collected(ctx, data)
+  if (step.kind === 'full') return await fullRound(ctx, data)
+  if (step.kind === 'recheck') {
+    const changes = await changesSince(data.spec.path, data.cycle.checked)
+    const shown = changes.length > 0 ? changes.join(', ') : await decisionFile(ctx, data)
+    return await batched(ctx, await startRecheck(ctx, data, step.checks, shown, CYCLE))
+  }
+  return await exit(ctx, data, step.quorum)
+}
+async function batched (
+  ctx: StageContext, result: Batched<SpecReviewData>
+): Promise<StageStep> {
+  const data = result.host
+  if (result.kind === 'over') return await advance(ctx, data, 'collected')
+  const step = data.cycle.batch?.kind ?? data.step
+  return { kind: 'continue', data: { ...data, step } }
+}
+async function architected (ctx: StageContext, step: StageStep): Promise<StageStep> {
+  if (step.kind !== 'continue') return step
+  const data = step.data as SpecReviewData
+  return data.step === 'decided' ? await advance(ctx, data, 'decided') : step
+}
 // The round ends when no reviewer works or waits for a form.
 async function settled (ctx: StageContext, data: SpecReviewData): Promise<StageStep> {
   const open = data.reviewers.some((item) =>
     item.state === 'working' || item.state === 'rejected' || item.state === 'blocked')
   if (open) return { kind: 'continue', data }
-  return await collected(ctx, data)
+  return await advance(ctx, data, 'collected')
 }
 async function refused (
   ctx: StageContext, data: SpecReviewData, reviewer: RoundReviewer,
@@ -202,15 +330,21 @@ async function refused (
     return { kind: 'continue', data: held }
   }
   const next = replaced(data, reviewer, { returns, problems })
-  await request(ctx, next, reviewer, returnNote(reviewer, problems, ''))
+  const note = returnNote(answerFiles(data, reviewer), problems, '')
+  await request(ctx, next, reviewer, note)
   return { kind: 'continue', data: next }
 }
 async function answered (
   ctx: StageContext, raw: unknown, answer: AgentAnswer
 ): Promise<StageStep> {
   const data = raw as SpecReviewData
-  if (answer.purpose === ARCHITECT) return await architectAnswer(ctx, data, answer)
+  if (answer.purpose === ARCHITECT) {
+    return await architected(ctx, await architectAnswer(ctx, data, answer))
+  }
   if (data.step === 'research') return await researchAnswer(ctx, data, answer)
+  if (data.step === 'recheck') {
+    return await batched(ctx, await batchAnswer(ctx, data, answer, CYCLE))
+  }
   const reviewer = data.reviewers.find((item) =>
     item.purpose === answer.purpose && item.state === 'working')
   if (data.step !== 'review' || reviewer === undefined) {
@@ -218,7 +352,10 @@ async function answered (
     return { kind: 'continue', data }
   }
   const check = await checkReview({
-    value: answer.value, files: reviewer, plan: data.round === 1, prior: []
+    value: answer.value,
+    files: reviewer,
+    plan: data.round === 1,
+    prior: data.db.remarks.filter((remark) => data.cycle.prior.includes(remark.id))
   })
   if (check.parsed === undefined) {
     return await refused(ctx, data, reviewer, check.problems)
@@ -252,6 +389,10 @@ async function failed (
 ): Promise<StageStep | undefined> {
   const data = raw as SpecReviewData
   if (data.step === 'research') return await researchFailure(ctx, data, failure)
+  if (data.step === 'recheck') {
+    const result = await batchFailure(ctx, data, failure, CYCLE)
+    return result === undefined ? undefined : await batched(ctx, result)
+  }
   const reviewer = data.reviewers.find((item) =>
     item.purpose === failure.purpose && item.state === 'working')
   if (reviewer === undefined) return undefined
@@ -283,6 +424,7 @@ async function form (
 ): Promise<unknown> {
   const data = raw as SpecReviewData
   if (tag.startsWith('architect:')) return await architectForm(ctx, data, tag)
+  if (tag.startsWith('recheck:')) return await batchForm(ctx, data, tag)
   const reviewer = tagged(data, tag)
   const ui = ctx.ui
   if (reviewer === undefined || ui === undefined || !ui.hasUI) return undefined
@@ -311,6 +453,9 @@ async function formAnswer (
   if (tag.startsWith('architect:')) {
     return await architectFormAnswer(ctx, data, tag, value)
   }
+  if (tag.startsWith('recheck:')) {
+    return await batched(ctx, await batchFormAnswer(ctx, data, tag, value, CYCLE))
+  }
   const reviewer = tagged(data, tag)
   if (reviewer === undefined) return { kind: 'continue', data }
   const { action, comment } = value as { action: string, comment: string }
@@ -319,7 +464,7 @@ async function formAnswer (
       'ревьюеру')
     const next = replaced(data, reviewer, { state: 'working', returns: 0 })
     await request(ctx, next, reviewer,
-      returnNote(reviewer, reviewer.problems ?? [], comment))
+      returnNote(answerFiles(data, reviewer), reviewer.problems ?? [], comment))
     return { kind: 'continue', data: next }
   }
   // Another reviewer may have dropped out while the form was open.
@@ -343,11 +488,13 @@ async function formAnswer (
   await ctx.ledger.event(`${label(data, reviewer)}: повтор после BLOCKED, прежние ` +
     `файлы – ${moved.length === 0 ? 'нет' : moved.join(', ')}`)
   const next = replaced(data, reviewer, { state: 'working', returns: 0 })
-  await request(ctx, next, reviewer, blockedNote(reviewer, comment))
+  const note = blockedNote(reviewer, answerFiles(data, reviewer), comment)
+  await request(ctx, next, reviewer, note)
   return { kind: 'continue', data: next }
 }
 // Stage 2 of the skill: the spec of stage 1 goes to every reviewer of the setup, their
-// remarks files go to the base of remarks and the architect decides on them.
+// remarks go to the base of remarks, the architect decides on them and the cycle of
+// cycle.ts takes each next step until the quorum lets the version leave.
 export const specReviewStage: Stage = {
   id: 'spec-review',
   enter: start,
