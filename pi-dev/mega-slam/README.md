@@ -113,6 +113,18 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - The snapshot before the pause goes to the ledger only: the paused stage keeps its data from before the failed launch, so after `/mega-slam continue` the bundles of the repeated launch also cover the failed attempt.
 - After the answer the stage takes a snapshot and writes `diff-<N>.patch` from `T0`, and `diff-<N>-round.patch` only when an earlier failed launch moved the tree.
 - It records the attachments that differ from their manifest taken at the start and a change of the attachments directory during the run, also one that appears without attachments at the start. The report check takes the run from there.
+- The report check of `src/stages/execution/report.ts` wants the answered `report_path` equal to the given one, the report file not empty and the logs directory.
+  - Logs are only the files `<NN>-<name>.log` directly in the logs directory; each needs a first line and the last line `rc=<code>`. `DONE` and `DONE_WITH_CONCERNS` need at least one, `NEEDS_CONTEXT` and `BLOCKED` none.
+  - A `.log` the report names in the logs directory, by an absolute path or after the directory name as a path segment, must be there:
+    - `<NN>-<name>.log` directly in it as one of these logs, any other path as a file;
+    - an absolute path elsewhere must exist;
+    - bare names, other relative paths and paths after `host:` or in a URL are not checked.
+  - An unreadable report, logs directory or log is a contradiction with its error.
+  - For `DONE` and `DONE_WITH_CONCERNS` the attachments that differ after the run are contradictions too.
+- Contradictions go back to the same executor session with their list in front of the assignment, to fix the same report and logs; every answer gets a new snapshot and bundle.
+- After three returns in a row the next refused report goes to the human by a form, which sends it back once more with a comment.
+- A full check counts only from a log `<NN>-full-check.log` whose second line `tree=<hash>` equals the snapshot after the answer and whose last line is `rc=0`; the run data keep its path for the commit.
+- A report that passes waits for the check by the architect, whatever the status.
 
 ### Idle watch
 

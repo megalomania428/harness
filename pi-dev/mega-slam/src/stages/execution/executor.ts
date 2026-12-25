@@ -18,7 +18,7 @@ export interface ApprovedSpec {
   path: string
   sha256: string
 }
-interface WorkerAnswer {
+export interface WorkerAnswer {
   status: 'DONE' | 'DONE_WITH_CONCERNS' | 'NEEDS_CONTEXT' | 'BLOCKED'
   summary: string
   report_path: string
@@ -36,9 +36,15 @@ interface ExecutorRun {
   round?: string
   // The manifest lines of the attachments that the work tree does not hold.
   attachments?: string[]
+  // Refused reports of the launch in a row and the problems of the latest one.
+  returns?: number
+  problems?: string[]
+  // The log of the full check on the snapshot after the latest accepted answer.
+  fullCheck?: string
 }
 export interface ExecutionData {
-  step: 'executor' | 'report'
+  // 'report' is an answer before its check, 'rejected' waits for the human by a form.
+  step: 'executor' | 'report' | 'architect' | 'rejected'
   spec: ApprovedSpec & { version: string }
   t0: string
   // The snapshot after the latest launch, the start of the next round bundle.
@@ -240,8 +246,14 @@ function launchNote (n: string): string {
     'задании относится к первому запуску, перед заменой её не повторяли, и часть ' +
     'спеки может быть уже применена'
 }
-async function requestExecutor (ctx: StageContext, data: ExecutionData): Promise<void> {
-  await mkdir(data.run.logsDir, { recursive: true })
+// A preface sends the assignment back to the same session with what to fix.
+export async function requestExecutor (
+  ctx: StageContext, data: ExecutionData, preface?: string
+): Promise<void> {
+  // A file the agent left in place of the logs directory is in the list it gets back.
+  if (!await pathExists(data.run.logsDir)) {
+    await mkdir(data.run.logsDir, { recursive: true })
+  }
   await ctx.request({
     role: 'executor',
     model: data.run.model,
@@ -252,9 +264,12 @@ async function requestExecutor (ctx: StageContext, data: ExecutionData): Promise
       logs_dir: data.run.logsDir,
       launch_note: launchNote(data.run.n)
     },
-    purpose: EXECUTOR_PURPOSE
+    purpose: EXECUTOR_PURPOSE,
+    ...(preface === undefined ? {} : { preface })
   })
-  await ctx.ledger.event(`запуск исполнителя ${data.run.n}: ${data.run.model}`)
+  await ctx.ledger.event(preface === undefined
+    ? `запуск исполнителя ${data.run.n}: ${data.run.model}`
+    : `возврат исполнителю ${data.run.n}: ${data.run.model}`)
 }
 // The stage cannot send the spec back to review, so a refused start waits for the
 // human: the core keeps the input and /mega-slam continue enters again.
@@ -326,7 +341,9 @@ export async function finishExecutor (
     ? 'вложения спеки на месте'
     : `вложения спеки расходятся: ${attachments.join('; ')}`)
   const run = { ...data.run, answer: answer.value as WorkerAnswer, snapshot, attachments }
-  return { ...data, step: 'report', last: snapshot, diffs, run: { ...run, ...bundles } }
+  // A round bundle of an earlier answer of the launch does not belong to this one.
+  const turn = { ...run, diff: bundles.diff, round: bundles.round }
+  return { ...data, step: 'report', last: snapshot, diffs, run: turn }
 }
 // The texts of the core for failures that are no fault of the model: a launch the human
 // declined and an error of pi-subagents itself. AgentFailure has no kind for them, and

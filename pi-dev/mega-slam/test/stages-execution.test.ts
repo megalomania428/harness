@@ -73,6 +73,13 @@ function done (built: BuiltRun, n: string): string {
     report_path: join(built.runDir, `report-executor-${n}.md`)
   })
 }
+// A report and a log the report check accepts.
+async function writeReport (built: BuiltRun, n: string): Promise<void> {
+  await write(join(built.runDir, `report-executor-${n}.md`),
+    `# Отчёт\n- logs-executor-${n}/01-test.log\n`)
+  await write(join(built.runDir, `logs-executor-${n}`, '01-test.log'),
+    'host /wt npm test\nok\nrc=0\n')
+}
 void test('the executor gets the approved spec, its answer a snapshot', async () => {
   const { built, controller, wtDir, spec } = await executionRun()
   await controller.begin(spec, 'execution')
@@ -90,10 +97,11 @@ void test('the executor gets the approved spec, its answer a snapshot', async ()
   assert.ok((await ledger(built)).includes(`снимок T0: ${t0}`))
   await write(join(wtDir, 'README.md'), 'readme, new\n')
   await write(join(wtDir, 'new.txt'), 'new\n')
+  await writeReport(built, '01')
   built.subagents.complete(call.runId ?? '', done(built, '01'))
   await settle(controller)
   const data = stageData(controller)
-  assert.equal(data.step, 'report')
+  assert.equal(data.step, 'architect')
   assert.equal(data.run.answer?.status, 'DONE')
   assert.deepEqual(data.run.attachments, [])
   assert.notEqual(data.run.snapshot, t0)
@@ -102,7 +110,89 @@ void test('the executor gets the approved spec, its answer a snapshot', async ()
   const bundle = await readFile(join(built.runDir, 'diff-01.patch'), 'utf8')
   assert.ok(bundle.includes('new.txt'))
   assert.equal(controller.snapshot.phase, 'stage')
-  assert.ok((await ledger(built)).includes('ответ исполнителя 01 ждёт проверки отчёта'))
+  assert.ok((await ledger(built)).includes(
+    'отчёт исполнителя 01 проверен, ждёт проверки архитектором'))
+  controller.close()
+})
+void test('a refused report goes back to the executor, then to the human', async () => {
+  const { built, controller, wtDir, spec } = await executionRun()
+  await controller.begin(spec, 'execution')
+  await settle(controller)
+  await write(join(wtDir, 'README.md'), 'readme, new\n')
+  await write(join(wtDir, 'new.txt'), 'new\n')
+  built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
+  await settle(controller)
+  const back = built.subagents.calls.at(-1)
+  assert.equal(built.subagents.calls.length, 2)
+  assert.equal(back?.method, 'resume')
+  assert.ok(back?.text.includes('Регламент вернул ответ: отчёт противоречит артефактам.'))
+  const report = join(built.runDir, 'report-executor-01.md')
+  assert.ok(back?.text.includes(`нет файла отчёта ${report}`))
+  assert.equal(stageData(controller).step, 'executor')
+  assert.equal(stageData(controller).run.returns, 1)
+  const refused = 'отчёт исполнителя 01 не прошёл проверку (1 подряд)'
+  assert.ok((await ledger(built)).includes(refused))
+  built.ui.script.push('Вернуть исполнителю ещё раз', 'исправь')
+  for (let turn = 0; turn < 3; turn++) {
+    built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
+    await settle(controller)
+  }
+  assert.ok(built.ui.shown.some((title) =>
+    title.startsWith('Отчёт исполнителя 01 4 раза подряд не прошёл проверку')))
+  assert.equal(built.subagents.calls.length, 5)
+  const again = built.subagents.calls.at(-1)
+  assert.ok(again?.text.includes('Комментарий пользователя: исправь'))
+  assert.equal(stageData(controller).run.returns, 0)
+  await writeReport(built, '01')
+  built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
+  await settle(controller)
+  assert.equal(stageData(controller).step, 'architect')
+  assert.ok((await ledger(built)).includes(
+    'отчёт исполнителя 01 проверен, ждёт проверки архитектором'))
+  controller.close()
+})
+void test('a file or a dead link in place of the logs directory goes back', async () => {
+  const places: Record<string, (logs: string) => Promise<void>> = {
+    file: async (logs) => { await write(logs, 'not a directory\n') },
+    'dead link': async (logs) => { await symlink(`${logs}-gone`, logs) }
+  }
+  for (const [kind, place] of Object.entries(places)) {
+    const { built, controller, spec } = await executionRun()
+    await controller.begin(spec, 'execution')
+    await settle(controller)
+    const logs = join(built.runDir, 'logs-executor-01')
+    await rm(logs, { recursive: true })
+    await place(logs)
+    built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
+    await settle(controller)
+    const back = built.subagents.calls.at(-1)
+    assert.equal(built.subagents.calls.length, 2, kind)
+    assert.equal(back?.method, 'resume', kind)
+    assert.ok(back?.text.includes(`нет каталога логов ${logs}`), kind)
+    assert.equal(stageData(controller).step, 'executor', kind)
+    controller.close()
+  }
+})
+void test('each answer of a launch keeps only its own round bundle', async () => {
+  const { built, controller, wtDir, spec } = await executionRun()
+  await controller.begin(spec, 'execution')
+  await settle(controller)
+  await write(join(wtDir, 'extra.txt'), 'extra\n')
+  built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
+  await settle(controller)
+  assert.equal(stageData(controller).run.round, undefined)
+  await rm(join(wtDir, 'extra.txt'))
+  built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
+  await settle(controller)
+  const second = stageData(controller)
+  assert.equal(second.run.snapshot, second.t0)
+  assert.equal(second.run.round, join(built.runDir, 'diff-02-round.patch'))
+  built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
+  await settle(controller)
+  const third = stageData(controller)
+  assert.equal(third.run.diff, join(built.runDir, 'diff-03.patch'))
+  assert.equal(third.run.round, undefined)
+  assert.equal(third.run.returns, 3)
   controller.close()
 })
 void test('an attachment missing after the run is recorded', async () => {
