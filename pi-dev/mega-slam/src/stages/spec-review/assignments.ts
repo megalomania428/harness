@@ -26,7 +26,8 @@ export interface ReviewCheck {
   parsed?: ParsedRemarks
 }
 const SET_PARTS = ['.md', '-files/', '-edits/', '-replace.diff']
-const FACTS_RE = /^facts-[0-9]{2}\.md$/
+// Summaries of stage 1 and of the turns of later stages, not the reports of scouts.
+const FACTS_RE = /^facts-(?:[0-9]-)?[0-9]{2}\.md$/
 const OPTIONAL = ['decisions.md', 'autonomous-decisions.md', 'criteria.md', 'deferred.md']
 // An absolute path in backticks, spaces allowed; a :line or :from-to after it is dropped
 // unless the file has that name.

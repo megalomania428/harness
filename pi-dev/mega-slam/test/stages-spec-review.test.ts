@@ -1,7 +1,8 @@
 // cspell:ignore спека спеки ревью ревьюер ревьюеру ревьюера ревьюером ревьюеров
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chmod, readFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rm, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { ModelChoice } from '../src/core/models.ts'
@@ -110,7 +111,9 @@ void test('a refused remarks file goes back to the same session', async () => {
   await answer(built, built.subagents.lastRun(), 'lead', 'APPROVED', APPROVED)
   await settle(controller)
   const data = stageData(controller)
-  assert.equal(data.step, 'collected')
+  assert.equal(data.step, 'architect')
+  assert.ok(built.subagents.calls.at(-1)?.text.includes(
+    join(built.runDir, 'remarks-2-01.md')))
   assert.deepEqual(data.db.remarks.map((remark) => remark.id),
     ['review-2-01-worker.md:1'])
   const remarks = await readFile(join(built.runDir, 'remarks-2-01.md'), 'utf8')
@@ -318,3 +321,292 @@ void test('a launch the human declined pauses the run and keeps the reviewer',
       'отказал – запуск отменён человеком; это не отказ ревьюера – пауза прогона'))
     controller.close()
   })
+// Ends round 1 with one WARN remark of worker, so the architect turn is out.
+async function collectedRun (): Promise<ReviewRun> {
+  const run = await reviewRun()
+  const [worker, lead] = run.built.subagents.calls
+  await answer(run.built, worker.runId ?? '', 'worker', 'REVISE', `REVISE\n${WARN}`)
+  await settle(run.controller)
+  await answer(run.built, lead.runId ?? '', 'lead', 'APPROVED', APPROVED)
+  await settle(run.controller)
+  return run
+}
+function decide (built: BuiltRun, value: unknown): void {
+  built.subagents.complete(built.subagents.lastRun(), json(value))
+}
+const REMARK = 'review-2-01-worker.md:1'
+const ACCEPT = {
+  id: REMARK,
+  decision: 'accept',
+  reason: 'повтор теряет данные',
+  property: 'повтор сохраняет данные',
+  scope: 'любой повтор'
+}
+const V2 = '# Спека v2\n'
+const V2_SHA = createHash('sha256').update(V2).digest('hex')
+void test('accepted decisions and a new version reach the base and criteria.md',
+  async () => {
+    const { built, controller } = await collectedRun()
+    const spec = join(built.runDir, 'spec-v02.md')
+    await write(spec, V2)
+    decide(built, {
+      decisions: [ACCEPT], next: { action: 'spec', spec_path: spec, sha256: V2_SHA }
+    })
+    await settle(controller)
+    const data = stageData(controller)
+    assert.equal(data.step, 'decided')
+    assert.deepEqual(data.spec, { path: spec, sha256: V2_SHA })
+    assert.equal(data.db.remarks[0].status, 'accepted')
+    assert.equal(await readFile(join(built.runDir, 'criteria.md'), 'utf8'),
+      `K01. повтор сохраняет данные; любой повтор; ${REMARK}\n`)
+    assert.ok(existsSync(join(built.runDir, 'spec-v02-changes.diff')))
+    const log = await ledger(built)
+    assert.ok(log.includes(`версия спеки: ${spec} ${V2_SHA}`))
+    assert.ok(log.includes('ждёт следующего шага цикла'))
+    controller.close()
+  })
+void test('an answer that fails the checks applies nothing and goes back', async () => {
+  const { built, controller } = await collectedRun()
+  const turn = built.subagents.calls.at(-1)
+  decide(built, { decisions: [], next: { action: 'none' } })
+  await settle(controller)
+  const back = built.subagents.calls.at(-1)
+  assert.equal(back?.method, 'resume')
+  assert.equal(back?.id, `session-${turn?.runId ?? ''}`)
+  assert.ok(back?.text.startsWith('События регламента:'))
+  assert.ok(back?.text.includes(`нет решения по ${REMARK} (open)`))
+  decide(built, { decisions: [ACCEPT], next: { action: 'none' } })
+  await settle(controller)
+  assert.ok(built.subagents.calls.at(-1)?.text.includes('next = none, а принятые'))
+  const spec = join(built.runDir, 'spec-v02.md')
+  await write(spec, V2)
+  await write(join(built.runDir, 'spec-v01.md'), '# Спека, правка\n')
+  decide(built, {
+    decisions: [ACCEPT], next: { action: 'spec', spec_path: spec, sha256: V2_SHA }
+  })
+  await settle(controller)
+  assert.ok(built.subagents.calls.at(-1)?.text.includes(
+    `прежняя версия ${join(built.runDir, 'spec-v01.md')} изменена`))
+  const data = stageData(controller)
+  assert.equal(data.architect.rejected, 3)
+  assert.equal(data.db.remarks[0].status, 'open')
+  assert.ok(!existsSync(join(built.runDir, 'criteria.md')))
+  controller.close()
+})
+void test('run goes to the reviewers of the round and its results to the architect',
+  async () => {
+    const { built, controller } = await collectedRun()
+    const request = join(built.runDir, 'run-2-01.md')
+    await write(request, '# Прогнать тесты\n')
+    decide(built, { decisions: [], next: { action: 'run', request_path: request } })
+    await settle(controller)
+    assert.equal(stageData(controller).step, 'research')
+    const runs = built.subagents.calls.slice(-2)
+    for (const [index, name] of ['worker', 'lead'].entries()) {
+      const results = join(built.runDir, `run-2-01-${name}.md`)
+      assert.ok(runs[index].text.includes(results))
+      await write(results, '# Результаты\n')
+      built.subagents.complete(runs[index].runId ?? '', json({ path: results }))
+      await settle(controller)
+    }
+    const turn = built.subagents.calls.at(-1)
+    assert.equal(stageData(controller).step, 'architect')
+    assert.ok(turn?.text.startsWith('События регламента:'))
+    assert.ok(turn?.text.includes(join(built.runDir, 'run-2-01-lead.md')))
+    controller.close()
+  })
+// Runs run-2-01.md to its end; the reviewer named bad writes no results and answers
+// until it drops out of the run.
+async function ranRun (bad?: string): Promise<ReviewRun> {
+  const run = await collectedRun()
+  const { built, controller } = run
+  const request = join(built.runDir, 'run-2-01.md')
+  await write(request, '# Прогнать тесты\n')
+  decide(built, { decisions: [], next: { action: 'run', request_path: request } })
+  await settle(controller)
+  const runs = built.subagents.calls.slice(-2)
+  for (const [index, name] of ['worker', 'lead'].entries()) {
+    const results = join(built.runDir, `run-2-01-${name}.md`)
+    if (name !== bad) await write(results, '# Результаты\n')
+    let runId = runs[index].runId ?? ''
+    for (let left = name === bad ? 4 : 1; left > 0; left--) {
+      built.subagents.complete(runId, json({ path: results }))
+      await settle(controller)
+      runId = built.subagents.lastRun()
+    }
+  }
+  return run
+}
+async function specAnswer (built: BuiltRun): Promise<unknown> {
+  const spec = join(built.runDir, 'spec-v02.md')
+  await write(spec, V2)
+  return {
+    decisions: [ACCEPT], next: { action: 'spec', spec_path: spec, sha256: V2_SHA }
+  }
+}
+void test('the answer after run passes only with a summary of every result',
+  async () => {
+    const { built, controller } = await ranRun()
+    const facts = join(built.runDir, 'facts-2-01.md')
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(
+      `в сводке ${facts} сослаться на каждый по имени файла`))
+    const value = await specAnswer(built)
+    decide(built, value)
+    await settle(controller)
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(`нет сводки фактов ${facts}`))
+    await write(facts, '# Сводка\n- run-2-01-worker.md\n')
+    decide(built, value)
+    await settle(controller)
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(
+      `сводка ${facts} не ссылается на отчёты run-2-01-lead.md`))
+    assert.equal(stageData(controller).db.remarks[0].status, 'open')
+    assert.ok(!existsSync(join(built.runDir, 'criteria.md')))
+    await write(facts, '# Сводка\n- run-2-01-worker.md\n- run-2-01-lead.md\n')
+    decide(built, value)
+    await settle(controller)
+    assert.equal(stageData(controller).step, 'decided')
+    assert.equal(stageData(controller).db.remarks[0].status, 'accepted')
+    controller.close()
+  })
+void test('the summary after run names only the results that passed', async () => {
+  const { built, controller } = await ranRun('lead')
+  const facts = join(built.runDir, 'facts-2-01.md')
+  const turn = built.subagents.calls.at(-1)?.text ?? ''
+  const [results, without] = turn.split('Без результатов:')
+  assert.ok(without?.includes(join(built.runDir, 'run-2-01-lead.md')))
+  const worker = join(built.runDir, 'run-2-01-worker.md')
+  assert.ok(results.includes(`Результаты: ${worker};`))
+  assert.ok(!results.includes(join(built.runDir, 'run-2-01-lead.md')))
+  const value = await specAnswer(built)
+  decide(built, value)
+  await settle(controller)
+  assert.ok(built.subagents.calls.at(-1)?.text.includes(`нет сводки фактов ${facts}`))
+  await write(facts, '# Сводка\n- run-2-01-worker.md\n')
+  decide(built, value)
+  await settle(controller)
+  assert.equal(stageData(controller).step, 'decided')
+  controller.close()
+})
+void test('a final none after the reviewed version changed in place goes back',
+  async () => {
+    const { built, controller } = await collectedRun()
+    const reviewed = join(built.runDir, 'spec-v01.md')
+    const value = {
+      decisions: [{ id: REMARK, decision: 'reject', reason: 'не воспроизводится' }],
+      next: { action: 'none' }
+    }
+    await write(reviewed, '# Спека, правка\n')
+    decide(built, value)
+    await settle(controller)
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(
+      `прежняя версия ${reviewed} изменена`))
+    assert.notEqual(stageData(controller).step, 'decided')
+    assert.equal(stageData(controller).db.remarks[0].status, 'open')
+    await write(reviewed, '# Спека\n')
+    decide(built, value)
+    await settle(controller)
+    assert.equal(stageData(controller).step, 'decided')
+    assert.equal(stageData(controller).db.remarks[0].status, 'rejected')
+    controller.close()
+  })
+// Nothing of an answer applies: the base, criteria.md and the ledger line of decisions.
+async function nothingApplied (
+  built: BuiltRun, controller: RunController
+): Promise<void> {
+  assert.notEqual(stageData(controller).step, 'decided')
+  assert.equal(stageData(controller).db.remarks[0].status, 'open')
+  assert.ok(!existsSync(join(built.runDir, 'criteria.md')))
+  assert.ok(!(await ledger(built)).includes('; причина: повтор теряет данные'))
+}
+void test('an answer spec with empty edits goes back, then a fresh diff is kept',
+  async () => {
+    const { built, controller } = await collectedRun()
+    const value = await specAnswer(built)
+    const edits = join(built.runDir, 'spec-v02-edits')
+    const changes = join(built.runDir, 'spec-v02-changes.diff')
+    await mkdir(edits)
+    await write(changes, 'прежний ответ\n')
+    decide(built, value)
+    await settle(controller)
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(
+      `изменения spec-v02.md не собрать: no files in ${edits}`))
+    await nothingApplied(built, controller)
+    await rm(edits, { recursive: true })
+    decide(built, value)
+    await settle(controller)
+    assert.equal(stageData(controller).step, 'decided')
+    assert.ok(existsSync(join(built.runDir, 'criteria.md')))
+    const text = await readFile(changes, 'utf8')
+    assert.ok(!text.includes('прежний ответ'))
+    assert.ok(text.includes('b/spec-v02.md'))
+    controller.close()
+  })
+void test('an answer spec with attachments no diff takes goes back', async () => {
+  const { built, controller } = await collectedRun()
+  const value = await specAnswer(built)
+  const files = join(built.runDir, 'spec-v02-files')
+  await mkdir(join(files, 'wt', 'empty'), { recursive: true })
+  decide(built, value)
+  await settle(controller)
+  assert.ok(built.subagents.calls.at(-1)?.text.includes(
+    `${files} не годится для diff полных замен: empty directory`))
+  await nothingApplied(built, controller)
+  await rm(join(files, 'wt', 'empty'), { recursive: true })
+  await write(join(built.runDir, 'target.md'), '# Цель\n')
+  await symlink(join(built.runDir, 'target.md'), join(files, 'wt', 'a.md'))
+  decide(built, value)
+  await settle(controller)
+  assert.ok(built.subagents.calls.at(-1)?.text.includes(
+    `${files} не годится для diff полных замен: not a regular file`))
+  await nothingApplied(built, controller)
+  await rm(join(files, 'wt', 'a.md'))
+  await write(join(files, 'wt', 'b\n.md'), '# Б\n')
+  decide(built, value)
+  await settle(controller)
+  assert.ok(built.subagents.calls.at(-1)?.text.includes(
+    `${files} не годится для diff полных замен: empty directory or bad name`))
+  await nothingApplied(built, controller)
+  controller.close()
+})
+void test('an answer spec with edits no diff takes goes back', async () => {
+  const { built, controller } = await collectedRun()
+  const value = await specAnswer(built)
+  const edits = join(built.runDir, 'spec-v02-edits', 'wt')
+  const refused = async (problem: string): Promise<void> => {
+    decide(built, value)
+    await settle(controller)
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(
+      `изменения spec-v02.md не собрать: ${problem}`))
+    await nothingApplied(built, controller)
+  }
+  await write(join(edits, 'a.md.md'), '# Правки\n')
+  await mkdir(join(edits, 'empty'))
+  await refused(`empty directory or bad name: ${join(edits, 'empty')}`)
+  await rm(join(edits, 'empty'), { recursive: true })
+  await write(join(built.runDir, 'target.md'), '# Цель\n')
+  await symlink(join(built.runDir, 'target.md'), join(edits, 'b.md.md'))
+  await refused(`not a regular file: ${join(edits, 'b.md.md')}`)
+  await rm(join(edits, 'b.md.md'))
+  await write(join(edits, 'c\n.md.md'), '# Правки\n')
+  await refused(`empty directory or bad name: ${join(edits, 'c')}`)
+  controller.close()
+})
+void test('a refused answer lists the problems of all its checks at once', async () => {
+  const { built, controller } = await collectedRun()
+  const spec = join(built.runDir, 'spec-v02.md')
+  await write(spec, V2)
+  decide(built, {
+    // A duplicate goes back from decisionProblems, a missing K line from recordDecisions.
+    decisions: [
+      { ...ACCEPT, property: 'K05' },
+      { id: REMARK, decision: 'reject', reason: 'не воспроизводится' }
+    ],
+    next: { action: 'spec', spec_path: spec, sha256: V2_SHA }
+  })
+  await settle(controller)
+  const back = built.subagents.calls.at(-1)?.text ?? ''
+  assert.ok(back.includes(`${REMARK}: решений несколько`))
+  assert.ok(back.includes(`${REMARK}: в criteria.md нет K05`))
+  assert.equal(stageData(controller).architect.rejected, 1)
+  controller.close()
+})
