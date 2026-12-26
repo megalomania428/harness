@@ -3,12 +3,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { RequestSpec, StageContext } from '../src/core/stage.ts'
 import {
-  absorb, cycleState, fullRoundState, plan, quorum, startRecheck, verdictOf,
-  type CycleConfig, type CycleHost
+  absorb, consultOver, cycleState, fullRoundState, plan, quorum, startRecheck,
+  verdictOf, type CycleConfig, type CycleHost
 } from '../src/stages/spec-review/cycle.ts'
+import { decisionProblems, needsFix } from '../src/stages/spec-review/decisions.ts'
 import {
-  emptyRemarkDb, type Mark, type Remark, type RemarkDecision, type RemarkStatus,
-  type Severity
+  deferFixes, emptyRemarkDb, type Mark, type Remark, type RemarkDecision,
+  type RemarkStatus, type Severity
 } from '../src/stages/spec-review/remarks.ts'
 const SPEC = '/run/spec-v02.md'
 const WORKER = 'review-2-01-worker.md:1'
@@ -95,6 +96,8 @@ void test('a disputable decision and a DISPUTED mark go to a consultation', () =
 })
 void test('REVISE counts as APPROVED once its CRIT and WARN are closed', () => {
   const rejected = host([remark('WARN', 'rejected', { decision: 'reject' })])
+  // The latest check saw the version, so no full round is due.
+  rejected.cycle.checked = SPEC
   assert.equal(verdictOf(rejected.db, 'review-2-01-worker.md', 'REVISE'), 'APPROVED')
   assert.equal(plan(rejected, 'decided', 0, []).step.kind, 'exit')
   const crit = host([remark('CRIT', 'rejected', { decision: 'reject' })])
@@ -279,4 +282,226 @@ void test('an earlier remark comes with its property and scope', async () => {
   assert.ok(sent[0].data.remarks.includes(line))
   const repeat = fullRoundState(fixed, '/run/spec-v02-changes.diff').repeat
   assert.ok(repeat?.remarks.includes(line))
+})
+// A decision of the given kind by a later turn of the architect.
+function decided (
+  item: Remark, kind: RemarkDecision['decision'], status: RemarkStatus
+): void {
+  item.history.push({
+    kind: 'decision',
+    source: 'architect-2-02',
+    decision: { id: WORKER, decision: kind, reason: 'доводы рассмотрены' }
+  })
+  item.status = status
+}
+void test('a rejection after the consultation of a DISPUTED closes the remark', () => {
+  const disputed = marked(remark('CRIT', 'disputed', { decision: 'reject' }),
+    'recheck-2-01-01-worker.md', 'DISPUTED')
+  const consulted = host([disputed])
+  consulted.cycle.consulted = { [WORKER]: disputed.history.length }
+  consulted.cycle.seen = { [WORKER]: disputed.history.length }
+  decided(disputed, 'reject', 'rejected')
+  const taken = absorb(consulted, 'decided')
+  assert.equal(taken.host.db.remarks[0].status, 'settled')
+  assert.deepEqual(taken.host.cycle.confirmed, [WORKER])
+  assert.deepEqual(taken.host.cycle.consulted, {})
+  assert.equal(taken.host.cycle.disputes.length, 0)
+  assert.ok(taken.notes.some((note) => note.includes('подтверждено после консультации')))
+  assert.equal(quorum(taken.host).ok, true)
+  // A later step without marks keeps it closed.
+  assert.equal(absorb(taken.host, 'collected').host.db.remarks[0].status, 'settled')
+})
+void test('a DISPUTED of a confirmed rejection goes to the architect alone', () => {
+  const repeat = marked(remark('WARN', 'disputed', { decision: 'reject' }),
+    'review-2-03-worker.md', 'DISPUTED')
+  const confirmed = host([repeat])
+  confirmed.cycle.confirmed = [WORKER]
+  const taken = absorb(confirmed, 'collected')
+  assert.equal(taken.host.cycle.disputes.length, 0)
+  assert.equal(taken.host.db.remarks[0].status, 'disputed')
+  assert.equal(plan(taken.host, 'collected', 0, []).step.kind, 'architect')
+  // The architect hears of the repeat by an event, not only from the ledger.
+  const note = `Повтор DISPUTED по ${WORKER}`
+  assert.ok(taken.events.some((event) => event.startsWith(note)))
+  decided(taken.host.db.remarks[0], 'reject', 'rejected')
+  const closed = absorb(taken.host, 'decided')
+  assert.equal(closed.host.db.remarks[0].status, 'settled')
+  assert.ok(closed.notes.some((note) => note.includes('ACCEPTED_REJECTION без разбора')))
+})
+void test('a version no check saw takes a full round', () => {
+  const amended = host([])
+  amended.cycle.rewritten = true
+  assert.equal(plan(amended, 'collected', 0, []).step.kind, 'full')
+  const unseen = host([remark('WARN', 'rejected', { decision: 'reject' })])
+  assert.equal(plan(unseen, 'decided', 0, []).step.kind, 'full')
+  // A version that only applied an INFO leaves without a check, by stage-2.md.
+  assert.equal(plan(unseen, 'decided', 0, [WORKER]).step.kind, 'exit')
+})
+void test('a disputable rejection of a repeat waits for a consultation', () => {
+  const repeat = marked(remark('WARN', 'disputed', { decision: 'reject' }),
+    'review-2-03-worker.md', 'DISPUTED')
+  const confirmed = host([repeat])
+  confirmed.cycle.confirmed = [WORKER]
+  const taken = absorb(confirmed, 'collected')
+  const item = taken.host.db.remarks[0]
+  item.history.push({
+    kind: 'decision',
+    source: 'architect-2-02',
+    decision: { id: WORKER, decision: 'reject', reason: 'довод спорен', disputable: true }
+  })
+  item.status = 'rejected'
+  const opened = absorb(taken.host, 'decided')
+  assert.equal(opened.host.db.remarks[0].status, 'disputed')
+  assert.equal(opened.host.cycle.disputes.length, 1)
+  assert.deepEqual(opened.host.cycle.confirmed, [])
+  // The consultation took the dispute, then the architect rejects again.
+  opened.host.cycle.disputes = []
+  decided(opened.host.db.remarks[0], 'reject', 'rejected')
+  const closed = absorb(opened.host, 'decided')
+  assert.equal(closed.host.db.remarks[0].status, 'settled')
+  assert.ok(closed.notes.some((note) => note.includes('подтверждено после консультации')))
+})
+void test('a disputable rejection waits for the decision after its consultation', () => {
+  const opened = absorb(host([
+    remark('WARN', 'rejected', { decision: 'reject', disputable: true })
+  ]), 'decided')
+  assert.equal(opened.host.db.remarks[0].status, 'disputed')
+  assert.equal(opened.host.cycle.disputes.length, 1)
+  // The consultation took the dispute; the rejection after it closes the remark.
+  const taken = { ...opened.host, cycle: { ...opened.host.cycle, disputes: [] } }
+  const over = consultOver(taken, WORKER)
+  decided(over.db.remarks[0], 'reject', 'rejected')
+  const closed = absorb(over, 'decided')
+  assert.equal(closed.host.db.remarks[0].status, 'settled')
+  assert.deepEqual(closed.host.cycle.confirmed, [WORKER])
+})
+// Decisions of two turns after one consultation: a question first, then the final answer.
+function twice (
+  first: Partial<RemarkDecision>, second: Partial<RemarkDecision>,
+  severity: Severity = 'WARN'
+): ReturnType<typeof absorb> {
+  const item = remark(severity, 'disputed', { decision: 'reject', disputable: true })
+  const consulted = host([item])
+  consulted.cycle.seen = { [WORKER]: item.history.length }
+  consulted.cycle.consulted = { [WORKER]: item.history.length }
+  for (const [n, decision] of [first, second].entries()) {
+    item.history.push({
+      kind: 'decision',
+      source: `architect-2-0${String(n + 2)}`,
+      decision: {
+        id: WORKER, decision: 'reject', reason: 'доводы рассмотрены', ...decision
+      }
+    })
+  }
+  item.status = second.decision === 'accept' ? 'accepted' : 'rejected'
+  return absorb(consulted, 'decided')
+}
+void test('the latest decision after a consultation decides the remark', () => {
+  const disputable = twice({}, { disputable: true })
+  assert.equal(disputable.host.db.remarks[0].status, 'disputed')
+  assert.equal(disputable.host.cycle.disputes.length, 1)
+  assert.equal(disputable.host.cycle.disputes[0].key, `${WORKER}#3`)
+  assert.deepEqual(disputable.host.cycle.confirmed, [])
+  const revised = twice({}, { decision: 'accept' })
+  assert.equal(revised.host.db.remarks[0].status, 'accepted')
+  assert.deepEqual(revised.host.cycle.confirmed, [])
+  const kept = twice({ decision: 'accept' }, {})
+  assert.equal(kept.host.db.remarks[0].status, 'settled')
+  assert.deepEqual(kept.host.cycle.confirmed, [WORKER])
+  // A disputable decision a later turn replaced goes to no consultation.
+  const replaced = twice({ disputable: true }, { decision: 'accept' })
+  assert.equal(replaced.host.cycle.disputes.length, 0)
+  assert.equal(replaced.host.db.remarks[0].status, 'accepted')
+  // A CRIT, whose rejection closes it as settled, goes the same way.
+  const crit = twice({}, { disputable: true }, 'CRIT')
+  assert.equal(crit.host.db.remarks[0].status, 'disputed')
+  assert.equal(crit.host.cycle.disputes.length, 1)
+  assert.deepEqual(crit.host.cycle.confirmed, [])
+  const settled = twice({ decision: 'accept' }, {}, 'CRIT')
+  assert.equal(settled.host.db.remarks[0].status, 'settled')
+  assert.deepEqual(settled.host.cycle.confirmed, [WORKER])
+})
+void test('the turn after a consultation of a final answer decides only the disputes',
+  () => {
+    const other = 'review-2-01-worker.md:2'
+    const fixed = remark('WARN', 'accepted', { decision: 'accept' })
+    const disputed: Remark = {
+      ...remark('WARN', 'rejected', { decision: 'reject', disputable: true }),
+      id: other
+    }
+    const taken = absorb(host([fixed, disputed]), 'decided')
+    assert.equal(plan(taken.host, 'decided', 0, []).step.kind, 'consult')
+    // The final answer fixed the accepted remark in its version already.
+    assert.equal(taken.host.db.remarks[0].status, 'done')
+    const cycle = { ...taken.host.cycle, disputes: [] }
+    const over = consultOver({ ...taken.host, cycle }, other)
+    assert.equal(plan(over, 'collected', 1, []).step.kind, 'architect')
+    // The rejection is confirmed without a new version.
+    const confirm: RemarkDecision = {
+      id: other, decision: 'reject', reason: 'доводы рассмотрены'
+    }
+    assert.deepEqual(decisionProblems(over.db, [confirm], true), [])
+    assert.equal(needsFix(over.db, [confirm]), false)
+    decided(over.db.remarks[1], 'reject', 'rejected')
+    const closed = absorb(over, 'decided')
+    assert.equal(closed.host.db.remarks[1].status, 'settled')
+    const next = plan(closed.host, 'decided', 0, []).step
+    assert.equal(next.kind, 'recheck')
+    assert.deepEqual(next.kind === 'recheck' ? next.checks.map((item) => item.id) : [],
+      [WORKER])
+  })
+void test('an INFO applied without a check stays so through a consultation', () => {
+  const other = 'review-2-01-worker.md:2'
+  const info = remark('INFO', 'accepted', { decision: 'accept' })
+  const disputed: Remark = {
+    ...remark('WARN', 'rejected', { decision: 'reject', disputable: true }),
+    id: other
+  }
+  const taken = absorb(host([info, disputed]), 'decided')
+  assert.deepEqual(taken.unchecked, [WORKER])
+  assert.equal(plan(taken.host, 'decided', 0, taken.unchecked).step.kind, 'consult')
+  const cycle = { ...taken.host.cycle, disputes: [] }
+  const over = consultOver({ ...taken.host, cycle }, other)
+  decided(over.db.remarks[1], 'reject', 'rejected')
+  // The final answer after the consultation leaves the version without a full round.
+  const closed = absorb(over, 'decided')
+  assert.deepEqual(closed.unchecked, [WORKER])
+  assert.equal(plan(closed.host, 'decided', 0, closed.unchecked).step.kind, 'exit')
+  // A next version is not the one the INFO went into.
+  const spec = { ...closed.host.spec, path: '/run/spec-v03.md' }
+  const next = absorb({ ...closed.host, spec }, 'decided')
+  assert.deepEqual(next.unchecked, [])
+  assert.equal(plan(next.host, 'decided', 0, next.unchecked).step.kind, 'full')
+})
+void test('an INFO rejected after it was applied leaves the unchecked', () => {
+  const other = 'review-2-01-worker.md:2'
+  // The reject took the criteria.md line off the INFO, as recordDecisions does.
+  const info: Remark = {
+    ...remark('INFO', 'rejected', { decision: 'reject' }), criterion: undefined
+  }
+  const fixed: Remark = {
+    ...remark('WARN', 'accepted', { decision: 'accept' }), id: other
+  }
+  const stale = host([info, fixed])
+  stale.cycle.seen = { [WORKER]: info.history.length, [other]: fixed.history.length }
+  stale.cycle.applied = { spec: SPEC, ids: [WORKER] }
+  const taken = absorb(stale, 'decided')
+  assert.deepEqual(taken.unchecked, [])
+  assert.equal(taken.host.cycle.applied, undefined)
+  const next = plan(taken.host, 'decided', 0, taken.unchecked)
+  assert.deepEqual(next.deferred, [other])
+  // The fix of the WARN of the same version goes to deferred.md.
+  const change = deferFixes(taken.host.db, 'spec-v02.md', next.deferred)
+  assert.deepEqual(change.problems, [])
+  assert.deepEqual(change.db.deferred, [{ spec: 'spec-v02.md', ids: [other] }])
+})
+void test('a full round of the version takes its INFO off the unchecked', () => {
+  const info = remark('INFO', 'accepted', { decision: 'accept' })
+  const taken = absorb(host([info]), 'decided')
+  assert.deepEqual(taken.unchecked, [WORKER])
+  const cycle = fullRoundState(taken.host, '/run/spec-v02-changes.diff')
+  assert.equal(cycle.applied, undefined)
+  const next = absorb({ ...taken.host, cycle }, 'decided')
+  assert.deepEqual(next.unchecked, [])
+  assert.deepEqual(plan(next.host, 'decided', 0, next.unchecked).deferred, [])
 })

@@ -116,6 +116,8 @@ export interface Stage {
   readonly onFailure?: Handler<[failure: AgentFailure], StageStep | undefined>
   readonly amendContext?: (ctx: StageContext, data: unknown) => AmendContext | undefined
   readonly onAmendAction?: Handler<[action: AmendAction], StageStep>
+  // none and stop of the architect on an amendment, which onAmendAction never sees.
+  readonly onAmendSettled?: Handler<[action: 'none' | 'stop'], StageStep>
 }
 // The stages in the order of the run; a stage exits with the input of the next one.
 export const STAGE_ORDER = ['setup', 'inspection', 'spec-review', 'execution'] as const

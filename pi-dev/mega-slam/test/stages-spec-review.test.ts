@@ -6,8 +6,10 @@ import { chmod, mkdir, readFile, rm, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { ModelChoice } from '../src/core/models.ts'
+import type { Question } from '../src/core/questions.ts'
 import { RpcError } from '../src/core/rpc.ts'
 import type { RunController } from '../src/core/run.ts'
+import type { AmendAction, StageContext } from '../src/core/stage.ts'
 import { specReviewStage, type SpecReviewData } from '../src/stages/spec-review/index.ts'
 import { write } from './helpers.ts'
 import { buildRun, json, validSetup, type BuiltRun } from './run-builder.ts'
@@ -365,6 +367,92 @@ void test('accepted decisions and a new version reach the base and criteria.md',
     assert.ok(log.includes('решения раунда 01 применены, версия spec-v02.md принята'))
     controller.close()
   })
+// An amendment goes out to the architect while the round goes on; the turn on the
+// remarks of the round comes behind it.
+async function heldRun (): Promise<ReviewRun & { amend: string }> {
+  const run = await reviewRun()
+  const [worker, lead] = run.built.subagents.calls
+  await run.controller.amend('task', 'новая редакция')
+  await settle(run.controller)
+  const amend = run.built.subagents.lastRun()
+  await answer(run.built, worker.runId ?? '', 'worker', 'REVISE', `REVISE\n${WARN}`)
+  await settle(run.controller)
+  await answer(run.built, lead.runId ?? '', 'lead', 'APPROVED', APPROVED)
+  await settle(run.controller)
+  return { ...run, amend }
+}
+void test('a turn of the architect waits behind an amendment and names the next version',
+  async () => {
+    const { built, controller, amend } = await heldRun()
+    assert.equal(stageData(controller).architect.held, true)
+    const calls = built.subagents.calls.length
+    const spec = join(built.runDir, 'spec-v02.md')
+    await write(spec, V2)
+    const action = { action: 'spec', spec_path: spec, sha256: V2_SHA }
+    built.subagents.complete(amend, json(action))
+    await settle(controller)
+    const data = stageData(controller)
+    assert.equal(data.spec.path, spec)
+    assert.equal(data.architect.held, undefined)
+    assert.ok(built.subagents.calls.length > calls)
+    const turn = built.subagents.calls.at(-1)?.text ?? ''
+    assert.ok(turn.includes(join(built.runDir, 'spec-v03.md')))
+    assert.equal(await readFile(spec, 'utf8'), V2)
+    controller.close()
+  })
+void test('a turn held behind an amendment goes out after none', async () => {
+  const { built, controller, amend } = await heldRun()
+  assert.equal(stageData(controller).architect.held, true)
+  const calls = built.subagents.calls.length
+  built.subagents.complete(amend, json({ action: 'none', reason: 'поправка учтена' }))
+  await settle(controller)
+  assert.equal(stageData(controller).architect.held, undefined)
+  // The amendment names spec-v02.md too: the last call has to be another one.
+  assert.ok(built.subagents.calls.length > calls)
+  assert.notEqual(built.subagents.lastRun(), amend)
+  const turn = built.subagents.calls.at(-1)?.text ?? ''
+  assert.ok(turn.includes(join(built.runDir, 'spec-v02.md')))
+  controller.close()
+})
+void test('a turn held behind an amendment goes out after stop, fix or a failed version',
+  async () => {
+    for (const kind of ['stop', 'fix', 'spec']) {
+      const { built, controller, amend } = await heldRun()
+      assert.equal(stageData(controller).architect.held, true, kind)
+      const spec = join(built.runDir, 'spec-v02.md')
+      const actions: Record<string, unknown> = {
+        stop: { action: 'stop', reason: 'ждать следующей поправки' },
+        fix: { action: 'fix', fix_spec_path: join(built.runDir, 'fix-spec-01.md') },
+        // spec-v02.md is not written, so the version fails the checks.
+        spec: { action: 'spec', spec_path: spec, sha256: V2_SHA }
+      }
+      const calls = built.subagents.calls.length
+      built.subagents.complete(amend, json(actions[kind]))
+      await settle(controller)
+      assert.equal(stageData(controller).architect.held, undefined, kind)
+      assert.ok(built.subagents.calls.length > calls, kind)
+      assert.notEqual(built.subagents.lastRun(), amend, kind)
+      assert.ok(built.subagents.calls.at(-1)?.text.includes(spec), kind)
+      controller.close()
+    }
+  })
+void test('a consultation names the facts of the turns since the version came',
+  async () => {
+    const { built, controller } = await collectedRun()
+    const facts = join(built.runDir, 'facts-2-01.md')
+    await write(facts, '# Факты хода\n')
+    const late = join(built.runDir, 'facts-2-100.md')
+    await write(late, '# Факты сотого хода\n')
+    const reject = {
+      id: REMARK, decision: 'reject', reason: 'сценарий нереален', disputable: true
+    }
+    decide(built, { decisions: [reject], next: { action: 'none' } })
+    await settle(controller)
+    assert.equal(stageData(controller).step, 'consult')
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(facts))
+    assert.ok(built.subagents.calls.at(-1)?.text.includes(late))
+    controller.close()
+  })
 void test('an answer that fails the checks applies nothing and goes back', async () => {
   const { built, controller } = await collectedRun()
   const turn = built.subagents.calls.at(-1)
@@ -614,4 +702,69 @@ void test('a refused answer lists the problems of all its checks at once', async
   assert.ok(back.includes(`${REMARK}: в criteria.md нет K05`))
   assert.equal(stageData(controller).architect.rejected, 1)
   controller.close()
+})
+// Direct calls of the amendment hooks with a context of the ledger and the questions.
+function contextOf (events: string[], asked: Question[][]): StageContext {
+  return {
+    state: { runDir: '/run', amends: [] },
+    ledger: { event: async (text: string) => { events.push(text) } },
+    ask: async (_title: string, questions: Question[]) => { asked.push(questions) }
+  } as unknown as StageContext
+}
+async function settledBy (
+  data: SpecReviewData, action: 'none' | 'stop', events: string[], asked: Question[][]
+): Promise<SpecReviewData> {
+  const handler = specReviewStage.onAmendSettled
+  if (handler === undefined) throw new Error('этап без onAmendSettled')
+  const step = await handler(contextOf(events, asked), data, action)
+  if (step.kind !== 'continue') throw new Error(`шаг ${step.kind}`)
+  return step.data as SpecReviewData
+}
+void test('a stop of an amendment holds the exit until the next amendment', async () => {
+  const { controller } = await reviewRun()
+  const data = stageData(controller)
+  controller.close()
+  const events: string[] = []
+  const held = await settledBy(data, 'stop', events, [])
+  assert.equal(held.step, 'review')
+  assert.equal(held.cycle.stopped, true)
+  assert.ok(events.includes(
+    'этап 2: выход остановлен поправкой – ждёт следующей поправки'))
+  assert.equal((await settledBy(held, 'none', events, [])).cycle.stopped, undefined)
+  // After the quorum the stop keeps the stage on approved instead of its exit.
+  const approved = await settledBy({ ...data, step: 'approved' }, 'stop', events, [])
+  assert.equal(approved.step, 'approved')
+  assert.equal(approved.cycle.stopped, true)
+})
+void test('a fix or a failed version of the next amendment lifts the stop', async () => {
+  const { controller } = await reviewRun()
+  const data = stageData(controller)
+  controller.close()
+  const held = await settledBy(data, 'stop', [], [])
+  const handler = specReviewStage.onAmendAction
+  if (handler === undefined) throw new Error('этап без onAmendAction')
+  const actions: AmendAction[] = [
+    { action: 'fix', fix_spec_path: '/run/fix-spec-01.md' },
+    { action: 'spec', spec_path: '/run/spec-v09.md', sha256: '0'.repeat(64) }
+  ]
+  for (const action of actions) {
+    const step = await handler(contextOf([], []), held, action)
+    if (step.kind !== 'continue') throw new Error(`шаг ${step.kind}`)
+    const next = step.data as SpecReviewData
+    assert.equal(next.cycle.stopped, undefined, action.action)
+    assert.equal(next.step, held.step, action.action)
+  }
+})
+void test('a cycle left at the limit asks again after the next amendment', async () => {
+  const { controller } = await reviewRun()
+  const data = stageData(controller)
+  controller.close()
+  const left: SpecReviewData = {
+    ...data, step: 'limit', cycle: { ...data.cycle, steps: 33, held: 'collected' }
+  }
+  const asked: Question[][] = []
+  const again = await settledBy(left, 'none', [], asked)
+  assert.equal(again.step, 'limit')
+  assert.equal(again.cycle.asked, 'limit-2-33')
+  assert.equal(asked[0][0].id, 'limit')
 })

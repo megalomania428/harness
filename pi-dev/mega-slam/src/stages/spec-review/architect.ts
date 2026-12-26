@@ -19,6 +19,7 @@ import { goneOn } from '../inspection/scouts.ts'
 import { reviewInputs, specSet } from './assignments.ts'
 import { decisionProblems, needsFix, remarksText } from './decisions.ts'
 import type { SpecReviewData } from './index.ts'
+import { causeProblems, counted } from './limits.ts'
 import { recordDecisions, writeRemarkFiles, type RemarkDecision } from './remarks.ts'
 import { runAnswer, runFailure, startRun } from './run.ts'
 import { changesDiff, nextSpecPath, replaceDiff, sha256Of } from './spec-version.ts'
@@ -57,6 +58,8 @@ export interface ArchitectState {
   // Why every scout or reviewer of the action failed, and the files of the scouts.
   stalled?: string
   stalledFacts?: FactsSummary
+  // A turn waits behind an amendment in the queue until the answer to it.
+  held?: boolean
   // Answers refused in a row and the problems of the latest one.
   rejected: number
   problems?: string[]
@@ -68,7 +71,7 @@ export interface ArchitectState {
 export function architectState (): ArchitectState {
   return { turn: 0, events: [], rejected: 0, open: [], runs: [] }
 }
-function architectModel (ctx: StageContext): string {
+export function architectModel (ctx: StageContext): string {
   const choice = ctx.state.setup?.models.architect[0]
   if (choice === undefined) throw new Error('the setup of the run names no architect')
   return modelArgument(choice)
@@ -104,6 +107,11 @@ function turnPaths (
 export async function requestArchitect (
   ctx: StageContext, data: SpecReviewData
 ): Promise<SpecReviewData> {
+  // The amendment in the queue goes to the architect first: a turn sent behind it would
+  // name the next version, which the amendment may take.
+  if (ctx.state.amends.length > 0) {
+    return { ...data, step: 'architect', architect: { ...data.architect, held: true } }
+  }
   const state = data.architect
   const turn = state.turn + 1
   const paths = turnPaths(ctx, data, turn)
@@ -129,7 +137,9 @@ export async function requestArchitect (
     purpose: ARCHITECT,
     ...(preface === undefined ? {} : { preface })
   })
-  return { ...data, step: 'architect', architect: { ...state, turn, events: [] } }
+  return {
+    ...data, step: 'architect', architect: { ...state, turn, events: [], held: undefined }
+  }
 }
 // The round is over: its remarks go to the architect.
 export async function collected (
@@ -198,7 +208,9 @@ async function actionProblems (
 }
 // The reviewed version stays as it was whatever the answer, so neither a new version
 // nor a final none passes one edited in place.
-async function keptProblems (ctx: StageContext, data: SpecReviewData): Promise<string[]> {
+export async function keptProblems (
+  ctx: StageContext, data: SpecReviewData
+): Promise<string[]> {
   const before = await isFile(data.spec.path)
     ? await sha256Of(data.spec.path)
     : 'нет файла'
@@ -309,12 +321,13 @@ export async function architectAnswer (
   const state = data.architect
   const paths = turnPaths(ctx, data, state.turn)
   const final = next.action === 'spec' || next.action === 'none'
+  const source = `architect-${STAGE_NO}-${pad2(state.turn)}`
   const problems = [
     ...await summaryProblems(state.summary),
     ...await keptProblems(ctx, data),
-    ...decisionProblems(data.db, decisions, final)
+    ...decisionProblems(data.db, decisions, final),
+    ...causeProblems(data.db, decisions, source)
   ]
-  const source = `architect-${STAGE_NO}-${pad2(state.turn)}`
   const change = recordDecisions(data.db, decisions, source)
   // A problem both checks find, as an unknown id, goes back once.
   problems.push(...change.problems.filter((problem) => !problems.includes(problem)))
@@ -366,8 +379,12 @@ export async function architectAnswer (
       tag)
     open.push(tag)
   }
+  const presence = check?.ok === true
+    ? await counted(ctx, STAGE_NO, data.presence, 'reset')
+    : data.presence
   const applied: SpecReviewData = {
     ...data,
+    presence,
     db: change.db,
     architect: { ...state, summary: undefined, rejected: 0, problems: undefined, open }
   }
