@@ -1090,6 +1090,58 @@ void test('a stop drops the requests waiting for its agent', async () => {
   assert.equal(controller.snapshot.agents[`executor/${WORKER}`].retired, true)
   controller.close()
 })
+void test('a stop reaches the hook of its stage before its answer leaves the state',
+  async () => {
+    const built = await buildRun({
+      stage: { id: 'inspection', data: {} },
+      setup: validSetup(),
+      worktree: true,
+      agents: [{ role: 'executor', model: WORKER, running: RUNNING }]
+    })
+    const executor = `executor/${WORKER}`
+    // What the disk holds while the hook runs: a crash then replays the saved answer.
+    const seen: Array<{ inbox: boolean, retire: boolean, retired: boolean }> = []
+    const holding: Stage = {
+      ...stub,
+      onAmendSettled: async (_ctx, data, action) => {
+        const disk = await loadState(built.runDir)
+        seen.push({
+          inbox: disk.inbox !== undefined,
+          retire: (disk.outbox ?? []).some((effect) => effect.kind === 'retire'),
+          retired: disk.agents[executor].retired === true
+        })
+        // The first call fails as a crash before the save of the hook would.
+        if (seen.length === 1) throw new Error('сбой хука')
+        return { kind: 'continue', data: { ...(data as object), held: action } }
+      }
+    }
+    const controller = built.controller({ setup: setupStage, inspection: holding })
+    controller.start()
+    await controller.amend('task', 'стоп')
+    await settle(controller)
+    const architect = built.subagents.calls.at(-1)
+    const stop = json({ action: 'stop', reason: 'x' })
+    built.subagents.complete(architect?.runId ?? '', stop)
+    await settle(controller)
+    const failed = await loadState(built.runDir)
+    assert.ok(failed.paused !== undefined)
+    assert.ok(failed.inbox !== undefined)
+    assert.equal(failed.amends.length, 1)
+    assert.equal((failed.outbox ?? []).some((effect) => effect.kind === 'retire'), false)
+    assert.notEqual(failed.agents[executor].retired, true)
+    await controller.resume()
+    await settle(controller)
+    built.subagents.complete('seed-1', '', PAUSED)
+    await settle(controller)
+    const clean = { inbox: true, retire: false, retired: false }
+    assert.deepEqual(seen, [clean, clean])
+    const saved = await loadState(built.runDir)
+    assert.equal(saved.inbox, undefined)
+    assert.deepEqual(saved.amends, [])
+    assert.deepEqual(saved.stage?.data, { held: 'stop' })
+    assert.equal(saved.agents[executor].retired, true)
+    controller.close()
+  })
 void test('a stage that exits drops the open requests of its other agents', async () => {
   const { built, controller } = await stubRun({
     agents: [{ role: 'scout', model: WORKER, running: RUNNING },

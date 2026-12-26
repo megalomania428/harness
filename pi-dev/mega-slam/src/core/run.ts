@@ -1703,7 +1703,10 @@ export class RunController {
     const action = value as { action: string, reason?: string }
     await this.ledger.event(`действие архитектора по поправке: ${action.action}` +
       (action.reason === undefined ? '' : ` – ${action.reason}`))
-    if (action.action === 'none') return
+    if (action.action === 'none') {
+      await this.amendSettled(stageId, 'none')
+      return
+    }
     if (action.action === 'stop') {
       // One save takes the handled answer and every stop, as for a stage handler.
       // Only an agent with a request has work to stop; an idle one keeps its session.
@@ -1711,6 +1714,7 @@ export class RunController {
         .filter((record) => (record.role === 'executor' || record.role === 'fixer') &&
           record.retired !== true && record.pending !== undefined)
         .map((record) => ({ kind: 'retire', agentKey: record.key }))
+      if (await this.amendSettled(stageId, 'stop', stops)) return
       const outbox = this.state.outbox ?? []
       outbox.push(...stops)
       this.state.outbox = outbox
@@ -1719,6 +1723,23 @@ export class RunController {
     }
     await this.dispatch(stageId, async (stage, context, data) =>
       await stage.onAmendAction?.(context, data, value as AmendAction))
+  }
+
+  // Only the current stage that declares the hook hears of none and stop, after the
+  // amendment left the queue. Its save takes the stops too: a crash before it repeats
+  // the answer after the restart instead of losing the hold of the stage.
+  private async amendSettled (
+    stageId: string, action: 'none' | 'stop', stops: StageEffect[] = []
+  ): Promise<boolean> {
+    const stage = this.deps.stages[stageId]
+    if (this.state.stage?.id !== stageId || stage?.onAmendSettled === undefined) {
+      return false
+    }
+    await this.dispatch(stageId, async (current, context, data) => {
+      this.effects?.push(...stops)
+      return await current.onAmendSettled?.(context, data, action)
+    })
+    return true
   }
 
   // ---- restart

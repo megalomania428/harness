@@ -1,34 +1,41 @@
 // cspell:ignore спека спеки ревью ревьюер ревьюера ревьюеру ревьюеров ревьюеры
 // cspell:ignore ревьюером скилла
 import { rename } from 'node:fs/promises'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { pad2, writeFileAtomic } from '../../core/fs.ts'
+import type { Answers } from '../../core/questions.ts'
 import type {
-  AgentAnswer, AgentFailure, FormContext, Stage, StageContext, StageStep
+  AgentAnswer, AgentFailure, AmendAction, AmendContext, FormContext, Stage,
+  StageContext, StageStep
 } from '../../core/stage.ts'
 import { isFile } from '../../paths.ts'
+import { specProblems } from '../architect-checks.ts'
 import type { ApprovedSpec } from '../execution/executor.ts'
 import type { InspectionResult } from '../inspection/index.ts'
 import {
-  ARCHITECT, architectAnswer, architectForm, architectFormAnswer, architectState,
-  collected, humanAnswered, remarksPath, researchAnswer, researchFailure,
-  type ArchitectState
+  ARCHITECT, architectAnswer, architectForm, architectFormAnswer, architectModel,
+  architectState, collected, humanAnswered, keptProblems, remarksPath,
+  requestArchitect, researchAnswer, researchFailure, type ArchitectState
 } from './architect.ts'
 import {
   checkReview, reviewers, reviewFiles, reviewInputs, reviewRequest, specSet
 } from './assignments.ts'
 import {
+  consultAnswer, consultFailure, startConsult, type ConsultConfig, type Consulted
+} from './consult.ts'
+import {
   absorb, batchAnswer, batchFailure, batchForm, batchFormAnswer, changesSince,
-  cycleState, fullRoundState, plan, startRecheck, type Batched, type CycleConfig,
-  type CycleState, type From, type Quorum
+  consultOver, cycleState, fullRoundState, plan, startRecheck, type Batched,
+  type CycleConfig, type CycleState, type Dispute, type From, type Quorum
 } from './cycle.ts'
+import { allowed, askLimit, counted, exitHold, overLimit } from './limits.ts'
 import { remarksText } from './decisions.ts'
 import type { Verdict } from './remarks-parse.ts'
 import {
   addRemarks, deferFixes, emptyRemarkDb, writeRemarkFiles, type RemarkDb
 } from './remarks.ts'
 import { DECLINED, SUBAGENTS } from './run.ts'
-import { replaceDiff, sha256Of } from './spec-version.ts'
+import { changesDiff, nextSpecPath, replaceDiff, sha256Of } from './spec-version.ts'
 // Refused files go back to the same reviewer this many times in a row before the
 // human decides, as refused reports of the executor do.
 const MAX_RETURNS = 3
@@ -43,6 +50,12 @@ const CYCLE: CycleConfig = {
   prefix: 'spec-review',
   recheck: { stage: 'spec-review', name: 'reviewer-recheck' },
   recheckData: ['spec_set']
+}
+const CONSULT: ConsultConfig = {
+  stageNo: STAGE_NO,
+  role: 'reviewer',
+  prefix: 'spec-review',
+  template: { stage: 'spec-review', name: 'reviewer-consult' }
 }
 const AGAIN = 'Вернуть ревьюеру ещё раз'
 const REPEAT = 'Повторить этим ревьюером'
@@ -67,12 +80,14 @@ interface RoundReviewer {
 type ArchitectStep = 'architect' | 'research' | 'waiting' | 'missing' | 'stalled'
 export interface SpecReviewData {
   // review: a full round is out; recheck: the rechecks of the authors are out;
-  // consult: disputes wait for the consultation of task 100; architect: a request is
-  // out to the architect; research: an action of the architect works; waiting: the
-  // architect waits for answers to its questions; missing, stalled and rejected: a
-  // form of the stage waits for the human; decided: a final answer of the architect
-  // applied, for the next step of the cycle in the same handler.
-  step: 'review' | 'recheck' | 'consult' | ArchitectStep | 'rejected' | 'decided'
+  // consult: a consultation is out; architect: a request is out to the architect;
+  // research: an action of the architect works; waiting: the architect waits for
+  // answers to its questions; missing, stalled and rejected: a form of the stage waits
+  // for the human; limit: the cycle waits for more rounds; approved: the quorum is
+  // there and the exit waits for the amendments in the queue; decided: a final answer
+  // of the architect applied, for the next step of the cycle in the same handler.
+  step: 'review' | 'recheck' | 'consult' | ArchitectStep | 'rejected' | 'decided' |
+  'limit' | 'approved'
   spec: { path: string, sha256: string }
   // Passed on from stage 1 for the count of rounds without questions.
   presence: { threshold: number, rounds: number }
@@ -201,7 +216,7 @@ async function start (ctx: StageContext, input: unknown): Promise<StageStep> {
   const data: SpecReviewData = {
     step: 'review',
     spec: result.spec,
-    presence: result.presence,
+    presence: await counted(ctx, STAGE_NO, result.presence, 'add'),
     round,
     base: {
       spec_set: await specSet(result.spec.path),
@@ -227,6 +242,7 @@ async function fullRound (ctx: StageContext, raw: SpecReviewData): Promise<Stage
   const data: SpecReviewData = {
     ...raw,
     step: 'review',
+    presence: await counted(ctx, STAGE_NO, raw.presence, 'add'),
     round,
     reviewers: roundReviewers(ctx, round),
     cycle: fullRoundState(raw, shown)
@@ -245,25 +261,196 @@ async function decisionFile (ctx: StageContext, data: SpecReviewData): Promise<s
   await writeFileAtomic(path, remarksText(data.db, title))
   return path
 }
-// Task 100 replaces this call with the consultation of the disputes.
-async function consult (ctx: StageContext, data: SpecReviewData): Promise<StageStep> {
-  for (const dispute of data.cycle.disputes) {
-    await ctx.ledger.event(`этап 2: спор ${dispute.key} ждёт консультации – ` +
-      dispute.question)
-  }
-  return { kind: 'continue', data: { ...data, step: 'consult' } }
+// The spec set, the review and recheck files that raised and marked the remark and the
+// contract files of the stage, read again: the facts of the turns since the version
+// came may carry the decision under dispute.
+async function consultInputs (
+  ctx: StageContext, data: SpecReviewData, id: string
+): Promise<string> {
+  const runDir = ctx.state.runDir
+  const remark = data.db.remarks.find((item) => item.id === id)
+  const files = (remark?.history ?? []).flatMap((event) =>
+    event.kind === 'decision' ? [] : [join(runDir, event.source)])
+  const set = data.base.spec_set.split(', ')
+  const quoted = [...set, ...new Set(files)].map((file) => `\`${file}\``).join(', ')
+  return `${quoted}, ${await reviewInputs(runDir, ctx.state.task.planPath)}`
 }
-// The cycle is over: the current version leaves the stage with its SHA256 and the base.
+// One dispute at a time, each in files of its own; the arguments of each go to the
+// architect as an event, and its turn comes after the last consultation.
+async function consult (ctx: StageContext, data: SpecReviewData): Promise<StageStep> {
+  const [dispute, ...rest] = data.cycle.disputes
+  if (dispute === undefined) return await advance(ctx, data, 'collected')
+  const n = data.cycle.consults + 1
+  const reviewers = data.reviewers.filter((item) => item.state === 'done' &&
+    !data.cycle.gone.includes(item.name) && item.name !== dispute.author)
+  const step = await startConsult(ctx, {
+    n,
+    key: dispute.key,
+    question: dispute.question,
+    inputs: await consultInputs(ctx, data, dispute.id),
+    reviewers
+  }, CONSULT)
+  return await consulted(ctx, {
+    ...data, cycle: { ...data.cycle, consults: n, disputes: rest }
+  }, dispute, step)
+}
+async function consulted (
+  ctx: StageContext, data: SpecReviewData, dispute: Dispute, step: Consulted
+): Promise<StageStep> {
+  if (step.kind === 'working') {
+    const cycle = { ...data.cycle, consult: { dispute, consultation: step.consultation } }
+    return { kind: 'continue', data: { ...data, step: 'consult', cycle } }
+  }
+  const over = consultOver(data, dispute.id)
+  return await consult(ctx, {
+    ...over,
+    cycle: { ...over.cycle, consult: undefined },
+    architect: { ...over.architect, events: [...over.architect.events, step.event] }
+  })
+}
+// The cycle is over: the current version leaves the stage with its SHA256 and the base,
+// unless an amendment waits in the queue or the latest one stopped the exit.
 async function exit (
   ctx: StageContext, data: SpecReviewData, quorum: Quorum
 ): Promise<StageStep> {
+  const hold = exitHold(ctx.state.amends, data.cycle.stopped === true)
+  if (hold !== undefined) {
+    await ctx.ledger.event(`этап 2: кворум есть, ${hold}`)
+    return { kind: 'continue', data: { ...data, step: 'approved' } }
+  }
   await ctx.ledger.event(`этап 2: цикл ревью пройден – ${String(quorum.approved)} из ` +
     `${String(quorum.working)} ревьюеров последнего полного раунда APPROVED после ` +
     `пересчёта, открытых CRIT и WARN нет; спека ${data.spec.path} ${data.spec.sha256}`)
+  await ctx.ledger.event(`этап 2: одобрена версия ${data.spec.path} ${data.spec.sha256}`)
+  if (data.presence.rounds < data.presence.threshold) {
+    await ctx.ledger.event('этап 2 закончился раньше порога – пользователь считается ' +
+      'ушедшим')
+  }
   const result: ApprovedSpec & { db: RemarkDb } = {
     path: data.spec.path, sha256: data.spec.sha256, db: data.db
   }
   return { kind: 'exit', result }
+}
+// The human allows more rounds or leaves the cycle waiting for the next amendment.
+async function limitAnswer (
+  ctx: StageContext, data: SpecReviewData, answers: Answers
+): Promise<StageStep> {
+  const more = allowed(answers)
+  const cycle = { ...data.cycle, asked: undefined }
+  if (more === 0) {
+    await ctx.ledger.event('этап 2: продолжение цикла после лимита не разрешено – ' +
+      'цикл ждёт следующей поправки')
+    return { kind: 'continue', data: { ...data, cycle } }
+  }
+  await ctx.ledger.event(`этап 2: человек разрешил ещё ${String(more)} раундов цикла`)
+  const limit = data.cycle.steps + more
+  const next = { ...data, cycle: { ...cycle, limit, held: undefined } }
+  return await advance(ctx, next, data.cycle.held ?? 'collected')
+}
+// A cycle the human left at the limit asks again after the next amendment.
+async function askAgain (ctx: StageContext, data: SpecReviewData): Promise<StageStep> {
+  const held = await askLimit(ctx, STAGE_NO, data, data.cycle.held ?? 'collected')
+  return { kind: 'continue', data: { ...held, step: 'limit' } }
+}
+// A note on an amendment for the architect: at once when the stage stands, otherwise
+// with the turn that comes anyway; at the limit the architect has no turn to take.
+async function told (
+  ctx: StageContext, data: SpecReviewData, event: string
+): Promise<StageStep> {
+  const architect = { ...data.architect, events: [...data.architect.events, event] }
+  const next = { ...data, architect }
+  if (next.step === 'limit' && next.cycle.asked === undefined) {
+    return await askAgain(ctx, next)
+  }
+  if (data.step !== 'waiting' && data.step !== 'approved') {
+    return { kind: 'continue', data: next }
+  }
+  return { kind: 'continue', data: await requestArchitect(ctx, next) }
+}
+// A version of an amendment drops the approval of the reviewed one by its SHA256 and
+// goes to a full round, as plan 20261219-30 has it; a stage that stands goes on now.
+async function amended (
+  ctx: StageContext, raw: unknown, action: AmendAction
+): Promise<StageStep> {
+  const before = raw as SpecReviewData
+  const presence = await counted(ctx, STAGE_NO, before.presence, 'reset')
+  // Any next amendment lifts the stop of the previous one.
+  const data = { ...before, presence, cycle: { ...before.cycle, stopped: undefined } }
+  if (action.action === 'fix') {
+    await ctx.ledger.event('этап 2: спека исправлений по поправке неприменима')
+    return await told(ctx, data, 'Спека исправлений на этапе 2 неприменима: учесть ' +
+      'поправку новой версией спеки.')
+  }
+  const runDir = ctx.state.runDir
+  const expected = nextSpecPath(runDir, data.spec.path)
+  const sha256 = action.sha256 ?? ''
+  const problems = [
+    ...await specProblems(action.spec_path ?? '', sha256, expected),
+    ...await keptProblems(ctx, data)
+  ]
+  const problem = problems.length > 0 ? undefined : await replaceDiff(ctx, expected)
+  if (problem !== undefined) problems.push(problem)
+  const built = problems.length > 0
+    ? undefined
+    : await changesDiff(runDir, data.spec.path, expected)
+  if (built !== undefined && 'problem' in built) problems.push(built.problem)
+  if (built === undefined || 'problem' in built) {
+    await ctx.ledger.event('этап 2: спека по поправке не прошла проверку: ' +
+      problems.join('; '))
+    return await told(ctx, data, 'Спека по поправке не прошла проверку регламента: ' +
+      `${problems.join('; ')}; этап продолжается.`)
+  }
+  await ctx.ledger.event(`версия спеки по поправке: ${expected} ${sha256}; одобрение ` +
+    `${basename(data.spec.path)} ${data.spec.sha256} снято, изменения – ${built.out}`)
+  const next: SpecReviewData = {
+    ...data,
+    spec: { path: expected, sha256 },
+    base: {
+      spec_set: await specSet(expected),
+      inputs: await reviewInputs(runDir, ctx.state.task.planPath)
+    },
+    cycle: { ...data.cycle, rewritten: true, stopped: undefined }
+  }
+  if (next.step === 'approved') return await advance(ctx, next, 'collected')
+  if (next.step === 'limit' && next.cycle.asked === undefined) {
+    return await advance(ctx, next, next.cycle.held ?? 'collected')
+  }
+  return { kind: 'continue', data: next }
+}
+// none lets a held exit go once the queue is empty; stop keeps the exit until the next
+// amendment at any step, so the executor does not start against it.
+async function amendSettled (
+  ctx: StageContext, raw: unknown, action: 'none' | 'stop'
+): Promise<StageStep> {
+  const before = raw as SpecReviewData
+  const presence = await counted(ctx, STAGE_NO, before.presence, 'reset')
+  const stopped = action === 'stop' ? true : undefined
+  const data = { ...before, presence, cycle: { ...before.cycle, stopped } }
+  if (stopped === true) {
+    await ctx.ledger.event('этап 2: выход остановлен поправкой – ждёт следующей поправки')
+  }
+  if (data.step === 'limit' && data.cycle.asked === undefined) {
+    return await askAgain(ctx, data)
+  }
+  if (data.step !== 'approved' || stopped === true) return { kind: 'continue', data }
+  return await advance(ctx, data, 'collected')
+}
+// A turn held behind an amendment goes out once the answer to it is in.
+async function released (ctx: StageContext, step: StageStep): Promise<StageStep> {
+  if (step.kind !== 'continue') return step
+  const data = step.data as SpecReviewData
+  if (data.architect.held !== true) return step
+  return { kind: 'continue', data: await requestArchitect(ctx, data) }
+}
+function amendContext (ctx: StageContext, raw: unknown): AmendContext {
+  const data = raw as SpecReviewData
+  return {
+    architect: { model: architectModel(ctx) },
+    state: `этап 2, шаг ${data.step}, спека ${data.spec.path}; новая версия идёт на ` +
+      'полный раунд редакции, спеки исправлений на этапе 2 нет',
+    nextSpecPath: nextSpecPath(ctx.state.runDir, data.spec.path),
+    fixSpecPath: join(ctx.state.runDir, 'fix-spec-01.md')
+  }
 }
 // The next step of the cycle by the base of remarks: decided follows a final answer of
 // the architect, collected a full round or a recheck.
@@ -272,12 +459,19 @@ async function advance (
 ): Promise<StageStep> {
   const taken = absorb(raw, from)
   for (const note of taken.notes) await ctx.ledger.event(note)
-  let data = taken.host
+  const events = [...taken.host.architect.events, ...taken.events]
+  let data: SpecReviewData = {
+    ...taken.host, architect: { ...taken.host.architect, events }
+  }
   const next = plan(data, from, data.architect.events.length, taken.unchecked)
   const name = basename(data.spec.path)
-  // A version gets one entry, even when its step is taken again.
-  if (next.deferred.length > 0 && !data.db.deferred.some((item) => item.spec === name)) {
-    const change = deferFixes(data.db, name, next.deferred)
+  // A step taken again adds only the fixes the version has not deferred yet: a
+  // consultation between the steps of one version may bring more.
+  const known = data.db.deferred.filter((item) => item.spec === name)
+    .flatMap((item) => item.ids)
+  const fresh = next.deferred.filter((id) => !known.includes(id))
+  if (fresh.length > 0) {
+    const change = deferFixes(data.db, name, fresh)
     for (const note of change.notes) await ctx.ledger.event(note)
     for (const problem of change.problems) {
       await ctx.ledger.event(`deferred.md не дописан: ${problem}`)
@@ -288,8 +482,13 @@ async function advance (
   const step = next.step
   if (step.kind === 'consult') return await consult(ctx, data)
   if (step.kind === 'architect') return await collected(ctx, data)
+  if ((step.kind === 'full' || step.kind === 'recheck') && overLimit(data)) {
+    const held = await askLimit(ctx, STAGE_NO, data, from)
+    return { kind: 'continue', data: { ...held, step: 'limit' } }
+  }
   if (step.kind === 'full') return await fullRound(ctx, data)
   if (step.kind === 'recheck') {
+    data = { ...data, presence: await counted(ctx, STAGE_NO, data.presence, 'add') }
     const changes = await changesSince(data.spec.path, data.cycle.checked)
     const shown = changes.length > 0 ? changes.join(', ') : await decisionFile(ctx, data)
     return await batched(ctx, await startRecheck(ctx, data, step.checks, shown, CYCLE))
@@ -345,6 +544,11 @@ async function answered (
   if (data.step === 'recheck') {
     return await batched(ctx, await batchAnswer(ctx, data, answer, CYCLE))
   }
+  const held = data.cycle.consult
+  if (data.step === 'consult' && held !== undefined) {
+    const step = await consultAnswer(ctx, held.consultation, answer, CONSULT)
+    return await consulted(ctx, data, held.dispute, step)
+  }
   const reviewer = data.reviewers.find((item) =>
     item.purpose === answer.purpose && item.state === 'working')
   if (data.step !== 'review' || reviewer === undefined) {
@@ -392,6 +596,11 @@ async function failed (
   if (data.step === 'recheck') {
     const result = await batchFailure(ctx, data, failure, CYCLE)
     return result === undefined ? undefined : await batched(ctx, result)
+  }
+  const held = data.cycle.consult
+  if (data.step === 'consult' && held !== undefined) {
+    const step = await consultFailure(ctx, held.consultation, failure)
+    return step === undefined ? undefined : await consulted(ctx, data, held.dispute, step)
   }
   const reviewer = data.reviewers.find((item) =>
     item.purpose === failure.purpose && item.state === 'working')
@@ -449,7 +658,9 @@ async function form (
 async function formAnswer (
   ctx: StageContext, raw: unknown, tag: string, value: unknown
 ): Promise<StageStep> {
-  const data = raw as SpecReviewData
+  const before = raw as SpecReviewData
+  const presence = await counted(ctx, STAGE_NO, before.presence, 'reset')
+  const data = { ...before, presence }
   if (tag.startsWith('architect:')) {
     return await architectFormAnswer(ctx, data, tag, value)
   }
@@ -499,9 +710,19 @@ export const specReviewStage: Stage = {
   id: 'spec-review',
   enter: start,
   onAnswer: answered,
-  onHuman: async (ctx, data, tag, answers) =>
-    await humanAnswered(ctx, data as SpecReviewData, tag, answers),
+  onHuman: async (ctx, raw, tag, answers) => {
+    const before = raw as SpecReviewData
+    const presence = await counted(ctx, STAGE_NO, before.presence, 'reset')
+    const data = { ...before, presence }
+    if (tag === data.cycle.asked) return await limitAnswer(ctx, data, answers)
+    return await humanAnswered(ctx, data, tag, answers)
+  },
   form,
   onForm: formAnswer,
-  onFailure: failed
+  onFailure: failed,
+  amendContext,
+  onAmendAction: async (ctx, raw, action) =>
+    await released(ctx, await amended(ctx, raw, action)),
+  onAmendSettled: async (ctx, raw, action) =>
+    await released(ctx, await amendSettled(ctx, raw, action))
 }

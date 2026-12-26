@@ -26,8 +26,9 @@ export interface ReviewCheck {
   parsed?: ParsedRemarks
 }
 const SET_PARTS = ['.md', '-files/', '-edits/', '-replace.diff']
-// Summaries of stage 1 and of the turns of later stages, not the reports of scouts.
-const FACTS_RE = /^facts-(?:[0-9]-)?[0-9]{2}\.md$/
+// Summaries of stage 1 and of the turns of later stages, not the reports of scouts; a
+// turn after the 99th has three digits.
+const FACTS_RE = /^facts-(?:[0-9]-)?[0-9]{2,}\.md$/
 const OPTIONAL = ['decisions.md', 'autonomous-decisions.md', 'criteria.md', 'deferred.md']
 // An absolute path in backticks, spaces allowed; a :line or :from-to after it is dropped
 // unless the file has that name.
@@ -101,7 +102,9 @@ async function references (path: string, runDir: string): Promise<string[]> {
 export async function reviewInputs (
   runDir: string, planPath: string | undefined, extra: readonly string[] = []
 ): Promise<string> {
-  const names = (await readdir(runDir)).filter((name) => FACTS_RE.test(name)).sort()
+  // By the number of the turn: facts-2-100.md comes after facts-2-99.md.
+  const names = (await readdir(runDir)).filter((name) => FACTS_RE.test(name))
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
   const files = [join(runDir, 'task.md'), ...names.map((name) => join(runDir, name))]
   for (const name of OPTIONAL) {
     if (await isFile(join(runDir, name))) files.push(join(runDir, name))

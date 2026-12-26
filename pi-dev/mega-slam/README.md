@@ -118,17 +118,34 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - A launch the human declined and an error of pi-subagents are no failure of the reviewer: the run pauses without dropping it, and `/mega-slam continue` sends the same request again.
 - When no reviewer works or waits for a form, the stage writes the remarks that are not closed, with their earlier decisions and marks, to `remarks-2-<NN>.md` and sends the architect `architect-remarks.md`.
 - The architect must decide the `open` and `accepted` remarks; others take a decision only as a review, closed ones and unknown ids none, one decision per remark, `done` only on an `accepted` one.
+  - The architect must also decide the `disputed` remarks after a consultation or a repeat of a confirmed rejection.
   - With `inspect`, `precedents`, `run` or `ask` the decisions may be partial; `spec` and `none` need all of them.
   - `none` is refused while the answer accepts or marks done or an `accepted` remark is left; `spec` must be the next `spec-v<NN>.md` with its SHA256, and the reviewed version must keep its SHA256.
+- An `accept` of a remark of a `criteria.md` line that two earlier turns already accepted goes back unless its `reason` names the common cause, by `src/stages/spec-review/limits.ts`.
+  - The whole `reason` is `Общая причина: <cause>`; a local fix adds `; локальная правка: <justification>`, nothing else.
 - An answer that fails these checks or the files they name applies nothing and goes back to the same session with its problems; after three returns in a row a form sends it back with a comment or puts it off.
 - A passed answer goes to the base of remarks and `criteria.md`; an answer `spec` or `none` waits while questions are open or events came during the turn.
 - A new version gets `spec-v<NN>-replace.diff` by the code of the entry and `spec-v<NN>-changes.diff`; then the stage waits for the next step of the cycle.
 - `src/stages/spec-review/cycle.ts` takes the next step from the base of remarks after a final answer of the architect and after each full round or recheck, in this order:
   - a `DISPUTED` mark of any reviewer or a decision marked `disputable` puts the stage on the step `consult`, which waits for the consultation of task 100; the ledger names each dispute;
+    - the consultation of task 100 is `src/stages/spec-review/consult.ts`, one dispute at a time, before anything else;
   - remarks to decide go to the architect as above; with none of them the architect gets no turn and no remarks file is written;
   - a fixed `CRIT` or a rewritten mechanism takes a full round of every reviewer of the setup with `reviewer-repeat.md`, marking the remarks not closed before the previous full round;
   - otherwise each author rechecks its fixed `WARN` and its lowered or rejected `CRIT` with `reviewer-recheck.md` in `recheck-2-<NN>-<K>-<model>.md`; these fixes and applied `INFO` go to `deferred.md`;
   - with nothing left, more than half of at least two reviewers of the latest full round approving after the recount, the stage leaves with `{ path, sha256, db }` of the current version.
+    - The ledger names the version as approved with its SHA256.
+- A consultation goes with `reviewer-consult.md` to the reviewers that finished the latest full round and failed no recheck, without the author of a `DISPUTED` remark.
+  - Each writes one argument to `consult-2-<NN>-<model>.md`, `NN` counting the consultations of the stage.
+  - A refused file goes back three times, then the reviewer leaves the consultation, as a failed one does; a declined launch and an error of pi-subagents pause the run.
+  - The arguments reach the architect as an event, and its turn comes after the last consultation; without arguments the event says so and the architect decides alone.
+  - A `disputable` decision makes the remark `disputed`; a rejection after the consultation of a `DISPUTED` or `disputable` remark closes it as `settled`.
+  - A later `DISPUTED` of a confirmed rejection goes to the architect without a consultation, and its rejection is an `ACCEPTED_REJECTION`.
+- A version no check saw, apart from applied `INFO` fixes, takes a full round before the quorum counts.
+- Full rounds and recheck batches count toward 33 rounds of the cycle; the next one waits for a question to the human.
+  - The answer allows 33 or the given number of rounds more or leaves the cycle waiting for the next amendment, which asks again.
+- Each full round and recheck batch goes on the count of rounds without questions from stage 1; questions of the architect, answers, forms and amendments reset it, and the ledger says when the human counts as away.
+- An amendment reaches the architect of the stage: a new version replaces the reviewed one, drops its approval and takes a full round.
+  - With the quorum there and an amendment in the queue the exit waits for its answer: `none` lets it go, `stop` at any step keeps it waiting for the next amendment.
 - A recheck without a new version gets the remarks file with the decision instead of the changes. A refused recheck file goes back three times, then a form sends it back or puts it off.
 - An author that did not work in the latest full round or failed a recheck since is replaced by the first reviewer that worked in it and failed no recheck; with nobody left the run pauses.
 - The files of an architect turn are `inquiry-2-<NN>.md`, `facts-2-<NN>.md`, `ask-2-<NN>.md` and `run-2-<NN>.md`.

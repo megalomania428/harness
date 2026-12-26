@@ -33,12 +33,15 @@ const DB = base([
   remark('a:4', 'rejected'), remark('a:5', 'disputed'), remark('a:6', 'addressed'),
   remark('a:7', 'settled')
 ])
-void test('a final answer decides every open and accepted remark', () => {
+void test('a final answer decides every open, accepted and disputed remark', () => {
   const partial = [decision('a:1', 'accept')]
-  assert.deepEqual(decisionProblems(DB, partial, true), ['нет решения по a:2 (accepted)'])
+  assert.deepEqual(decisionProblems(DB, partial, true),
+    ['нет решения по a:2 (accepted)', 'нет решения по a:5 (disputed)'])
   assert.deepEqual(decisionProblems(DB, partial, false), [])
   assert.deepEqual(decisionProblems(DB, [], false), [])
-  const full = [decision('a:1', 'reject'), decision('a:2', 'done')]
+  const full = [
+    decision('a:1', 'reject'), decision('a:2', 'done'), decision('a:5', 'reject')
+  ]
   assert.deepEqual(decisionProblems(DB, full, true), [])
 })
 void test('closed, unknown and repeated remarks and done before accept go back', () => {

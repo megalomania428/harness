@@ -9,6 +9,7 @@ import type {
 import { isFile } from '../../paths.ts'
 import type { Role } from '../../templates.ts'
 import type { Reviewer } from './assignments.ts'
+import type { Consultation } from './consult.ts'
 import { parseRemarks, type Verdict } from './remarks-parse.ts'
 import {
   addRemarks, allowedMarks, type Mark, type Remark, type RemarkDb, type RemarkDecision
@@ -19,6 +20,8 @@ import { DECLINED, SUBAGENTS } from './run.ts'
 const MAX_RETURNS = 3
 // The quorum of review-cycle.md needs this many working reviewers.
 const MIN_REVIEWERS = 2
+// The rounds of a cycle before the human allows more, by autonomy.md.
+export const ROUND_LIMIT = 33
 const AGAIN = 'Вернуть ревьюеру ещё раз'
 const LATER = 'Отложить'
 const SPEC_RE = /^spec-v(\d+)\.md$/
@@ -91,13 +94,30 @@ export interface CycleState {
   rewritten: boolean
   // How much of the history of each remark the cycle has taken in.
   seen: Record<string, number>
-  // Disputes waiting for the consultation of task 100.
+  // Disputes waiting for a consultation, one at a time.
   disputes: Dispute[]
   // Recheck attempts by round and reviewer: the K of recheck-<stage>-<NN>-<K>-<name>.md.
   attempts: Record<string, number>
   // Reviewers that failed a recheck: dropping out holds until the next full round.
   gone: string[]
   batch?: Batch
+  // Consultations started on the stage: the NN of consult-<stage>-<NN>-<name>.md.
+  consults: number
+  consult?: { dispute: Dispute, consultation: Consultation }
+  // A DISPUTED remark after its consultation or a repeat of it, by the length of its
+  // history then: the next decision on it confirms the rejection or revises it.
+  consulted: Record<string, number>
+  // Remarks whose rejection stands confirmed after a consultation.
+  confirmed: string[]
+  // The rounds the cycle may take, raised by the human after the limit; held is the
+  // step the limit stopped and asked the tag of its open question.
+  limit: number
+  held?: From
+  asked?: string
+  // The latest amendment ended with stop: the exit waits for the next one.
+  stopped?: boolean
+  // INFO remarks the version applied without a check, by the path of the version.
+  applied?: { spec: string, ids: string[] }
 }
 export interface Quorum {
   working: number
@@ -126,7 +146,11 @@ export function cycleState (spec: string): CycleState {
     seen: {},
     disputes: [],
     attempts: {},
-    gone: []
+    gone: [],
+    consults: 0,
+    consulted: {},
+    confirmed: [],
+    limit: ROUND_LIMIT
   }
 }
 // Closed for the cycle: taken by its author, or rejected and never raised as a CRIT,
@@ -181,18 +205,27 @@ function question (
 // mark: DISPUTED and NOT ADDRESSED of any of them outweigh the others. A rejected or
 // lowered CRIT is decided by the latest mark of its author or of a recheck since the
 // latest decision, whatever the others mark; a fixed lowered one waits for it as done.
+// After a consultation on a DISPUTED remark a rejection closes it without another mark
+// of its author, and a DISPUTED of a confirmed rejection is a repeat the architect
+// decides without a new consultation, by review-cycle.md.
 export function absorb<T extends CycleHost> (
   host: T, from: From
-): { host: T, notes: string[], unchecked: string[] } {
+): { host: T, notes: string[], unchecked: string[], events: string[] } {
   const db = structuredClone(host.db)
   const cycle = structuredClone(host.cycle)
   const notes: string[] = []
   const unchecked: string[] = []
+  const events: string[] = []
   for (const remark of db.remarks) {
     const seen = cycle.seen[remark.id] ?? 0
     let disputed: { index: number, text: string } | undefined
     let missed = false
     let took: Mark | undefined
+    let confirmed = false
+    let reopened = false
+    // Several turns may decide between two steps, a question first and the final answer
+    // after it: only the latest decision confirms, revises or disputes.
+    let latest: { index: number, decision: RemarkDecision } | undefined
     for (const [index, event] of remark.history.entries()) {
       if (event.kind === 'decision') took = undefined
       if (event.kind === 'mark' && (event.source.startsWith('recheck-') ||
@@ -204,14 +237,30 @@ export function absorb<T extends CycleHost> (
         continue
       }
       if (event.kind !== 'decision') continue
-      const decision = event.decision
-      if (decision.rewritten === true) cycle.rewritten = true
-      if (decision.disputable === true) {
+      if (event.decision.rewritten === true) cycle.rewritten = true
+      latest = { index, decision: event.decision }
+    }
+    if (latest !== undefined) {
+      // A disputable decision goes to a consultation and waits for the decision after
+      // it, which confirms the rejection or revises it.
+      const open = latest.decision.disputable === true
+      reopened = open
+      const after = cycle.consulted[remark.id]
+      if (after !== undefined && latest.index >= after) {
+        confirmed = !open && latest.decision.decision === 'reject'
+        const rest = Object.fromEntries(Object.entries(cycle.consulted)
+          .filter(([id]) => id !== remark.id))
+        cycle.consulted = open ? { ...rest, [remark.id]: latest.index + 1 } : rest
+        if (!confirmed) {
+          cycle.confirmed = cycle.confirmed.filter((id) => id !== remark.id)
+        }
+      }
+      if (open) {
         cycle.disputes.push({
           id: remark.id,
-          key: `${remark.id}#${String(index)}`,
-          question: question(remark, decision, 'Решение отступает от инструкций ' +
-            'проекта или опирается на спорное толкование.')
+          key: `${remark.id}#${String(latest.index)}`,
+          question: question(remark, latest.decision, 'Решение отступает от ' +
+            'инструкций проекта или опирается на спорное толкование.')
         })
       }
     }
@@ -224,8 +273,17 @@ export function absorb<T extends CycleHost> (
     }
     if (missed && disputed === undefined &&
       remark.status === 'addressed') remark.status = 'accepted'
-    if (remark.raised === 'CRIT' && remark.status === 'settled' &&
-      took === undefined) remark.status = 'rejected'
+    if (remark.raised === 'CRIT' && remark.status === 'settled' && took === undefined &&
+      !cycle.confirmed.includes(remark.id)) remark.status = 'rejected'
+    if (reopened && !confirmed) remark.status = 'disputed'
+    if (confirmed) {
+      const repeat = cycle.confirmed.includes(remark.id)
+      remark.status = 'settled'
+      if (!repeat) cycle.confirmed.push(remark.id)
+      notes.push(repeat
+        ? `${remark.id}: повтор отклонённого – ACCEPTED_REJECTION без разбора`
+        : `${remark.id}: отклонение подтверждено после консультации – замечание закрыто`)
+    }
     if (remark.raised === 'CRIT' && remark.severity !== 'CRIT' &&
       (remark.status === 'accepted' || remark.status === 'addressed')) {
       const held = missed || from === 'decided' ? 'accepted' : 'done'
@@ -233,6 +291,16 @@ export function absorb<T extends CycleHost> (
     }
     if (disputed === undefined) continue
     remark.status = 'disputed'
+    const kept = decisionOf(remark)?.decision === 'reject'
+    if (kept && cycle.confirmed.includes(remark.id)) {
+      cycle.consulted[remark.id] = remark.history.length
+      notes.push(`${remark.id}: DISPUTED после подтверждённого отклонения – решает ` +
+        'архитектор: без нового сценария или довода отклонение остаётся')
+      events.push(`Повтор DISPUTED по ${remark.id} после отклонения, подтверждённого ` +
+        'консультацией: сверить сценарий и довод с отклонением – без нового reject, ' +
+        'с новым accept или reject с disputable.')
+      continue
+    }
     cycle.disputes.push({
       id: remark.id,
       key: `${remark.id}#${String(disputed.index)}`,
@@ -240,9 +308,32 @@ export function absorb<T extends CycleHost> (
       question: question(remark, decisionOf(remark), `Контраргумент: ${disputed.text}`)
     })
   }
-  return { host: { ...host, db, cycle }, notes, unchecked }
+  // A consultation after a final answer comes before the check of its version, which
+  // fixes every accepted remark already: the turn after it decides only the disputes.
+  if (from === 'decided' && cycle.disputes.length > 0) {
+    for (const remark of db.remarks) {
+      if (remark.status === 'accepted') remark.status = 'done'
+    }
+  }
+  // INFO applied without a check stays so for its version: a consultation or the limit
+  // between the final answer and the check of the version takes its step again.
+  const kept = cycle.applied?.spec === host.spec.path ? cycle.applied.ids : []
+  // An INFO a later decision rejected is no fix of the version any more.
+  const before = kept.filter((id) =>
+    db.remarks.some((item) => item.id === id && item.status === 'addressed'))
+  const applied = [...before, ...unchecked.filter((id) => !before.includes(id))]
+  cycle.applied = applied.length > 0 ? { spec: host.spec.path, ids: applied } : undefined
+  return { host: { ...host, db, cycle }, notes, unchecked: applied, events }
+}
+// The decision after a consultation counts: it confirms the rejection or revises it.
+export function consultOver<T extends CycleHost> (host: T, id: string): T {
+  const length = host.db.remarks.find((item) => item.id === id)?.history.length
+  if (length === undefined) return host
+  const consulted = { ...host.cycle.consulted, [id]: length }
+  return { ...host, cycle: { ...host.cycle, consulted } }
 }
 function ending (host: CycleHost): CycleStep {
+  if (host.cycle.rewritten) return { kind: 'full' }
   const result = quorum(host)
   return result.ok ? { kind: 'exit', quorum: result } : { kind: 'full' }
 }
@@ -278,6 +369,10 @@ export function plan (
   const checks = [...fixed, ...remarks.filter((remark) =>
     remark.status === 'rejected' && remark.raised === 'CRIT')]
   if (checks.length > 0) return { step: { kind: 'recheck', checks }, deferred }
+  // An approval holds for its version: one changed by no fix a check sees or by INFO
+  // alone has to pass a full round, by stage-2.md.
+  const unseen = host.cycle.checked !== host.spec.path && unchecked.length === 0
+  if (events === 0 && unseen) return { step: { kind: 'full' }, deferred }
   return { step: events > 0 ? { kind: 'architect' } : ending(host), deferred }
 }
 function remarkLines (remarks: readonly Remark[]): string {
@@ -312,6 +407,8 @@ export function fullRoundState (host: CycleHost, changes: string): CycleState {
     closed: Object.fromEntries(shut.map((remark) => [remark.id, remark.history.length])),
     repeat: { changes_path: changes, remarks: remarkLines(prior) },
     rewritten: false,
+    // The full round checks the INFO the version applied without a check.
+    applied: undefined,
     gone: []
   }
 }

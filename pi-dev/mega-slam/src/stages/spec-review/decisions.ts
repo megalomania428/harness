@@ -1,9 +1,10 @@
 import type { RemarkDb, RemarkDecision, RemarkEvent, RemarkStatus } from './remarks.ts'
 // Not tied to stage 2: the final review checks the decisions on the remarks of its
 // reviewers and experts with the same code.
-// New remarks and accepted ones waiting for a fix need a decision; done, rejected and
-// disputed ones wait for their author or a consultation and take one only as a review.
-const REQUIRED: readonly RemarkStatus[] = ['open', 'accepted']
+// New remarks, accepted ones waiting for a fix and disputed ones after their
+// consultation need a decision; done and rejected ones wait for their author and take
+// one only as a review.
+const REQUIRED: readonly RemarkStatus[] = ['open', 'accepted', 'disputed']
 const CLOSED: readonly RemarkStatus[] = ['addressed', 'settled']
 // What goes back to the architect before anything applies. Only a final answer has to
 // decide every remark that needs it: a research or a question comes first.

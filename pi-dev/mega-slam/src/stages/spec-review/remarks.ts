@@ -22,7 +22,8 @@ export interface RemarkDecision {
 }
 export type RemarkEvent =
   | { kind: 'raised', source: string }
-  | { kind: 'decision', source: string, decision: RemarkDecision }
+  // criterion: the criteria.md line an accept joined, kept after a reject unlinks it.
+  | { kind: 'decision', source: string, decision: RemarkDecision, criterion?: number }
   | { kind: 'mark', source: string, mark: Mark, text: string }
 export interface Remark {
   // <remark file>:<number in it>, the source of a criteria.md line as well.
@@ -136,7 +137,9 @@ export function addRemarks (
     })
     remark.status = markStatus(remark, mark.mark)
     const text = mark.text === '' ? '' : ` – ${mark.text}`
-    notes.push(`отметка ${source.author} по ${remark.id}: ${mark.mark}${text}`)
+    // NOT ADDRESSED keeps the severity of the remark it marks, by review-cycle.md.
+    const kept = mark.mark === 'NOT ADDRESSED' ? ` [${remark.severity}]` : ''
+    notes.push(`отметка ${source.author} по ${remark.id}: ${mark.mark}${kept}${text}`)
   }
   const added: string[] = []
   for (const item of parsed.remarks) {
@@ -177,7 +180,10 @@ export function recordDecisions (
     const from = remark.severity
     remark.severity = decision.severity ?? remark.severity
     remark.status = DECISION_STATUS[decision.decision]
-    remark.history.push({ kind: 'decision', source, decision })
+    const event: Extract<RemarkEvent, { kind: 'decision' }> = {
+      kind: 'decision', source, decision
+    }
+    remark.history.push(event)
     const change = from === remark.severity
       ? ''
       : ` (тяжесть ${from} → ${remark.severity})`
@@ -189,6 +195,7 @@ export function recordDecisions (
         continue
       }
       text += `, ${linked}`
+      event.criterion = remark.criterion
     }
     if (decision.decision === 'reject') {
       text += unlinkCriterion(next, remark)
