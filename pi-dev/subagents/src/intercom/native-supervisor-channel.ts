@@ -27,6 +27,12 @@ const REQUESTS_DIR = "requests";
 const REPLIES_DIR = "replies";
 /** Requests of this session's code to its peers in its own channel, until they are done. */
 const OUTBOX_DIR = "outbox";
+/**
+ * Where sessions last ran under PI WEB, a directory per session apart from the polled channels: one file per start,
+ * never rewritten, so removing an old one cannot remove a newer one.
+ */
+const PEER_ADDRESS_ROOT = path.join(TEMP_ROOT_DIR, "peer-addresses");
+const PEER_ADDRESS_FILE_PATTERN = /^address-\d+-\d+\.json$/;
 export const NATIVE_SUPERVISOR_TOOL_NAME = "subagent_supervisor";
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -36,6 +42,8 @@ const CHANNEL_SAFETY_POLL_MS = 5000;
 const PEER_REPLY_POLL_MS = 250;
 const STALE_EMPTY_CHANNEL_AGE_MS = 60 * 1000;
 const STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS = 60 * 1000;
+/** Addresses live 31 days, so looking for expired ones hourly is enough. */
+const PEER_ADDRESS_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_SUPERVISOR_REQUEST_CORRELATIONS = 256;
 const SUPERVISOR_REQUEST_CORRELATION_RETENTION_MS = 10 * 60 * 1000;
 /** A peer request lives a week unless its code sets `ttlMs` from a minute to 30 days. */
@@ -52,6 +60,7 @@ export type SupervisorRequestObserver = (request: { id: string; reason: Supervis
 
 let supervisorRequestObserver: SupervisorRequestObserver | undefined;
 let lastPeerRequestCreatedAt = 0;
+let lastPeerAddressCleanupAt = 0;
 
 /** The host of this child session wants to learn of its waiting requests; `undefined` removes the observer. */
 export function setSupervisorRequestObserver(observer: SupervisorRequestObserver | undefined): void {
@@ -164,6 +173,117 @@ export function ensureSupervisorChannelDir(channelDir: string): void {
 /** The channel of peer requests addressed to one session, under the common root. */
 export function resolvePeerChannelDir(receiverSessionId: string): string {
 	return path.join(SUPERVISOR_CHANNEL_ROOT, `peer-${safeSegment(receiverSessionId)}`);
+}
+
+/** The directory of the addresses one session recorded. */
+export function resolvePeerAddressDir(sessionId: string): string {
+	return path.join(PEER_ADDRESS_ROOT, safeSegment(sessionId));
+}
+
+/** Where a session last ran under PI WEB. */
+export interface PeerSessionAddress {
+	sessionId: string;
+	cwd: string;
+	sessionFile: string;
+	/** The data directory of the PI WEB daemon that hosted it. */
+	dataDir: string;
+}
+
+/** The address files in `dir`, none when it is missing; throws when it cannot be read. */
+function peerAddressFiles(dir: string): string[] {
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	return entries
+		.filter((entry) => entry.isFile() && PEER_ADDRESS_FILE_PATTERN.test(entry.name))
+		.map((entry) => path.join(dir, entry.name));
+}
+
+const PEER_ADDRESS_WRITE_ATTEMPTS = 10;
+
+/** Record where this session runs under PI WEB; every start writes a new file and drops the older ones. */
+export function writePeerSessionAddress(address: PeerSessionAddress): void {
+	const dir = resolvePeerAddressDir(address.sessionId);
+	const file = path.join(dir, `address-${Date.now()}-${process.pid}.json`);
+	for (let attempt = 1; ; attempt++) {
+		try {
+			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+			writeAtomicJson(file, address);
+			break;
+		} catch (error) {
+			// Cleanup that judged the old empty directory stale may remove it at any step of the mkdir and the write;
+			// writing again recreates it, and a recreated directory is fresh for every later cleanup.
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= PEER_ADDRESS_WRITE_ATTEMPTS) throw error;
+		}
+	}
+	for (const older of peerAddressFiles(dir)) {
+		if (older !== file) fs.rmSync(older, { force: true });
+	}
+}
+
+/**
+ * The latest address the session `sessionId` recorded, or undefined when there is none, it names another session or it
+ * expired; an address that cannot be read is logged, so that a question that opens nothing says why.
+ */
+export function readPeerSessionAddress(sessionId: string, nowMs = Date.now()): PeerSessionAddress | undefined {
+	try {
+		return readLatestPeerSessionAddress(sessionId, nowMs);
+	} catch (error) {
+		console.error(`[pi-subagents] Could not read the PI WEB address of session ${sessionId}:`, error);
+		return undefined;
+	}
+}
+
+function readLatestPeerSessionAddress(sessionId: string, nowMs: number): PeerSessionAddress | undefined {
+	let latest: { file: string; mtimeMs: number } | undefined;
+	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
+		try {
+			const { mtimeMs } = fs.statSync(file);
+			if (!latest || mtimeMs > latest.mtimeMs) latest = { file, mtimeMs };
+		} catch (error) {
+			// Its session or cleanup removes it meanwhile.
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	// An address its session has not renewed for that long is not used, whether or not cleanup removed it yet.
+	if (!latest || nowMs - latest.mtimeMs > PEER_FILE_RETENTION_MS) return undefined;
+	let parsed: Partial<PeerSessionAddress> | null;
+	try {
+		parsed = JSON.parse(fs.readFileSync(latest.file, "utf-8")) as Partial<PeerSessionAddress> | null;
+	} catch (error) {
+		// A file removed meanwhile or not JSON is no address; one that cannot be read is a failure.
+		if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return undefined;
+		throw error;
+	}
+	// The directory name holds a sanitized id, so the file must name exactly the session asked for.
+	if (!parsed || parsed.sessionId !== sessionId) return undefined;
+	if (typeof parsed.cwd !== "string" || !parsed.cwd) return undefined;
+	if (typeof parsed.sessionFile !== "string" || !parsed.sessionFile) return undefined;
+	if (typeof parsed.dataDir !== "string" || !parsed.dataDir) return undefined;
+	return { sessionId, cwd: parsed.cwd, sessionFile: parsed.sessionFile, dataDir: parsed.dataDir };
+}
+
+/**
+ * Drop the addresses of a session that now runs outside PI WEB, so that questions stop finding them; throws when it
+ * cannot check one, so that the start logs it.
+ */
+export function removePeerSessionAddress(sessionId: string): void {
+	if (!sessionId) return;
+	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
+		let recorded: unknown;
+		try {
+			recorded = (JSON.parse(fs.readFileSync(file, "utf-8")) as { sessionId?: unknown } | null)?.sessionId;
+		} catch (error) {
+			// A file that is gone or is not JSON names no session; one that cannot be read may still name this one.
+			if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) continue;
+			throw error;
+		}
+		if (recorded === sessionId) fs.rmSync(file, { force: true });
+	}
 }
 
 /** What a request of a peer's code carries besides its text; an older receiver takes it as a progress update. */
@@ -729,6 +849,31 @@ function removeExpiredPeerFiles(channelDir: string, nowMs: number): void {
 			} catch {
 				// Another runtime may take or remove the file meanwhile.
 			}
+		}
+	}
+}
+
+/** Addresses their sessions have not renewed for longer than any request lives, and the directories they leave empty. */
+export function cleanupExpiredPeerAddresses(nowMs = Date.now()): void {
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(PEER_ADDRESS_ROOT, { withFileTypes: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		const dir = path.join(PEER_ADDRESS_ROOT, entry.name);
+		try {
+			// A session that has not started for that long is not opened by a question any more.
+			for (const file of peerAddressFiles(dir)) {
+				if (nowMs - fs.statSync(file).mtimeMs > PEER_FILE_RETENTION_MS) fs.rmSync(file, { force: true });
+			}
+			// A start that finds the directory gone writes it again.
+			if (nowMs - directoryMtimeMs(dir) >= STALE_EMPTY_CHANNEL_AGE_MS) removeEmptyDirectory(dir);
+		} catch {
+			// Its session writes or drops its addresses meanwhile; a later pass looks again.
 		}
 	}
 }
@@ -1415,6 +1560,14 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			cleanupStaleEmptySupervisorChannels(nowMs);
 		} catch {
 			// Supervisor delivery must not fail because best-effort temp cleanup failed.
+		}
+		// One pass per process: the runtimes of a daemon share the addresses.
+		if (nowMs - lastPeerAddressCleanupAt < PEER_ADDRESS_CLEANUP_INTERVAL_MS) return;
+		lastPeerAddressCleanupAt = nowMs;
+		try {
+			cleanupExpiredPeerAddresses(nowMs);
+		} catch {
+			// As above.
 		}
 	};
 

@@ -5,7 +5,7 @@ import * as http from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { after, describe, it } from "node:test";
+import { after, describe, it, mock } from "node:test";
 import { isWebChildSession, parseWebChildModel } from "../../src/web/companion.ts";
 import {
 	PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY,
@@ -23,7 +23,7 @@ import {
 	readProcessStartTime,
 	resetPiWebDaemonDetection,
 } from "../../src/web/daemon.ts";
-import { webLaunchRefusal } from "../../src/web/host-integration.ts";
+import { openWebSession, webLaunchRefusal } from "../../src/web/host-integration.ts";
 import {
 	allocateWebChildSessionFile,
 	createWebChildPolicy,
@@ -446,6 +446,34 @@ describe("PI WEB daemon detection", () => {
 	it("refuses a TCP port an extension cannot address", () => {
 		assert.throws(() => piWebEndpoint({ PI_WEB_SESSIOND_PORT: "0" }), /not addressable/);
 		assert.deepEqual(piWebEndpoint({ PI_WEB_SESSIOND_PORT: "8505" }).endpoint, { kind: "tcp", host: "127.0.0.1", port: 8505 });
+	});
+
+	it("logs that it cannot open a session when the daemon environment is broken", () => {
+		const dir = tempDir();
+		const previous = { session: process.env.PI_WEB_SESSION, dataDir: process.env.PI_WEB_DATA_DIR, socket: process.env.PI_WEB_SESSIOND_SOCKET, port: process.env.PI_WEB_SESSIOND_PORT };
+		process.env.PI_WEB_SESSION = "1";
+		process.env.PI_WEB_DATA_DIR = dir;
+		process.env.PI_WEB_SESSIOND_SOCKET = path.join(dir, "d.sock");
+		delete process.env.PI_WEB_SESSIOND_PORT;
+		// The owner marker names this process but another endpoint, so detecting the daemon fails.
+		fs.writeFileSync(path.join(dir, "sessiond-owner.json"), JSON.stringify({ pid: process.pid, processStartTime: readProcessStartTime(process.pid), endpoint: path.join(dir, "other.sock") }));
+		resetPiWebDaemonDetection();
+		const logged = mock.method(console, "error", () => {});
+		try {
+			const sessionFile = path.join(dir, "peer.jsonl");
+			fs.writeFileSync(sessionFile, "");
+			assert.equal(openWebSession({ sessionId: "peer", cwd: "/work", sessionFile, dataDir: dir }, "for a peer question"), false);
+			assert.equal(logged.mock.callCount(), 1);
+			assert.match(String(logged.mock.calls[0]!.arguments[0]), /could not open session peer for a peer question/);
+			assert.match(String(logged.mock.calls[0]!.arguments[1]), /does not match this process environment/);
+		} finally {
+			logged.mock.restore();
+			for (const [key, value] of Object.entries({ PI_WEB_SESSION: previous.session, PI_WEB_DATA_DIR: previous.dataDir, PI_WEB_SESSIOND_SOCKET: previous.socket, PI_WEB_SESSIOND_PORT: previous.port })) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			resetPiWebDaemonDetection();
+		}
 	});
 
 	it("accepts a daemon by the capability it announces and by the Pi version the adapter implements", async () => {

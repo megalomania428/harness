@@ -47,7 +47,7 @@ import { registerSlashCommands } from "../slash/slash-commands.ts";
 import { registerPromptTemplateDelegationBridge } from "../slash/prompt-template-bridge.ts";
 import { registerMainWatchdog } from "../watchdog/register-main.ts";
 import { registerSlashSubagentBridge } from "../slash/slash-bridge.ts";
-import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
+import { createNativeSupervisorChannel, readPeerSessionAddress, removePeerSessionAddress, writePeerSessionAddress } from "../intercom/native-supervisor-channel.ts";
 import {
 	renderPeerNote,
 	renderSupervisorReply,
@@ -73,7 +73,7 @@ import { formatSteeringNotice, handleSubagentSteeringNotice, SUBAGENT_STEERING_M
 import { SUBAGENT_CHILD_ENV, SUBAGENT_PARENT_SESSION_ENV } from "../runs/shared/child-runtime-config.ts";
 import { disposeChildSessions } from "../runs/shared/child-session.ts";
 import { registerWebChildCompanion } from "../web/companion.ts";
-import { disposeWebChildSessions, isCallerOwnedWebRun, restoreCallerOwnedWebCompletions } from "../web/host-integration.ts";
+import { disposeWebChildSessions, isCallerOwnedWebRun, openWebSession, restoreCallerOwnedWebCompletions, webSessionAddress } from "../web/host-integration.ts";
 import { registerWebSlashCommands } from "../web/slash.ts";
 import { resolveCurrentSubagentCapabilityCeiling } from "../runs/shared/capability-ceiling.ts";
 import { formatDuration, shortenPath } from "../shared/formatters.ts";
@@ -774,7 +774,15 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
 		state,
 		supervisorReply: (input) => supervisorChannel.reply(input),
-		peerAsk: (input) => supervisorChannel.askPeer(input),
+		peerAsk: (input) => {
+			const requestId = supervisorChannel.askPeer(input);
+			// A question opens a closed peer of this PI WEB daemon, so that its model answers; messages and notes wait.
+			if ("ask" in input) {
+				const address = readPeerSessionAddress(input.to);
+				if (address) openWebSession(address, "for a peer question");
+			}
+			return requestId;
+		},
 		peerPending: (senderId) => supervisorChannel.peerPending(senderId),
 		peerCancel: (senderId, requestId) => supervisorChannel.cancelPeer(senderId, requestId),
 	});
@@ -1207,6 +1215,14 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		});
 		rpcBridge.emitReady(ctx);
 		restoreCallerOwnedWebCompletions(state, ctx, pi);
+		const webAddress = webSessionAddress(ctx);
+		try {
+			// A session started outside PI WEB drops the address an earlier PI WEB run left, so questions stop finding it.
+			if (webAddress) writePeerSessionAddress(webAddress);
+			else removePeerSessionAddress(ctx.sessionManager.getSessionId());
+		} catch (error) {
+			console.error("Failed to update the PI WEB address of this session for its peers:", error);
+		}
 		supervisorChannel.start();
 		supervisorChannel.activateTransport();
 	});

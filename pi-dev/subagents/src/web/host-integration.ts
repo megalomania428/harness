@@ -7,7 +7,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isWebChildSession } from "./companion.ts";
-import { detectPiWebDaemon, type PiWebDaemon } from "./daemon.ts";
+import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { createWebChildSessionFactory, type WebChildRecord, type WebChildSessionFactory } from "./child-session-factory.ts";
 import { allocateWebChildSessionFile, hasWebChildLedger, listWebChildLedgers, parseWebChildSessionFile, readWebChildLedger, readWebSessionHeader, recordWebChildTombstone, type WebChildLedger } from "./policy.ts";
 import { releaseWebChildChannel, webChildChannel } from "./registry.ts";
@@ -117,6 +117,54 @@ export async function openWebPeerSessionFor(ctx: Pick<ExtensionContext, "session
 		message,
 		opener: { sessionId, sessionFile, persist: () => { persistParentSession(ctx.sessionManager, sessionFile); } },
 	});
+}
+
+/** Where a top-level PI WEB session runs: enough for the daemon to open it again once it is closed. */
+export interface WebSessionAddress {
+	sessionId: string;
+	cwd: string;
+	sessionFile: string;
+	/** The data directory of the daemon hosting it. */
+	dataDir: string;
+}
+
+/** The address of the top-level PI WEB session in `ctx`; undefined outside PI WEB, in a hosted child and without a session file. */
+export function webSessionAddress(ctx: Pick<ExtensionContext, "cwd" | "sessionManager">): WebSessionAddress | undefined {
+	if (isWebChildSession(ctx)) return undefined;
+	let daemon: PiWebDaemon | undefined;
+	try {
+		daemon = piWebDaemonForLaunch();
+	} catch {
+		// A broken daemon environment is reported where a launch needs the daemon.
+		return undefined;
+	}
+	const sessionId = ctx.sessionManager.getSessionId();
+	const sessionFile = ctx.sessionManager.getSessionFile();
+	if (!daemon || !sessionId || !sessionFile) return undefined;
+	return { sessionId, cwd: ctx.cwd, sessionFile, dataDir: daemon.dataDir };
+}
+
+/**
+ * Opens the closed session at `address` through the daemon's status route, as a child opens its closed parent.
+ * Asks only for a session of this daemon with its file in place; false if not asked, failures are only logged.
+ */
+export function openWebSession(address: WebSessionAddress, purpose: string): boolean {
+	const failure = `[pi-subagents] PI WEB could not open session ${address.sessionId} ${purpose}`;
+	let daemon: PiWebDaemon | undefined;
+	try {
+		daemon = piWebDaemonForLaunch();
+	} catch (error) {
+		console.error(`${failure}:`, error);
+		return false;
+	}
+	if (!daemon || path.resolve(daemon.dataDir) !== path.resolve(address.dataDir) || !fs.existsSync(address.sessionFile)) return false;
+	const route = `/sessions/${encodeURIComponent(address.sessionId)}/status?cwd=${encodeURIComponent(address.cwd)}`;
+	void daemon.request("GET", route).then((response) => {
+		if (response.status !== 200) console.error(`${failure}: ${piWebErrorText(response)}`);
+	}, (error: unknown) => {
+		console.error(`${failure}:`, error);
+	});
+	return true;
 }
 
 /** The adapter factory of the parent session in `ctx`, or undefined outside PI WEB. */
