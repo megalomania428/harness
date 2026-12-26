@@ -1,0 +1,54 @@
+{
+  "name": "@raven428/mega-slam",
+  "version": "0.1.0",
+  "description": "Run regulation of the mega-slam refinement pipeline for Pi",
+  "keywords": [
+    "pi-package"
+  ],
+  "type": "module",
+  "exports": "./src/index.ts",
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/megalomania428/harness.git",
+    "directory": "pi-dev/mega-slam"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"test/*.test.ts\"",
+    "test:integration": "node --test \"test/integration/*.test.ts\"",
+    "lint": "ts-standard"
+  },
+  "dependencies": {
+    "diff": "9.0.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "0.85.1",
+    "@earendil-works/pi-coding-agent": "0.85.1",
+    "@types/node": "24.10.0",
+    "ts-standard": "12.0.2",
+    "typescript": "5.9.3"
+  }
+}

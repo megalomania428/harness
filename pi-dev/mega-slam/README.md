@@ -1,0 +1,230 @@
+# mega-slam
+
+<!-- cspell:ignore wtr4sdd FFFD comsplit subagents -->
+
+`@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill and the role templates of the skill variants `03`–`06`, and the Pi extension that leads a run through its setup; the later stages come with their tasks.
+
+## Library
+
+`src/index.ts` exports the functions; each one takes the arguments of its script and refuses at least what the script refuses. Where a result differs from the script, the function below says how. Every failure of an asynchronous function of `src/index.ts` is a `ToolkitError`.
+
+Files the functions write appear only complete: the content goes to a hidden `.mega-slam-<uuid>.tmp` next to the output, which is hard-linked in place and removed, so the output directory needs a file system with hard links. A process killed in the middle can leave that file behind, and `commitRunDir` then commits it with the run directory.
+
+- `createRunDir` – the next free run directory of the day `<owner>/<repo>/[<topic>/]<YYYYMMDD>-<NN>-<slug>` in the specs repository (`run-dir.sh`).
+  - Without `specsRepo` the repository is `SPECS_REPO` or `/workspace/vscode/raven/man4llm`, where the script takes it as an argument.
+  - The number is chosen and the directory created under the `flock` of the parent directory, so parallel calls get different numbers; past 99 runs a day the call fails, where the script makes `-100-`.
+- `createWorktree` – the branch `<branch>-<task>` and the worktree `<root>/<repo>-<branch without - and />-<task>` from HEAD of the main work tree, with suffixes `-2`, `-3` while a name is taken (`worktree.sh`).
+  - The root is `WT_ROOT` or `/workspace/jobs/wtr4sdd`. Names are taken under the same `flock` of the root as the script takes.
+- `snapshotTree` – the tree hash of the work tree state without touching its index, HEAD or refs, and without the configuration of the user and the system (`snapshot.sh`).
+  - `snapshot.sh` honours that configuration and inherited `GIT_*` variables such as `GIT_DIR`, which every git call of `snapshotTree` drops, so any of them can make the hashes differ.
+  - Without that configuration there is no `safe.directory`, so a work tree of another owner is refused, and no filters such as Git LFS run, so their files enter the tree as they are.
+- `writeReviewBundle` – `git diff --stat` and `git diff -U10` between two trees, computed in a temporary bare repository without any configuration (`review-bundle.sh`).
+- `manifest`, `baseHashes`, `writeReplaceDiff`, `writeChanges` – manifests, base hashes and diffs of spec attachments (`spec-files.sh`).
+  - The diffs come from the `diff` package, not from GNU `diff`: three lines of context, only the `---` and `+++` headers and `/dev/null` for a missing side.
+  - Files with a NUL byte or invalid UTF-8 show as `Binary files … differ`.
+  - Paths in the headers are `a/<path>` and `b/<path>`, relative to the work tree or to the run directory; `changes` of the script prints the absolute paths it compared with their times instead.
+- `findPrecedents` and `formatPrecedents` – past runs newest first with lines matching keywords regardless of case, and their text as `precedents.sh` prints it.
+  - Files are read as UTF-8, so invalid bytes print as U+FFFD, where the script prints them as they are; case is folded by JavaScript `toLowerCase`, not by `grep -i`, so a few letters can match differently.
+- `commitRunDir` and `commitProject` – a commit of only the run directory to the specs repository and the final project commit, unsigned, by the author of the git configuration (`commit-specs.sh`, `commit-project.sh`).
+  - `commitRunDir` also refuses `.` and `..` components in the run directory path, which the script lets through.
+  - `commitProject` takes paths literally, where the script lets git read `*`, `?` and `[` in them as patterns.
+
+Errors are `ToolkitError` subclasses with the distinction of the exit codes of the scripts: `InvalidArgumentError` for code 2, `DirtyWorkTreeError` for code 3 and `StepFailedError` for any other failure.
+
+## Role templates
+
+`src/templates/` holds the assignments of the roles in Russian, the language of the skill they come from, and `src/templates.ts` assembles them.
+
+- An assignment is `<stage>/<role>-<task>.md`. Each stage directory belongs to the task of its stage – `setup` to 30, `inspection` to 40, `spec-review` to 50, `execution` to 60, `watch` to 70 – and `common/` to the run core of task 30.
+- `{{name}}` is a field filled from the run data. A line holding only `{{> common/<name>}}`, spaces and line endings aside, inserts a common part; `{{> variant/<name>}}` and `{{> common/variant/<name>}}` insert the part of the architect type from `variants/<variant>/` of the stage or of `common/`, named `<role>-<slot>.md` in a stage, and a variant without its own part takes the part of its parent in `VARIANTS`. Inserted files lose their title line, and every file loses its full-line HTML comments.
+- `buildAssignment` refuses missing, blank and unused data and fills `answer_schema`, where the template has it, with the JSON Schema of the answer from `<stage>/answers.ts`; `root` builds from another tree of templates. The common part `common/answer.md` asks the agent for the answer as the last `json` block of its reply; task 30 may replace that part, with or without the field. `assignmentFields` lists the data an assignment needs, `listAssignments` all assignments with their roles and answer schemas.
+- `templates/trace.json` traces every rule of `SKILL.md` and `references/*.md` of the skill variants `03`–`06` at a commit of `update-graves`. It records the number of source files and lines and a SHA256 digest of the rule segments, the line ranges of every source file, and for every rule its text, its SHA256 and where it goes: templates, a task 30–90 whose code takes it over, or the reason it is dropped. The segments follow the sources at that commit; the tests check the ranges, totals and digest, and that every template target is part of some assignment.
+
+## Run regulation
+
+`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p010` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session, the idle watch reads the activity of a run from its status, and the coordinator comes from `peer.open`.
+
+A stage is a `Stage` of `src/core/stage.ts`, registered in `src/stages/registry.ts`; `AGENTS.md` of the repository root gives the layout of the stage tasks.
+
+A stage reaches its agents only through `StageContext`: requests, `retire`, the status of an agent and a steer of its turn. A request with `revive` continues a stopped agent in its own session, one with `fresh` starts a new session.
+
+### Start and setup
+
+- `/mega-slam <task or plan path>` creates the run directory with `task.md`, `ledger.md` and `state.json`; for a plan file `task.md` keeps a copy of the plan with its SHA256.
+- The short name and the topic come from the path `<topic>/_plans/<date>-<n>-<name>.md` of a plan, otherwise from a form.
+- The model of the session becomes the model of the moderator and the default architect.
+- Then the session switches to `mega-slam/none`: a stray turn reaches no real provider and is logged, and a model picked by hand is switched back.
+- Pi saves a session only once it has an answer of a model, so the binding adds an empty aborted answer of `mega-slam/none`. It reaches no provider; a reopened session keeps the run and goes back to `mega-slam/none`.
+- The moderator proposes the architect type, the models of the roles, the idle threshold and the worktree syllables. The code checks them, the human confirms or edits them by a form, and `createWorktree` makes the worktree.
+
+### Agents and questions
+
+- Every agent is one persistent session per role and model, `mega-slam-<role>` in `pi-subagents`; a later request continues it by `resume`, never two at a time.
+- An answer is the last `json` block of the reply, checked against the schema of its assignment; an answer out of schema or a failed turn goes back to the same session a few times, then the run pauses.
+- A request about something else starts with `compact_context` when the profile has that tool.
+- Agents do not get `ask_user`: questions come as a `json` block in its form, go to `questions-<NN>.md` and to a form of the regulation session, and the answers go to `decisions.md` and back to the agent.
+- The form is the tabbed one in the TUI and select and input dialogs in pi-web and the RPC mode; without UI the questions and notices go to stderr and wait. A request of `contact_supervisor` gets its answer through the RPC `reply`.
+- A session with UI and without `ask_user` gets the tool of the package with the same question form.
+
+### Commands and restarts
+
+- `/mega-slam pause` interrupts the working agents, `/mega-slam continue` resumes them; Stop in pi-web pauses the run too. Answers and forms given during a pause wait for continue, and commands work while a form is open.
+- `/mega-slam note` steers a working agent or waits for its next request.
+- `/mega-slam amend` adds a new answer to `decisions.md` or a new task edition to `task.md` and asks the architect of the stage for an action; before a stage with an architect it waits.
+- Notes and amendments are refused after the commit of the run. `/mega-slam answer` shows a form the human put off, `/mega-slam status` prints the state of the run.
+- `state.json` is rewritten atomically after every change. A reopened session waits for a working agent, asks an idle one to repeat its last answer and pauses when it cannot tell whether a launch happened.
+- The terminal controls an agent by its latest run, pi-web by its child session. A turn stopped while the regulation was closed pauses the run; a terminal resume of unknown outcome goes to the human.
+
+### Inspection
+
+- `src/stages/inspection/` leads the architect of stage 1 by `architect-start` and `architect-next` turns until a spec; the exit carries the path and SHA256 of `spec-v01.md` and the count of rounds without questions.
+- The architect writes a question round to `ask-<NN>.md`; the stage checks it and asks by the form of the regulation, which writes `questions-<NN>.md` and the answers to `decisions.md`.
+- Questions asked with a research action go in parallel with it. A new turn starts once the action is done or, while the architect waits for answers, once they come; events meanwhile go with that turn.
+- A spec or new questions given while events wait do not hold them: the spec is sent back with them, the questions go with a turn at once.
+- A spec does not end the stage while a question round is open: the stage waits for the answers and sends the architect back with them.
+- The stage checks the spec file against its SHA256; after three refused answers returned in a row the next one goes to the human by a form.
+- Three research rounds without questions in a row mark the human away; questions, answers, amendments and forms of the stage reset the count.
+- `inspect`, `precedents` and `consult` go to the handlers of `RESEARCH` in `src/stages/inspection/research.ts`; without one a form offers a retry after an update or to tell the architect to go on without it.
+- `src/stages/inspection/scouts.ts` handles `inspect` and `precedents`; `RESEARCH` imports it.
+  - `inspect` with `all` sends the inquiry to every scout of the setup at once, with `main` to the first one.
+  - Each scout is one persistent session and writes `facts-<NN>-<model>.md`: the model part of the id, with the level only when two scouts of the round share it.
+  - `new_topic: true` of the architect compacts the scout sessions before the request.
+- `precedents` searches the specs repository by the keywords itself, writes the candidates to `precedents-<NN>.md` and hands them to every scout.
+  - Without candidates or after a failed search no scout starts, and the architect gets the reason.
+- A scout that answers `DONE` without its report gets the request back up to three times in a row and then counts as failed.
+  - Failed and `BLOCKED` scouts are named to the architect; their reports on disk count as reports whenever the round ends.
+- A round where every scout failed waits for the human, even with reports on disk.
+  - After a technical last failure the run pauses, and `/mega-slam continue` sends that scout its request again.
+  - After a last answer without its report a form offers to repeat the round, to go on without the missing reports or to put it off; going on hands over the reports on disk.
+- The stage takes `inquiry_path` only as the filled `inquiry-<NN>.md` of the turn.
+- The first answer of the architect after the reports must leave the summary `facts-<NN>.md` naming every report by its file name.
+  - A refused answer keeps the summary to check; refused inquiries and summaries count with the other returns.
+
+### Spec review
+
+- The stage `spec-review` takes the result of inspection and starts only while the SHA256 of the spec file is the one of the result; otherwise the run waits for `/mega-slam continue`.
+- On entry the stage writes `spec-v<NN>-replace.diff` from the work tree when `spec-v<NN>-files/` replaces files and the diff does not exist, so the reviewers see the diff that execution compares with. A diff already there must equal the one of the work tree, as on entry to execution; otherwise, and with a directory `spec-v<NN>-replace/` of the labelled layout, the entry stops.
+- Round 1 goes to every reviewer of the setup with `reviewer-review.md`: the spec set in the flat layout, the plan `plan-reviewer-2-<NN>-<model>.md` and the remarks file `review-2-<NN>-<model>.md`.
+  - The model part of the id names the files; reviewers that share it get the level and then a number.
+- The closed list of files: `task.md`, every summary `facts-<NN>.md`, `decisions.md`, `autonomous-decisions.md`, `criteria.md` and `deferred.md` if present, the plan of the run and the files that `task.md` and `decisions.md` name by an absolute path in backticks outside the run directory, spaces included and `:line` dropped unless the file has that name; a path that cannot be checked, such as one under a closed directory, is left out.
+- An answer goes back to the same reviewer session, with its problems in front of the assignment, when:
+  - its path is not the given remarks file, or its verdict is not the first line of the file;
+  - the plan is missing or empty, unless the file says `BLOCKED`;
+  - the remarks file is missing, empty or fails the parser of the base of remarks.
+- The reviewer fixes the same files. After three returns in a row the next refused answer goes to the human by a form, which sends it back once more with a comment or puts it off.
+- An accepted file goes to the base of remarks in the stage data, its notes to the ledger.
+- `BLOCKED` goes to the human by a form: repeat with the same reviewer, with the old plan and remarks file renamed with `-blocked` and the comment in front of the assignment; exclude the reviewer from the round, offered only while two other reviewers remain; or put it off.
+- When the core gives up on a reviewer, the round goes on without it while two others remain; otherwise the run pauses, and `/mega-slam continue` sends it the assignment again.
+  - A launch the human declined and an error of pi-subagents are no failure of the reviewer: the run pauses without dropping it, and `/mega-slam continue` sends the same request again.
+- When no reviewer works or waits for a form, the stage writes the remarks that are not closed, with their earlier decisions and marks, to `remarks-2-<NN>.md` and sends the architect `architect-remarks.md`.
+- The architect must decide the `open` and `accepted` remarks; others take a decision only as a review, closed ones and unknown ids none, one decision per remark, `done` only on an `accepted` one.
+  - The architect must also decide the `disputed` remarks after a consultation or a repeat of a confirmed rejection.
+  - With `inspect`, `precedents`, `run` or `ask` the decisions may be partial; `spec` and `none` need all of them.
+  - `none` is refused while the answer accepts or marks done or an `accepted` remark is left; `spec` must be the next `spec-v<NN>.md` with its SHA256, and the reviewed version must keep its SHA256.
+- An `accept` of a remark of a `criteria.md` line that two earlier turns already accepted goes back unless its `reason` names the common cause, by `src/stages/spec-review/limits.ts`.
+  - The whole `reason` is `Общая причина: <cause>`; a local fix adds `; локальная правка: <justification>`, nothing else.
+- An answer that fails these checks or the files they name applies nothing and goes back to the same session with its problems; after three returns in a row a form sends it back with a comment or puts it off.
+- A passed answer goes to the base of remarks and `criteria.md`; an answer `spec` or `none` waits while questions are open or events came during the turn.
+- A new version gets `spec-v<NN>-replace.diff` by the code of the entry and `spec-v<NN>-changes.diff`; then the stage waits for the next step of the cycle.
+- `src/stages/spec-review/cycle.ts` takes the next step from the base of remarks after a final answer of the architect and after each full round or recheck, in this order:
+  - a `DISPUTED` mark of any reviewer or a decision marked `disputable` puts the stage on the step `consult`, which waits for the consultation of task 100; the ledger names each dispute;
+    - the consultation of task 100 is `src/stages/spec-review/consult.ts`, one dispute at a time, before anything else;
+  - remarks to decide go to the architect as above; with none of them the architect gets no turn and no remarks file is written;
+  - a fixed `CRIT` or a rewritten mechanism takes a full round of every reviewer of the setup with `reviewer-repeat.md`, marking the remarks not closed before the previous full round;
+  - otherwise each author rechecks its fixed `WARN` and its lowered or rejected `CRIT` with `reviewer-recheck.md` in `recheck-2-<NN>-<K>-<model>.md`; these fixes and applied `INFO` go to `deferred.md`;
+  - with nothing left, more than half of at least two reviewers of the latest full round approving after the recount, the stage leaves with `{ path, sha256, db }` of the current version.
+    - The ledger names the version as approved with its SHA256.
+- A consultation goes with `reviewer-consult.md` to the reviewers that finished the latest full round and failed no recheck, without the author of a `DISPUTED` remark.
+  - Each writes one argument to `consult-2-<NN>-<model>.md`, `NN` counting the consultations of the stage.
+  - A refused file goes back three times, then the reviewer leaves the consultation, as a failed one does; a declined launch and an error of pi-subagents pause the run.
+  - The arguments reach the architect as an event, and its turn comes after the last consultation; without arguments the event says so and the architect decides alone.
+  - A `disputable` decision makes the remark `disputed`; a rejection after the consultation of a `DISPUTED` or `disputable` remark closes it as `settled`.
+  - A later `DISPUTED` of a confirmed rejection goes to the architect without a consultation, and its rejection is an `ACCEPTED_REJECTION`.
+- A version no check saw, apart from applied `INFO` fixes, takes a full round before the quorum counts.
+- Full rounds and recheck batches count toward 33 rounds of the cycle; the next one waits for a question to the human.
+  - The answer allows 33 or the given number of rounds more or leaves the cycle waiting for the next amendment, which asks again.
+- Each full round and recheck batch goes on the count of rounds without questions from stage 1; questions of the architect, answers, forms and amendments reset it, and the ledger says when the human counts as away.
+- An amendment reaches the architect of the stage: a new version replaces the reviewed one, drops its approval and takes a full round.
+  - With the quorum there and an amendment in the queue the exit waits for its answer: `none` lets it go, `stop` at any step keeps it waiting for the next amendment.
+- A recheck without a new version gets the remarks file with the decision instead of the changes. A refused recheck file goes back three times, then a form sends it back or puts it off.
+- An author that did not work in the latest full round or failed a recheck since is replaced by the first reviewer that worked in it and failed no recheck; with nobody left the run pauses.
+- The files of an architect turn are `inquiry-2-<NN>.md`, `facts-2-<NN>.md`, `ask-2-<NN>.md` and `run-2-<NN>.md`.
+  - `inspect` and `precedents` go to the scouts by the handlers of stage 1; results and answers come in front of the next assignment.
+- `run` goes to every reviewer that finished the round with `reviewer-run.md`, each writing `run-2-<NN>-<model>.md`; a refused file goes back three times, then the reviewer drops out, as a failed one does.
+  - A repeat of the request writes `run-2-<NN>.<K>-<model>.md`, so a file of an earlier run never passes for a result.
+  - A run without a single result goes to the human by a form: repeat it, go on without results or put it off.
+  - The results of a run reach the architect as reports of the scouts do: the next answer passes only with `facts-2-<NN>.md` naming each of them.
+- The checks of the questions, spec, inquiry and summary files of an architect answer live in `src/stages/architect-checks.ts` for stages 1–4.
+- The assignments, the names of the files and the check of an answer in `src/stages/spec-review/assignments.ts` take the role, the template and the stage number as parameters, for the final review.
+
+### Execution
+
+- The stage `execution` takes `{ path, sha256 }` of the approved `spec-v<NN>.md` from `spec-review`. While the SHA256 of the file differs, it does not start, and the run waits for `/mega-slam continue`.
+- On entry the base of the attachments must still be the one of the review: the diff of full replacements made from the work tree equals `spec-v<NN>-replace.diff`, or both are absent or empty.
+- That diff names a binary file without its content, so the base of a binary replacement is checked by presence only, as the ledger notes.
+- The stage expects the flat layout of the spec set and checks only a directory `spec-v<NN>-replace/` of the labelled layout of the skill, which stops it the same way.
+- The stage records the snapshot `T0` and gives the spec set to the first executor model of the setup with `executor-spec.md` of the architect type.
+- When the core gives up on a model after its retries, the stage takes a snapshot and the next model takes over without a new check of the base, but only while the SHA256 of the spec is the approved one.
+- After the last model, with a changed spec or a snapshot git cannot take, the run pauses.
+- A launch the human declined and an error of pi-subagents are no failure of the model: the run pauses without a new model, and `/mega-slam continue` asks about or repeats the same launch.
+- The snapshot before the pause goes to the ledger only: the paused stage keeps its data from before the failed launch, so after `/mega-slam continue` the bundles of the repeated launch also cover the failed attempt.
+- After the answer the stage takes a snapshot and writes `diff-<N>.patch` from `T0`, and `diff-<N>-round.patch` only when an earlier failed launch moved the tree.
+- It records the attachments that differ from their manifest taken at the start and a change of the attachments directory during the run, also one that appears without attachments at the start. The report check takes the run from there.
+- The report check of `src/stages/execution/report.ts` wants the answered `report_path` equal to the given one, the report file not empty and the logs directory.
+  - Logs are only the files `<NN>-<name>.log` directly in the logs directory; each needs a first line and the last line `rc=<code>`. `DONE` and `DONE_WITH_CONCERNS` need at least one, `NEEDS_CONTEXT` and `BLOCKED` none.
+  - A `.log` the report names in the logs directory, by an absolute path or after the directory name as a path segment, must be there:
+    - `<NN>-<name>.log` directly in it as one of these logs, any other path as a file;
+    - an absolute path elsewhere must exist;
+    - bare names, other relative paths and paths after `host:` or in a URL are not checked.
+  - An unreadable report, logs directory or log is a contradiction with its error.
+  - For `DONE` and `DONE_WITH_CONCERNS` the attachments that differ after the run are contradictions too.
+- Contradictions go back to the same executor session with their list in front of the assignment, to fix the same report and logs; every answer gets a new snapshot and bundle.
+- After three returns in a row the next refused report goes to the human by a form, which sends it back once more with a comment.
+- A full check counts only from a log `<NN>-full-check.log` whose second line `tree=<hash>` equals the snapshot after the answer and whose last line is `rc=0`; the run data keep its path for the commit.
+- A report that passes waits for the check by the architect, whatever the status.
+
+### Idle watch
+
+- `src/watch/` asks every 30 s, all at once, for the activity of each agent that owes a turn: its request is out, and no question, pause, stop or interrupt holds it. An agent with an open episode is asked too, to close it.
+- A status slower than 10 s fails for the tick; a tick still running skips the next one.
+- A running run with no open tool and no activity for `idle_minutes` of the setup, 5 before the setup is saved, opens an idle episode. A closed pi-web session counts as idle, a compacting one does not.
+- The episode starts at the last activity, or at the launch before the first one, but not before the end of the last pause the watch saw, and stays in `state.json` across restarts.
+- Activity, an open tool, the end of the turn or a pause closes it, a pause at its start. Both ends go to `ledger.md` with the tool status shows, before `state.json`: a crash may repeat a line, never lose it.
+- A watcher interrupts an agent through the controller, which saves the intent first: the interrupted turn is no Stop of the human and, unless a watcher takes the agent over, goes on as after a pause.
+- An intent of a watcher saved before a restart interrupts the still running turn again; an agent a watcher took over stays with it across a restart, and a lost completion of the interrupt is found by the status poll.
+
+### Moderator escalation
+
+- `src/watch/escalation.ts` asks the moderator once per open idle episode outside a pause, with a summary of the role, the assignment, the state and the last turns.
+- The turns come from the turns view of status, so the extension needs `statusTurns` of pi-subagents.
+- A turn shows its tools with durations and outcomes and the growth of its context, the input tokens with the cached ones; the times of a parallel batch are marked approximate.
+- The request waits in the queue while the moderator answers another one; its answer goes to the watch, not to a stage, and a request the core gives up on pauses the run.
+- `wait` asks again with a fresh summary once the episode outlasts the threshold after the answer; `details` gives 15, then 50 turns, and after 50 counts as `wait`.
+- `prompt` interrupts the agent and resumes it in its own session with the prompt and a reminder to finish its assignment, also when a pause or a restart came between; the reason and the prompt go to `ledger.md`.
+- A stopped agent, a run stopped by `stop` and an agent that moved on before the answer are neither interrupted nor resumed; the refusal goes to `ledger.md`.
+- A turn a stop ended instead of the interrupt gets no prompt: the run pauses as after a Stop of the human.
+- A request still queued for an episode that has closed leaves the queue.
+- Without a status reply no action is taken on the answer and the episode asks again after the threshold. A turn a pause interrupted needs no status: `prompt` waits for continue, other answers end the escalation.
+- An agent that moved on while the watch still sees its episode, say after a failed poll, is asked about again only after the threshold.
+- An idle moderator pauses the run: no one else could take its question. A stopped moderator gets no escalations, which the ledger tells once per episode, also when it stopped after its answer.
+- The ledger tells whether the text of the watch went out, waits for a free session or failed to launch; a deferred text tells it again when it goes out.
+
+### Coordinator
+
+- In pi-web the session that opened the regulation session by `peer.open` of pi-subagents is the coordinator of the run: the start reads it by the RPC `peerOpener` and keeps it as `coordinator` of `state.json`.
+- The terminal, a session opened by hand and a failed read give a run without a coordinator; the ledger tells which at the start. pi-web is told by its `ask_user`: pi-web without it counts as the terminal.
+- `/mega-slam coordinator` prints the session id and the session file of the coordinator.
+- Once the run is done and settled – no effect queued, no pause, no agent stopping or dropping its request – `peerMessage` queues the outcome for the coordinator, which takes it while its session is open: the path of `ledger.md` and its lines from the entry of the last stage, cut to their tail when long, with `data` `{ type: "mega-slam.outcome", version: 1, runRel, runDir }`.
+- The ledger tells the request id of the queued outcome or why it failed. A reopened done run sends the outcome it has not sent; a crash or a close of the session right after the send may send it twice.
+
+## Build, tests and linters
+
+The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi. `scripts/check.sh` runs every check in the image `ghcr.io/megalomania428/node-builder:latest`, see `AGENTS.md` in the repository root.
+
+- `npm run typecheck` – `tsc -p tsconfig.json`;
+- `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
+- `scripts/integration.sh` – `node --test` of `test/integration/` on the Pi and `pi-subagents` of their releases with the provider stub; `npm run test:integration` alone lacks their paths;
+- `npm run lint` – `ts-standard`;
+- `npm pack` – the tarball, named by `scripts/check.sh` as the release or draft asset, see the root `README.md`.
+
+The library runs `git` and `flock`; the diffs of attachments come from the `diff` package.

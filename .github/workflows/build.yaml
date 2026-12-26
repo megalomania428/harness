@@ -1,0 +1,80 @@
+# kics-scan disable=555ab8f9-2001-455e-a077-f2d0f41e2fb9
+# cspell:ignore dependabot ncipollo
+---
+name: build
+on:
+  pull_request:
+  push:
+    tags:
+      - "mega-slam-v*"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+permissions: {}
+jobs:
+  check:
+    name: check
+    # Pull requests from forks and dependabot neither build nor publish the draft.
+    if: github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+    timeout-minutes: 33
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: match the tag to the package version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(jq -r .version pi-dev/mega-slam/package.json)"
+          if [[ "${TAG}" != "mega-slam-v${version}" ]]; then
+            echo "::error::tag ${TAG} is not mega-slam-v${version} of package.json"
+            exit 1
+          fi
+      - name: check
+        run: pi-dev/mega-slam/scripts/check.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mega-slam
+          path: pi-dev/mega-slam/out/mega-slam-*.tgz
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    name: publish
+    needs: check
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: mega-slam
+          path: ${{ runner.temp }}/mega-slam-out
+      # A pull request adds its tarball to the draft v999 named after its branch, a pushed
+      # tag again replaces the asset of its release.
+      - name: publish
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ github.ref_type == 'tag' && github.ref_name || 'v999' }}
+          name: >-
+            mega-slam ${{ github.ref_type == 'tag' && github.ref_name ||
+            format('branch [{0}] binaries', github.head_ref) }}
+          body: >-
+            ${{ github.ref_type != 'tag' &&
+            format('branch [{0}] build from recent commit', github.head_ref) || '' }}
+          draft: ${{ github.ref_type != 'tag' }}
+          allowUpdates: true
+          updateOnlyUnreleased: ${{ github.ref_type != 'tag' }}
+          omitBodyDuringUpdate: ${{ github.ref_type == 'tag' }}
+          generateReleaseNotes: ${{ github.ref_type == 'tag' }}
+          replacesArtifacts: true
+          artifacts: ${{ runner.temp }}/mega-slam-out/*.tgz
+          artifactErrorsFailBuild: true
