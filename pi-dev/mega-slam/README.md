@@ -217,6 +217,21 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - Once the run is done and settled – no effect queued, no pause, no agent stopping or dropping its request – `peerMessage` queues the outcome for the coordinator, which takes it while its session is open: the path of `ledger.md` and its lines from the entry of the last stage, cut to their tail when long, with `data` `{ type: "mega-slam.outcome", version: 1, runRel, runDir }`.
 - The ledger tells the request id of the queued outcome or why it failed. A reopened done run sends the outcome it has not sent; a crash or a close of the session right after the send may send it twice.
 
+## Stand
+
+The stand runs whole regulation runs on Pi, `pi-subagents` and pi-web of the releases `scripts/releases.sh` names, with the provider stub `stand/lib/provider.ts`. Every scenario `stand/<area>/<name>.<driver>.test.ts` runs in its own container of the image `node-builder` with tmux, `MS_STAND_JOBS` of them at once, 4 by default. It runs only on `coder@coding` and in CI.
+
+- The whole stand: `scripts/stand.sh`.
+- A group: `scripts/stand.sh core`, or several directories and files at once.
+- One scenario: `scripts/stand.sh core/05-questions.web.test.ts`.
+- A batch of the CI matrix: `scripts/stand.sh --batch 2/3`; `--record` writes the durations of the passed scenarios into `stand/durations.json`.
+
+`MS_IMAGE`, `MS_CACHE_DIR`, `MS_PI_URL` and `MS_SUBAGENTS_URL` work as for `scripts/integration.sh`, `MS_WEB_URL` replaces pi-web. `MS_STAND_TIMEOUT` limits one scenario, 900 s by default. `MS_STAND_DIR` names a new directory that keeps the prefix and the logs; otherwise a temporary one is removed at the end.
+
+The directory of the stand, `MS_STAND_DIR` or the temporary one, takes at most 67 characters of letters, digits and `._/+-`: the socket of pi-web lies up to 40 bytes deeper within the 107 of a Unix socket path. A run of more than 100 scenarios takes one character less for each digit of its last index past two and stops with code 2 after the prepare step otherwise. `MS_STAND_JOBS` takes a positive integer. Otherwise the stand stops with code 2.
+
+The areas: `core/` – the core on the fixture stage `stand/fixtures/stage.ts`; `watch/` – the watchers on it; `inspection/`, `spec-review/`, `execution/` – the stages; `coordinator/` – the coordinator with the fixture of the missing end of execution `stand/fixtures/execution.ts`. A scenario file holds its body or calls a body several scenarios share in `helpers.ts` of its area, the file of its other driver imports it, and `helpers.ts` holds the other shared parts.
+
 ## Build, tests and linters
 
 The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi. `scripts/check.sh` runs every check in the image `ghcr.io/megalomania428/node-builder:latest`, see `AGENTS.md` in the repository root.
@@ -224,6 +239,7 @@ The package ships its TypeScript sources: Pi loads them as they are, so there is
 - `npm run typecheck` – `tsc -p tsconfig.json`;
 - `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
 - `scripts/integration.sh` – `node --test` of `test/integration/` on the Pi and `pi-subagents` of their releases with the provider stub; `npm run test:integration` alone lacks their paths;
+- `scripts/stand.sh` – the stand, see «Stand» above;
 - `npm run lint` – `ts-standard`;
 - `npm pack` – the tarball, named by `scripts/check.sh` as the release or draft asset, see the root `README.md`.
 

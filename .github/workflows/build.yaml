@@ -38,6 +38,8 @@ jobs:
             echo "::error::tag ${TAG} is not mega-slam-v${version} of package.json"
             exit 1
           fi
+      - name: integration
+        run: pi-dev/mega-slam/scripts/integration.sh
       - name: check
         run: pi-dev/mega-slam/scripts/check.sh
       - uses: actions/upload-artifact@v7
@@ -46,9 +48,29 @@ jobs:
           path: pi-dev/mega-slam/out/mega-slam-*.tgz
           if-no-files-found: error
           retention-days: 1
+  stand:
+    name: stand ${{ matrix.batch }}
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: stand
+        env:
+          BATCH: ${{ matrix.batch }}/${{ strategy.job-total }}
+        run: pi-dev/mega-slam/scripts/stand.sh --batch "${BATCH}"
   publish:
     name: publish
-    needs: check
+    needs:
+      - check
+      - stand
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     permissions:

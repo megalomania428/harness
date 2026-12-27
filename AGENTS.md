@@ -25,7 +25,7 @@ Node runs only inside the image `ghcr.io/megalomania428/node-builder:latest`. `p
 
 Run it before finishing any task. `package-lock.json` is committed and `npm ci` follows it.
 
-`pi-dev/mega-slam/scripts/integration.sh` is the second step of the job `tests`. In the same image it runs `npm ci`, fetches the release tarballs of Pi and `pi-subagents` it names (`MS_PI_URL` and `MS_SUBAGENTS_URL` replace them) and installs both into one prefix.
+`pi-dev/mega-slam/scripts/integration.sh` is the second step of the job `tests` and runs before `check.sh` in the job `check` of `build.yaml`. In the same image it runs `npm ci`, fetches the release tarballs of Pi and `pi-subagents` that `scripts/releases.sh` names (`MS_PI_URL` and `MS_SUBAGENTS_URL` replace them) and installs both into one prefix.
 
 Then it runs `test/integration/*.test.ts` on a terminal Pi in the RPC mode with the provider stub of `test/integration/fixtures/`. It prints `rc=<code>` after each step, and a skipped or missing test fails it.
 
@@ -80,6 +80,34 @@ The subshell stops at the first failed command, so the check passes only when it
 - Git fixtures are temporary repositories under `os.tmpdir()` with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and a fixed identity, so the configuration of the host cannot break them.
 - Tests do not use the internet. The only external programs are `git` and `flock`; the integration tests of `test/integration/` also run the Pi that `scripts/integration.sh` installed.
 
+### Stand
+
+`pi-dev/mega-slam/stand/` is the stand of the package: scenarios of whole runs on Pi, `pi-subagents` and pi-web of their releases with the provider stub, without a human. `scripts/stand.sh` runs them, see «Stand» in the README of the package; the job `stand` of `repo-test.yaml` runs them in a matrix of batches.
+
+#### Rules
+
+- The stand runs only on `coder@coding` and in CI.
+- Scenarios of the stand are tests: they are never deleted or skipped and are fixed together with the code, as the tests of the package.
+- A task whose plan has a stand adds its scenarios to `stand/`; a stand only in the logs of a run does not close the task.
+- The framework of the stand is shared: a task adds scenarios and extends the framework instead of copying it into its run.
+- The limit on new tests above does not apply to the scenarios of the stand that the plan of a task asks for.
+
+#### Fixtures
+
+- A fixture stage that hosts the scenarios of the core and the watchers, as `stand/fixtures/stage.ts` does, is allowed, like the fakes of `test/run-builder.ts`.
+- A scenario of a stage replaces a neighbor stage by a fixture only while the real stage is missing; once the stage appears, the scenario moves to the real code.
+
+#### Layout
+
+- One scenario is one test file `stand/<area>/<name>.<driver>.test.ts` and runs in its own container.
+  - The body of the scenario lives in its file, or in `stand/<area>/helpers.ts` when several scenarios share it; the file of the other driver imports it, and only the file `scripts/stand.sh` runs registers its test.
+  - Parts shared by the scenarios of an area live in `stand/<area>/helpers.ts`.
+  - Only `**/*.test.ts` are excluded from jscpd and DevSkim: `helpers.ts`, `stand/lib/` and `stand/fixtures/` are linted as the test helpers of the package.
+  - A finding of DevSkim on a local address takes a `DevSkim: ignore` comment on its line.
+- `stand/durations.json` holds the measured durations that `--batch` balances by; `--record` updates them after a run.
+- A task that adds or changes scenarios records their durations with `--record`; when a batch outgrows the limit of the CI job, it adds a batch to the matrix of `.github/workflows/repo-test.yaml`.
+- The stand fetches the release tarballs and runs podman, tmux and pi-web: the limits of «Package tests» on the internet and external programs do not cover it.
+
 ## Package `mega-slam`: layout and file ownership
 
 The stages of the regulation are developed by parallel runs, the tasks 040–210 of the `mega-slam` plans `20261224-*`. Each run changes only its own files and only adds to the shared ones.
@@ -91,6 +119,8 @@ The stages of the regulation are developed by parallel runs, the tasks 040–210
 - Task 30, the core: `src/extension.ts`, `src/core/`, `src/stages/setup/`, `src/templates/common/`, `src/templates/setup/`, `test/run-builder.ts`, `test/integration/` and `scripts/integration.sh`.
 - A stage owns `src/stages/<stage>/`, `test/stages-<stage>*.test.ts` and `src/templates/<stage>/` with `answers.ts`: `inspection` is tasks 040–050, `spec-review` 060–100, `execution` 110–150.
 - Tasks 160–170 own `src/watch/` and `src/templates/watch/`, tasks 180–210 `src/coordinator/`.
+- The framework of the stand is shared, a task only adds to it: `stand/lib/`, `stand/fixtures/`, `stand/durations.json`, `scripts/stand.sh` and `scripts/releases.sh`.
+- The scenarios of the stand and their `helpers.ts` belong to the owner of their area: `stand/core/` to task 30, `stand/<stage>/` to the stage, `stand/watch/` to tasks 160–170, `stand/coordinator/` to tasks 180–210.
 - `src/stages/architect-checks.ts` holds the checks of the files an architect answer names, shared by stages 1–4: task 080 made it, the stage tasks only add to it.
 
 ### Rules of the stages

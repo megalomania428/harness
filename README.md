@@ -7,7 +7,8 @@ Pi packages and tools of the LLM agent harness.
 - `pi-dev/<package>/` – one Pi package per directory, the way `/workspace/github/pi-dev` keeps Pi, pi-web and extensions side by side.
 - `pi-dev/mega-slam/` – `@raven428/mega-slam`, the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles. See its [README](pi-dev/mega-slam/README.md).
 - `.github/workflows/repo-test.yaml` – job `tests` runs `check.sh` and `integration.sh` of `pi-dev/mega-slam/scripts/`, jobs `linters` and `MegaLinter` lint the repository; a new package adds its `check.sh` step to `tests`.
-- `.github/workflows/build.yaml` – the package tarball for the `v999` draft on pull requests and for the release on a package tag.
+  - The matrix job `stand` runs `scripts/stand.sh --batch <k>/<n>` of `pi-dev/mega-slam/`, the batches balanced by `stand/durations.json`.
+- `.github/workflows/build.yaml` – `integration.sh`, then `check.sh` with the package tarball for the `v999` draft on pull requests and for the release on a package tag.
 - `.megalinter/` – overrides of the shared MegaLinter configs.
 
 ## Installation
