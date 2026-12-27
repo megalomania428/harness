@@ -37,6 +37,15 @@ export async function inquiryProblems (
   const text = await readFile(path, 'utf8')
   return text.trim() === '' ? [`файл вопросов инспекции ${path} пуст`] : []
 }
+// The spec of fixes an answer names: the path of the turn, a file that is not empty.
+export async function fixSpecProblems (
+  path: string, expected: string
+): Promise<string[]> {
+  if (path !== expected) return [`fix_spec_path ${path}: ожидался ${expected}`]
+  if (!await isFile(path)) return [`нет файла спеки исправлений ${path}`]
+  const text = await readFile(path, 'utf8')
+  return text.trim() === '' ? [`файл спеки исправлений ${path} пуст`] : []
+}
 // The summary names every report by its file name, so no report drops out unseen.
 export async function summaryProblems (
   summary: FactsSummary | undefined

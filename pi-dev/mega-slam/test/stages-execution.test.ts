@@ -1,4 +1,4 @@
-// cspell:ignore спека
+// cspell:ignore спека спеки доработчик доработчика доработчику
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import {
@@ -7,11 +7,12 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { RpcError } from '../src/core/rpc.ts'
+import { RpcError, type Completion } from '../src/core/rpc.ts'
 import type { RunController } from '../src/core/run.ts'
 import { writeReplaceDiff } from '../src/spec-files.ts'
 import type { ExecutionData } from '../src/stages/execution/executor.ts'
 import { executionStage } from '../src/stages/execution/index.ts'
+import { RESEARCH, type ResearchHandler } from '../src/stages/inspection/research.ts'
 import { git, initRepo, write } from './helpers.ts'
 import { buildRun, json, validSetup, type BuiltRun } from './run-builder.ts'
 // Lets the queue of the controller and the forms outside it run to rest.
@@ -111,7 +112,7 @@ void test('the executor gets the approved spec, its answer a snapshot', async ()
   assert.ok(bundle.includes('new.txt'))
   assert.equal(controller.snapshot.phase, 'stage')
   assert.ok((await ledger(built)).includes(
-    'отчёт исполнителя 01 проверен, ждёт проверки архитектором'))
+    'запрос архитектору на проверку: исполнитель 01'))
   controller.close()
 })
 void test('a refused report goes back to the executor, then to the human', async () => {
@@ -148,7 +149,7 @@ void test('a refused report goes back to the executor, then to the human', async
   await settle(controller)
   assert.equal(stageData(controller).step, 'architect')
   assert.ok((await ledger(built)).includes(
-    'отчёт исполнителя 01 проверен, ждёт проверки архитектором'))
+    'запрос архитектору на проверку: исполнитель 01'))
   controller.close()
 })
 void test('a file or a dead link in place of the logs directory goes back', async () => {
@@ -173,7 +174,7 @@ void test('a file or a dead link in place of the logs directory goes back', asyn
     controller.close()
   }
 })
-void test('each answer of a launch keeps only its own round bundle', async () => {
+void test('no check by the architect yet, no answer has a round bundle', async () => {
   const { built, controller, wtDir, spec } = await executionRun()
   await controller.begin(spec, 'execution')
   await settle(controller)
@@ -186,7 +187,8 @@ void test('each answer of a launch keeps only its own round bundle', async () =>
   await settle(controller)
   const second = stageData(controller)
   assert.equal(second.run.snapshot, second.t0)
-  assert.equal(second.run.round, join(built.runDir, 'diff-02-round.patch'))
+  assert.equal(second.run.diff, join(built.runDir, 'diff-02.patch'))
+  assert.equal(second.run.round, undefined)
   built.subagents.complete(built.subagents.lastRun(), done(built, '01'))
   await settle(controller)
   const third = stageData(controller)
@@ -368,7 +370,7 @@ void test('a failed executor gives way to the next model, the last pauses', asyn
   assert.ok((await ledger(built)).includes('резервных моделей нет'))
   controller.close()
 })
-void test('changes of a failed executor make the round of the next launch', async () => {
+void test('changes of a failed executor stay in the next bundle', async () => {
   const { built, controller, wtDir, spec } = await executionRun()
   await controller.begin(spec, 'execution')
   await settle(controller)
@@ -378,17 +380,13 @@ void test('changes of a failed executor make the round of the next launch', asyn
     await settle(controller)
   }
   const moved = stageData(controller)
-  assert.notEqual(moved.last, moved.t0)
-  const note = `снимок после отказа исполнителя 01: ${moved.last}`
-  assert.ok((await ledger(built)).includes(note))
+  assert.equal(moved.last, moved.t0)
+  assert.match(await ledger(built), /снимок после отказа исполнителя 01: [0-9a-f]{40}/)
   await write(join(wtDir, 'README.md'), 'readme, new\n')
   built.subagents.complete(built.subagents.lastRun(), done(built, '02'))
   await settle(controller)
   const data = stageData(controller)
-  assert.equal(data.run.round, join(built.runDir, 'diff-01-round.patch'))
-  const round = await readFile(join(built.runDir, 'diff-01-round.patch'), 'utf8')
-  assert.ok(round.includes('README.md'))
-  assert.ok(!round.includes('new.txt'))
+  assert.equal(data.run.round, undefined)
   const bundle = await readFile(join(built.runDir, 'diff-01.patch'), 'utf8')
   assert.ok(bundle.includes('README.md'))
   assert.ok(bundle.includes('new.txt'))
@@ -492,4 +490,385 @@ void test('a spec changed in a failed launch brings no next model', async () => 
       change)
     controller.close()
   }
+})
+const ARCHITECT = 'architect/fake/lead:high'
+function pendingRun (run: ExecutionRun, key: string): string {
+  return run.built.state.agents[key]?.pending?.runId ?? ''
+}
+async function reply (
+  run: ExecutionRun, key: string, value: unknown, extra: Partial<Completion> = {}
+): Promise<void> {
+  const text = typeof value === 'string' ? value : json(value)
+  run.built.subagents.complete(pendingRun(run, key), text, extra)
+  await settle(run.controller)
+}
+async function writeFix (run: ExecutionRun, n: number): Promise<string> {
+  const path = join(run.built.runDir, `fix-spec-${String(n).padStart(2, '0')}.md`)
+  await write(path, '# Спека исправлений\n')
+  return path
+}
+// An amendment of the human and the action the architect answers it with.
+async function amend (run: ExecutionRun, action: unknown): Promise<void> {
+  await run.controller.amend('task', 'поправка')
+  await settle(run.controller)
+  await reply(run, ARCHITECT, action)
+}
+function architectTurns (run: ExecutionRun): string[] {
+  return run.built.subagents.calls
+    .filter((call) => call.method === 'spawn' || call.method === 'resume')
+    .map((call) => call.text)
+    .filter((text) => text.includes('# Архитектор: проверка результата'))
+}
+const EXECUTOR = 'executor/fake/worker:medium'
+const FIXER = 'fixer/fake/worker:medium'
+const FIXER_RESERVE = 'fixer/fake/lead:high'
+const EXECUTOR_RESERVE = 'executor/fake/lead:high'
+// The executor answers with a report and a log the report check accepts.
+async function finish (
+  run: ExecutionRun, status = 'DONE', n = '01'
+): Promise<void> {
+  await write(join(run.wtDir, 'README.md'), 'readme, new\n')
+  await write(join(run.wtDir, 'new.txt'), 'new\n')
+  await writeReport(run.built, n)
+  await reply(run, EXECUTOR, json({
+    status,
+    summary: 'done',
+    report_path: join(run.built.runDir, `report-executor-${n}.md`)
+  }))
+}
+async function fixerDone (run: ExecutionRun, key = FIXER, n = '01'): Promise<void> {
+  const dir = run.built.runDir
+  const report = join(dir, `report-fixer-${n}.md`)
+  await write(report, `# Отчёт\n- logs-fixer-${n}/01-test.log\n`)
+  await write(join(dir, `logs-fixer-${n}`, '01-test.log'),
+    'host /wt npm test\nok\nrc=0\n')
+  await reply(run, key, json({
+    status: 'DONE', summary: 'done', report_path: join(dir, `report-fixer-${n}.md`)
+  }))
+}
+// The architect sends a spec of fixes to the simple fixer.
+async function fixBy (run: ExecutionRun, n: number): Promise<void> {
+  await reply(run, ARCHITECT, {
+    result: 'fix',
+    fix_spec_path: await writeFix(run, n),
+    complexity: 'simple',
+    feedback: 'недочёт'
+  })
+}
+// A run at the check of the first executor run by the architect.
+async function checked (): Promise<ExecutionRun> {
+  const run = await executionRun()
+  await run.controller.begin(run.spec, 'execution')
+  await settle(run.controller)
+  await finish(run)
+  return run
+}
+// The executor works, a spec of fixes of an amendment waits in the queue, then an
+// amendment stops the executor: the architect checks the stopped run.
+async function stoppedWithQueue (): Promise<ExecutionRun> {
+  const run = await executionRun()
+  await run.controller.begin(run.spec, 'execution')
+  await settle(run.controller)
+  await amend(run, { action: 'fix', fix_spec_path: await writeFix(run, 1) })
+  await amend(run, { action: 'stop', reason: 'стоп' })
+  await reply(run, EXECUTOR, '', { success: false, interrupted: true })
+  return run
+}
+// The executor works and an amendment stops it with no queue: the architect checks the
+// stopped run.
+async function stoppedWithoutQueue (): Promise<ExecutionRun> {
+  const run = await executionRun()
+  await run.controller.begin(run.spec, 'execution')
+  await settle(run.controller)
+  await amend(run, { action: 'stop', reason: 'стоп' })
+  await reply(run, EXECUTOR, '', { success: false, interrupted: true })
+  return run
+}
+async function writeQuestions (path: string): Promise<void> {
+  const options = [{ value: 'a', label: 'A' }]
+  const questions = [{ id: 'q1', question: 'Как быть?', options }]
+  const body = JSON.stringify({ questions })
+  await write(path, `# Вопросы\n\n\`\`\`json\n${body}\n\`\`\`\n`)
+}
+const INSTANT: ResearchHandler = {
+  start: async () => ({ kind: 'done', event: 'Отчёты инспекции готовы.' }),
+  onAnswer: async () => ({ kind: 'done', event: 'Отчёты инспекции готовы.' })
+}
+// Answers of the architect on the check of a stopped run that apply nothing yet.
+const UNAPPLIED: Record<string, (run: ExecutionRun) => Promise<void>> = {
+  'a refused answer': async (run) => {
+    await reply(run, ARCHITECT, {
+      result: 'fix',
+      fix_spec_path: join(run.built.runDir, 'nope.md'),
+      complexity: 'simple',
+      feedback: 'недочёт'
+    })
+  },
+  'a research action': async (run) => {
+    const inquiry = join(run.built.runDir, 'inquiry-3-01.md')
+    await write(inquiry, '# Вопросы к инспекции\n')
+    await reply(run, ARCHITECT, { action: 'inspect', mode: 'all', inquiry_path: inquiry })
+  },
+  'an action without a handler': async (run) => {
+    const question = join(run.built.runDir, 'consult-3-01.md')
+    await write(question, '# Вопрос\n')
+    await reply(run, ARCHITECT, { action: 'consult', question_path: question })
+    run.built.ui.script.push('Вернуть архитектору без этого действия')
+    await run.controller.showPrompts()
+    await settle(run.controller)
+  },
+  'questions of the human': async (run) => {
+    const ask = join(run.built.runDir, 'ask-3-01.md')
+    await writeQuestions(ask)
+    await reply(run, ARCHITECT, { action: 'ask', questions_path: ask })
+    run.built.ui.script.push('1. A')
+    await run.controller.showPrompts()
+    await settle(run.controller)
+  }
+}
+void test('a stopped run is checked again before the queue goes', async () => {
+  const real = RESEARCH.inspect
+  RESEARCH.inspect = INSTANT
+  try {
+    for (const [way, unapplied] of Object.entries(UNAPPLIED)) {
+      const run = await stoppedWithQueue()
+      assert.equal(architectTurns(run).length, 1, way)
+      await unapplied(run)
+      const data = stageData(run.controller)
+      assert.equal(data.step, 'architect', way)
+      assert.equal(data.run.stopped, true, way)
+      assert.equal(data.check?.fixerRuns, 0, way)
+      assert.equal(data.check?.queued?.length, 1, way)
+      const turns = architectTurns(run)
+      assert.equal(turns.length, 2, way)
+      assert.ok(turns[1].includes('Запуск остановлен поправкой: исполнитель 01'), way)
+      assert.ok(!(await ledger(run.built)).includes('запуск доработчика'), way)
+      await reply(run, ARCHITECT, { result: 'accept' })
+      const next = stageData(run.controller)
+      assert.equal(next.step, 'executor', way)
+      assert.equal(next.run.fix?.path, join(run.built.runDir, 'fix-spec-01.md'), way)
+      assert.equal(next.run.stopped, undefined, way)
+      assert.equal(next.check?.queued?.length, 0, way)
+      run.controller.close()
+    }
+  } finally {
+    RESEARCH.inspect = real
+  }
+})
+void test('a stopped run without a queue gets the event on every turn', async () => {
+  const real = RESEARCH.inspect
+  RESEARCH.inspect = INSTANT
+  const said = 'Запуск остановлен поправкой: исполнитель 01'
+  try {
+    for (const [way, unapplied] of Object.entries(UNAPPLIED)) {
+      const run = await stoppedWithoutQueue()
+      assert.equal(architectTurns(run).length, 1, way)
+      await unapplied(run)
+      const data = stageData(run.controller)
+      assert.equal(data.run.stopped, true, way)
+      const turns = architectTurns(run)
+      assert.equal(turns.length, 2, way)
+      assert.ok(turns[0].includes(said), way)
+      assert.ok(turns[1].includes(said), way)
+      run.controller.close()
+    }
+  } finally {
+    RESEARCH.inspect = real
+  }
+  const back = await stoppedWithoutQueue()
+  await reply(back, ARCHITECT, { result: 'return', feedback: 'расхождение' })
+  assert.equal(stageData(back.controller).run.stopped, undefined)
+  await finish(back)
+  const turns = architectTurns(back)
+  assert.equal(turns.length, 2)
+  assert.ok(!turns[1].includes(said))
+  assert.ok(!turns[1].includes('не сверял'))
+  back.controller.close()
+})
+void test('return or fix settles a stopped run, then the queue goes', async () => {
+  const back = await stoppedWithQueue()
+  await reply(back, ARCHITECT, { result: 'return', feedback: 'расхождение' })
+  const resumed = back.built.subagents.calls.at(-1)
+  assert.equal(resumed?.method, 'resume')
+  assert.ok(resumed?.text.includes('Архитектор вернул работу'))
+  assert.equal(stageData(back.controller).run.fix, undefined)
+  assert.equal(stageData(back.controller).run.stopped, undefined)
+  await finish(back)
+  const fixer = stageData(back.controller)
+  assert.equal(fixer.step, 'executor')
+  assert.equal(fixer.run.fix?.path, join(back.built.runDir, 'fix-spec-01.md'))
+  back.controller.close()
+  const fix = await stoppedWithQueue()
+  await fixBy(fix, 2)
+  const data = stageData(fix.controller)
+  assert.equal(data.run.fix?.path, join(fix.built.runDir, 'fix-spec-02.md'))
+  assert.equal(data.check?.queued?.length, 1)
+  fix.controller.close()
+})
+void test('the check of a stopped run says the regulation compared nothing', async () => {
+  const stopped = await stoppedWithQueue()
+  const [first] = architectTurns(stopped)
+  for (const part of ['Регламент отчёт и логи этого запуска не сверял',
+    'проверки спеки могли не запускаться', 'считать их выполненными нельзя']) {
+    assert.ok(first.includes(part), part)
+  }
+  stopped.controller.close()
+  const ordinary = await checked()
+  const [turn] = architectTurns(ordinary)
+  assert.equal(architectTurns(ordinary).length, 1)
+  assert.ok(turn.includes('Регламент уже сверил статус, отчёт, логи'))
+  assert.ok(!turn.includes('не сверял'))
+  ordinary.controller.close()
+})
+// The architect returns the work with the limit of the rounds reached and the human
+// stops the cycle, or leaves the question open.
+async function limited (open = false): Promise<ExecutionRun> {
+  const run = await checked()
+  const check = stageData(run.controller).check
+  assert.ok(check !== undefined)
+  check.rounds = check.limit
+  await reply(run, ARCHITECT, { result: 'return', feedback: 'расхождение' })
+  assert.equal(stageData(run.controller).step, 'limit')
+  assert.equal(run.controller.snapshot.prompts.length, 1)
+  if (open) return run
+  run.built.ui.script.push('2. Остановить: цикл доработки ждёт')
+  await run.controller.showPrompts()
+  await settle(run.controller)
+  assert.equal(stageData(run.controller).step, 'limit')
+  assert.equal(stageData(run.controller).check?.asked, undefined)
+  return run
+}
+void test('an amendment note reaches the architect after a refused limit', async () => {
+  const amendments = (run: ExecutionRun): Record<string, [unknown, string]> => ({
+    'a new spec': [{
+      action: 'spec', spec_path: run.spec.path, sha256: run.spec.sha256
+    }, 'Новая версия спеки на этапе 3 неприменима'],
+    'a refused spec of fixes': [{
+      action: 'fix', fix_spec_path: join(run.built.runDir, 'nope.md')
+    }, 'Спека исправлений по поправке не прошла проверку регламента']
+  })
+  for (const name of Object.keys(amendments(await executionRun()))) {
+    const run = await limited()
+    const [action, note] = amendments(run)[name]
+    assert.equal(architectTurns(run).length, 1, name)
+    await amend(run, action)
+    const turns = architectTurns(run)
+    assert.equal(turns.length, 2, name)
+    assert.ok(turns[1].includes(note), name)
+    assert.equal(stageData(run.controller).step, 'architect', name)
+    await reply(run, ARCHITECT, { result: 'return', feedback: 'ещё раз' })
+    assert.equal(stageData(run.controller).step, 'limit', name)
+    assert.equal(run.controller.snapshot.prompts.length, 1, name)
+    assert.notEqual(stageData(run.controller).check?.asked, undefined, name)
+    run.controller.close()
+  }
+})
+void test('an amendment note waits while the limit question is open', async () => {
+  const run = await limited(true)
+  await amend(run, {
+    action: 'spec', spec_path: run.spec.path, sha256: run.spec.sha256
+  })
+  const data = stageData(run.controller)
+  assert.equal(data.step, 'limit')
+  assert.equal(architectTurns(run).length, 1)
+  assert.equal(data.check?.events.length, 1)
+  assert.ok(data.check?.events[0].includes('Новая версия спеки'))
+  run.controller.close()
+})
+void test('the round bundle starts at the latest check', async () => {
+  const returned = await checked()
+  await fixBy(returned, 1)
+  await write(join(returned.wtDir, 'fixed.txt'), 'fixed\n')
+  await reply(returned, FIXER, json({
+    status: 'DONE',
+    summary: 'done',
+    report_path: join(returned.built.runDir, 'report-fixer-01.md')
+  }))
+  assert.equal(stageData(returned.controller).step, 'executor')
+  assert.equal(stageData(returned.controller).run.returns, 1)
+  await fixerDone(returned)
+  const first = stageData(returned.controller)
+  assert.equal(first.step, 'architect')
+  assert.equal(first.run.diff, join(returned.built.runDir, 'diff-03.patch'))
+  assert.equal(first.run.round, join(returned.built.runDir, 'diff-03-round.patch'))
+  const round = await readFile(first.run.round ?? '', 'utf8')
+  assert.ok(round.includes('fixed.txt') && !round.includes('new.txt'))
+  const whole = await readFile(first.run.diff ?? '', 'utf8')
+  assert.ok(whole.includes('fixed.txt') && whole.includes('new.txt'))
+  returned.controller.close()
+  const replaced = await checked()
+  await fixBy(replaced, 1)
+  await write(join(replaced.wtDir, 'fixed.txt'), 'fixed\n')
+  await failThrice(replaced.built, replaced.controller)
+  assert.equal(stageData(replaced.controller).run.n, '02')
+  await write(join(replaced.wtDir, 'extra.txt'), 'extra\n')
+  await fixerDone(replaced, FIXER_RESERVE, '02')
+  const second = stageData(replaced.controller)
+  assert.equal(second.step, 'architect')
+  assert.equal(second.diffs, 2)
+  assert.equal(second.run.round, join(replaced.built.runDir, 'diff-02-round.patch'))
+  const kept = await readFile(second.run.round ?? '', 'utf8')
+  assert.ok(kept.includes('fixed.txt') && kept.includes('extra.txt'))
+  assert.ok(!kept.includes('new.txt'))
+  replaced.controller.close()
+})
+void test('a status other than DONE reaches the architect past a queue', async () => {
+  for (const status of ['BLOCKED', 'NEEDS_CONTEXT', 'DONE_WITH_CONCERNS', 'DONE']) {
+    const run = await executionRun()
+    await run.controller.begin(run.spec, 'execution')
+    await settle(run.controller)
+    await amend(run, { action: 'fix', fix_spec_path: await writeFix(run, 1) })
+    await finish(run, status)
+    const data = stageData(run.controller)
+    assert.equal(data.step, 'executor', status)
+    assert.equal(data.run.fix?.path, join(run.built.runDir, 'fix-spec-01.md'), status)
+    assert.equal(architectTurns(run).length, 0, status)
+    await fixerDone(run, FIXER_RESERVE)
+    const [turn] = architectTurns(run)
+    assert.equal(architectTurns(run).length, 1, status)
+    const note = `закончил со статусом ${status}`
+    if (status === 'DONE') {
+      assert.ok(!turn.includes('закончил со статусом'), status)
+    } else {
+      assert.ok(turn.includes(`Запуск исполнителя 01 ${note}, отчёт ` +
+        join(run.built.runDir, 'report-executor-01.md')), status)
+    }
+    run.controller.close()
+  }
+})
+void test('a replacing model gets the return of the architect', async () => {
+  const executor = await checked()
+  await reply(executor, ARCHITECT,
+    { result: 'return', feedback: 'РАСХОЖДЕНИЕ-ИСПОЛНИТЕЛЯ' })
+  assert.equal(stageData(executor.controller).run.returned, 'РАСХОЖДЕНИЕ-ИСПОЛНИТЕЛЯ')
+  await failThrice(executor.built, executor.controller)
+  const spawn = executor.built.subagents.calls.at(-1)
+  assert.equal(spawn?.method, 'spawn')
+  assert.equal(stageData(executor.controller).run.n, '02')
+  assert.ok(spawn?.text.includes('РАСХОЖДЕНИЕ-ИСПОЛНИТЕЛЯ'))
+  assert.ok(spawn?.text.includes('Архитектор вернул работу прежней модели'))
+  assert.ok(spawn?.text.includes(join(executor.built.runDir, 'report-executor-02.md')))
+  await writeReport(executor.built, '02')
+  await reply(executor, EXECUTOR_RESERVE, done(executor.built, '02'))
+  assert.equal(stageData(executor.controller).step, 'architect')
+  assert.equal(stageData(executor.controller).run.returned, undefined)
+  executor.controller.close()
+  const fixer = await checked()
+  await fixBy(fixer, 1)
+  await fixerDone(fixer)
+  await reply(fixer, ARCHITECT, { result: 'return', feedback: 'РАСХОЖДЕНИЕ-ДОРАБОТЧИКА' })
+  await failThrice(fixer.built, fixer.controller)
+  const again = fixer.built.subagents.calls.at(-1)
+  assert.equal(again?.method, 'spawn')
+  assert.equal(stageData(fixer.controller).run.n, '02')
+  assert.ok(again?.text.includes('РАСХОЖДЕНИЕ-ДОРАБОТЧИКА'))
+  assert.ok(again?.text.includes(join(fixer.built.runDir, 'report-fixer-02.md')))
+  fixer.controller.close()
+  const plain = await executionRun()
+  await plain.controller.begin(plain.spec, 'execution')
+  await settle(plain.controller)
+  await failThrice(plain.built, plain.controller)
+  const spawned = plain.built.subagents.calls.at(-1)?.text ?? ''
+  assert.ok(spawned !== '' && !spawned.includes('Архитектор вернул работу'))
+  plain.controller.close()
 })

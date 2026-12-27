@@ -1,4 +1,4 @@
-// cspell:ignore спеки
+// cspell:ignore спеки доработчика
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -13,6 +13,7 @@ import { isDirectory, isFile, pathExists, pathStats } from '../../paths.ts'
 import { writeReviewBundle } from '../../review-bundle.ts'
 import { snapshotTree } from '../../snapshot.ts'
 import { baseHashes, manifest, writeReplaceDiff } from '../../spec-files.ts'
+import type { CheckState } from './fix.ts'
 // The exit of spec-review and the input of execution: the approved version of the spec.
 export interface ApprovedSpec {
   path: string
@@ -23,8 +24,15 @@ export interface WorkerAnswer {
   summary: string
   report_path: string
 }
-// A launch of the executor and what the regulation found in the work tree after it.
-interface ExecutorRun {
+// A spec of fixes of the architect or of an amendment and the fixer it goes to.
+export interface FixSpec {
+  path: string
+  complexity: 'simple' | 'complex'
+  feedback: string
+}
+// A launch of the executor or the fixer and what the regulation found in the work tree
+// after it.
+export interface ExecutorRun {
   // The two-digit number of the report and logs of the launch.
   n: string
   model: string
@@ -41,13 +49,26 @@ interface ExecutorRun {
   problems?: string[]
   // The log of the full check on the snapshot after the latest accepted answer.
   fullCheck?: string
+  // A fixer run: its spec of fixes and the manifest of the attachments of that spec at
+  // the launch, '' without them.
+  fix?: FixSpec
+  manifest?: string
+  // An amendment stopped the run before its answer.
+  stopped?: boolean
+  // What the architect sent the run back for, until its next check: a model that
+  // replaces the failed one still has it to fix.
+  returned?: string
 }
 export interface ExecutionData {
-  // 'report' is an answer before its check, 'rejected' waits for the human by a form.
-  step: 'executor' | 'report' | 'architect' | 'rejected'
+  // 'executor' is a turn of the executor or the fixer, 'report' an answer before its
+  // check, 'rejected' waits for the human by a form. 'architect' is a turn of the check
+  // by the architect; the steps after it are those of fix.ts.
+  step: 'executor' | 'report' | 'architect' | 'rejected' | 'research' | 'missing' |
+  'stalled' | 'refused' | 'waiting' | 'limit' | 'accepted' | 'stopping'
   spec: ApprovedSpec & { version: string }
   t0: string
-  // The snapshot after the latest launch, the start of the next round bundle.
+  // The snapshot the architect last checked, T0 before the first check: the start of
+  // the next round bundle.
   last: string
   // The manifest of the attachments at the start, '' without them: the check after the
   // run does not depend on what the run left of the attachments directory.
@@ -57,6 +78,7 @@ export interface ExecutionData {
   executorRuns: number
   diffs: number
   run: ExecutorRun
+  check?: CheckState
 }
 export const EXECUTOR_PURPOSE = 'execution:executor'
 const SPEC_RE = /^spec-v([0-9]{2})\.md$/
@@ -170,9 +192,8 @@ async function realFile (wtDir: string, path: string): Promise<boolean> {
 // tree byte for byte. The directory of the attachments is only compared with that
 // manifest: whatever the run did to it, each path is checked on its own.
 async function attachmentMismatches (
-  wtDir: string, runDir: string, version: string, expectedManifest: string
+  wtDir: string, files: string, expectedManifest: string
 ): Promise<string[]> {
-  const files = specPart(runDir, version, '-files')
   // Without attachments at the start there is nothing to compare, but a directory of
   // them that the run made is a change of the spec set all the same.
   if (expectedManifest === '') {
@@ -202,8 +223,8 @@ async function attachmentMismatches (
   }
   return problems
 }
-// The bundles after a launch: from T0 and, when an earlier launch moved the tree, the
-// round from the snapshot before this launch.
+// The bundles after an answer: from T0 and, when the architect has checked the tree
+// since, the round from the snapshot of its latest check.
 async function writeBundles (
   wtDir: string, runDir: string, from: { t0: string, last: string }, n: string, to: string
 ): Promise<{ diff: string, round?: string }> {
@@ -218,13 +239,21 @@ async function writeBundles (
   await writeReviewBundle({ workTree: wtDir, from: from.last, to, out: round })
   return { diff, round }
 }
-async function specSet (runDir: string, version: string): Promise<string> {
+// The set of a spec or of a spec of fixes by the path of its file without .md.
+export async function stemSet (stem: string): Promise<string> {
   const parts: string[] = []
   for (const part of SET_PARTS) {
-    const path = specPart(runDir, version, part)
+    const path = `${stem}${part}`
     if (await pathExists(path)) parts.push(path)
   }
   return parts.join(', ')
+}
+async function specSet (runDir: string, version: string): Promise<string> {
+  return await stemSet(specPart(runDir, version, ''))
+}
+// The genitive name of the role of a run for the ledger.
+export function whose (run: ExecutorRun): string {
+  return run.fix === undefined ? 'исполнителя' : 'доработчика'
 }
 function executorModels (ctx: StageContext): string[] {
   return (ctx.state.setup?.models.executor ?? []).map(modelArgument)
@@ -246,9 +275,36 @@ function launchNote (n: string): string {
     'задании относится к первому запуску, перед заменой её не повторяли, и часть ' +
     'спеки может быть уже применена'
 }
-// A preface sends the assignment back to the same session with what to fix.
+// What the architect sent the run back for, put before the assignment of the same
+// session or, with replaced, of the model that took the failed one's place.
+export function returnPreface (
+  run: ExecutorRun, feedback: string, replaced = false
+): string {
+  // Only the executor checks the base of the attachments before it copies them.
+  const done = run.fix === undefined
+    ? 'Уже сделанное не переделывать: сверка базы вложений теперь не совпадёт, и это ' +
+      'не повод для BLOCKED.'
+    : 'Уже сделанное не переделывать.'
+  const head = replaced
+    ? 'Архитектор вернул работу прежней модели этого запуска, она отказала, а ' +
+      'расхождение отчёта с артефактами или diff осталось.'
+    : 'Архитектор вернул работу: отчёт расходится с артефактами или diff.'
+  const action = replaced
+    ? `написать отчёт ${run.reportPath} и логи в ${run.logsDir}`
+    : `обновить тот же отчёт ${run.reportPath} и логи ${run.logsDir}`
+  return `${head}\n${feedback}\n\nИсправить расхождение, ${action} и ответить ` +
+    `заново по схеме. ${done} После правки кода нужна новая полная проверка. Задание ` +
+    'ниже повторено для справки.'
+}
+export function replacedPreface (run: ExecutorRun): string | undefined {
+  return run.returned === undefined
+    ? undefined
+    : returnPreface(run, run.returned, true)
+}
+// A preface sends the assignment back to the same session with what to fix; revive
+// brings back a session an amendment stopped, on a decision of the architect.
 export async function requestExecutor (
-  ctx: StageContext, data: ExecutionData, preface?: string
+  ctx: StageContext, data: ExecutionData, preface?: string, revive = false
 ): Promise<void> {
   // A file the agent left in place of the logs directory is in the list it gets back.
   if (!await pathExists(data.run.logsDir)) {
@@ -265,6 +321,7 @@ export async function requestExecutor (
       launch_note: launchNote(data.run.n)
     },
     purpose: EXECUTOR_PURPOSE,
+    ...(revive ? { revive } : {}),
     ...(preface === undefined ? {} : { preface })
   })
   await ctx.ledger.event(preface === undefined
@@ -323,8 +380,9 @@ export async function startExecutor (
   await requestExecutor(ctx, data)
   return { kind: 'continue', data }
 }
+// Without an answer for a run an amendment stopped: its bundles go to the architect.
 export async function finishExecutor (
-  ctx: StageContext, data: ExecutionData, answer: AgentAnswer
+  ctx: StageContext, data: ExecutionData, answer: AgentAnswer | undefined
 ): Promise<ExecutionData> {
   const wtDir = ctx.state.worktree?.wtDir
   if (wtDir === undefined) throw new Error('the run has no worktree')
@@ -332,41 +390,47 @@ export async function finishExecutor (
   const diffs = data.diffs + 1
   const runDir = ctx.state.runDir
   const bundles = await writeBundles(wtDir, runDir, data, pad2(diffs), snapshot)
-  const attachments =
-    await attachmentMismatches(wtDir, runDir, data.spec.version, data.manifest)
+  // A fixer run answers for the attachments of its spec of fixes: it may change what
+  // the approved spec attached.
+  const fix = data.run.fix
+  const attachments = fix === undefined
+    ? await attachmentMismatches(wtDir, specPart(runDir, data.spec.version, '-files'),
+      data.manifest)
+    : await attachmentMismatches(wtDir, fix.path.replace(/\.md$/, '-files'),
+      data.run.manifest ?? '')
   const round = bundles.round === undefined ? '' : `, пакет раунда ${bundles.round}`
-  await ctx.ledger.event(`снимок после исполнителя ${data.run.n}: ${snapshot}, ` +
+  await ctx.ledger.event(`снимок после ${whose(data.run)} ${data.run.n}: ${snapshot}, ` +
     `пакет ${bundles.diff}${round}`)
+  const of = fix === undefined ? 'вложения спеки' : 'вложения спеки исправлений'
   await ctx.ledger.event(attachments.length === 0
-    ? 'вложения спеки на месте'
-    : `вложения спеки расходятся: ${attachments.join('; ')}`)
-  const run = { ...data.run, answer: answer.value as WorkerAnswer, snapshot, attachments }
+    ? `${of} на месте`
+    : `${of} расходятся: ${attachments.join('; ')}`)
+  const value = answer?.value as WorkerAnswer | undefined
+  const run = { ...data.run, answer: value, snapshot, attachments }
   // A round bundle of an earlier answer of the launch does not belong to this one.
   const turn = { ...run, diff: bundles.diff, round: bundles.round }
-  return { ...data, step: 'report', last: snapshot, diffs, run: turn }
+  return { ...data, step: 'report', diffs, run: turn }
 }
 // The texts of the core for failures that are no fault of the model: a launch the human
 // declined and an error of pi-subagents itself. AgentFailure has no kind for them, and
 // the tests of the stage run the real core, so a changed text there fails them.
 const DECLINED = 'запуск отменён человеком'
 const SUBAGENTS = 'pi-subagents: '
-// The core gave up on the executor after its retries: the next model of the setup takes
-// the spec in its own session, as the skill takes the reserve model on a limit error.
-// A launch that may still live or pi-subagents failing for every model gets no next
-// model: the run pauses with the request kept, and continue launches it again.
-export async function replaceExecutor (
-  ctx: StageContext, data: ExecutionData, failure: AgentFailure
-): Promise<StageStep | undefined> {
+// The snapshot after a failed launch of the executor or the fixer, taken to see that the
+// tree is readable. A launch that may still live or pi-subagents failing for every model
+// gets no next model: undefined pauses the run with the request kept, and continue
+// launches it again.
+export async function failedSnapshot (
+  ctx: StageContext, data: ExecutionData, failed: string, reason: string
+): Promise<string | undefined> {
   const wtDir = ctx.state.worktree?.wtDir
   if (wtDir === undefined) throw new Error('the run has no worktree')
-  const failed = `исполнитель ${data.run.model} отказал: ${failure.reason}`
-  if (failure.reason === DECLINED || failure.reason.startsWith(SUBAGENTS)) {
+  if (reason === DECLINED || reason.startsWith(SUBAGENTS)) {
     await ctx.ledger.event(`${failed}; это не отказ модели, замены нет`)
     return undefined
   }
-  // The failed launch may have moved the tree; its snapshot starts the round bundle of
-  // the next launch. Thrown here, an error of git would pause the run with a request
-  // that continue never sends again, so it pauses the run as a failure instead.
+  // Thrown here, an error of git would pause the run with a request that continue never
+  // sends again, so it pauses the run as a failure instead.
   let snapshot: string
   try {
     snapshot = await snapshotTree(wtDir)
@@ -375,7 +439,18 @@ export async function replaceExecutor (
     await ctx.ledger.event(`${failed}; снимок после отказа не сделан: ${text}`)
     return undefined
   }
-  await ctx.ledger.event(`снимок после отказа исполнителя ${data.run.n}: ${snapshot}`)
+  await ctx.ledger.event(`снимок после отказа ${whose(data.run)} ${data.run.n}: ` +
+    snapshot)
+  return snapshot
+}
+// The core gave up on the executor after its retries: the next model of the setup takes
+// the spec in its own session, as the skill takes the reserve model on a limit error.
+export async function replaceExecutor (
+  ctx: StageContext, data: ExecutionData, failure: AgentFailure
+): Promise<StageStep | undefined> {
+  const failed = `исполнитель ${data.run.model} отказал: ${failure.reason}`
+  const snapshot = await failedSnapshot(ctx, data, failed, failure.reason)
+  if (snapshot === undefined) return undefined
   const models = executorModels(ctx)
   const next = data.model + 1
   if (next >= models.length) {
@@ -397,12 +472,11 @@ export async function replaceExecutor (
   const runs = data.executorRuns + 1
   const updated: ExecutionData = {
     ...data,
-    last: snapshot,
     model: next,
     executorRuns: runs,
-    run: launch(ctx, runs, models[next])
+    run: { ...launch(ctx, runs, models[next]), returned: data.run.returned }
   }
   await ctx.ledger.event(`${failed}; его заменяет ${models[next]}`)
-  await requestExecutor(ctx, updated)
+  await requestExecutor(ctx, updated, replacedPreface(updated.run))
   return { kind: 'continue', data: updated }
 }

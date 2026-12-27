@@ -1,5 +1,6 @@
 // cspell:ignore DS137138 inquiry mktemp NOSYSTEM relim subagents toolCall toolUse XXXXXX
 // cspell:ignore инспекции Перепроверка ревью Регламент регламента Спека спека спеки
+// cspell:ignore доработчик
 // The provider of the stand: scripted replies for the agents of a regulation run. The
 // JSON file STAND_SCRIPT names holds the rules, read on every call; STAND_AUDIT is the
 // JSONL log of the calls, shared by every process of a scenario, so a rule counts its
@@ -15,7 +16,7 @@ import {
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 type Dynamic =
   | 'reviewer' | 'architect' | 'cycle-reviewer' | 'cycle-architect'
-  | 'relim-reviewer' | 'relim-architect' | 'relim-amend' | 'executor'
+  | 'relim-reviewer' | 'relim-architect' | 'relim-amend' | 'executor' | 'fixer'
 export interface Rule {
   id: string
   // The role of the agent, from its system prompt.
@@ -132,6 +133,16 @@ function kindAnswer (rule: Rule, user: string, model: string): unknown {
       writeFileSync(found[1], `# Отчёт ${model}\n\n- факт: настройка в src/x.ts:1\n`)
     }
     return { status: 'DONE', summary: `найдено ${model}` }
+  }
+  // The check by the architect of stage 3: the run of the executor gets a spec of fixes
+  // for the simple fixer, the run of the fixer is accepted.
+  if (kind === 'check') {
+    if (user.includes('Запуск: доработчик')) return { result: 'accept' }
+    const file = pathIn(user, /Спека исправлений – `([^`]+)`/)
+    writeFileSync(file, '# Спека исправлений стенда\n\n- Добавить fixed.txt.\n')
+    return {
+      result: 'fix', fix_spec_path: file, complexity: 'simple', feedback: 'нет fixed.txt'
+    }
   }
   if (kind === 'ask') return { action: 'ask', questions_path: writeQuestions(user) }
   if (kind === 'consult') {
@@ -410,6 +421,18 @@ function executorStep (text: string, kind: string): { cmd: string, report: strin
     `> "${report}"`
   return { cmd, report }
 }
+// The fixer of fix-cycle writes fixed.txt, which its spec of fixes asks for, its log and
+// its report in one turn.
+function fixerStep (text: string): { cmd: string, report: string } {
+  const report = match(text, `(${PATH}report-fixer-\\d\\d\\.md)`)[1]
+  const logs = match(text, `(${PATH}logs-fixer-\\d\\d)`)[1]
+  const wt = pathIn(text, /в worktree `([^`]+)`/)
+  const cmd = `printf 'fixed by the fixer\\n' > "${wt}/fixed.txt" && ` +
+    `mkdir -p "${logs}" && ` +
+    `printf 'stand host\\nstand\\nrc=0\\n' > "${logs}/01-fixer.log" && ` +
+    `printf '# fixer report\\n' > "${report}"`
+  return { cmd, report }
+}
 // The tool call of a dynamic rule at the start of a turn, its answer after the result.
 function dynamicStep (rule: Rule, user: string, phase: string): Step & { who?: string } {
   const kind = rule.kind ?? ''
@@ -438,6 +461,13 @@ function dynamicStep (rule: Rule, user: string, phase: string): Step & { who?: s
               status: 'DONE', summary: 'стенд: исполнено', report_path: step.report
             }
           }
+    }
+    case 'fixer': {
+      const step = fixerStep(user)
+      if (phase === 'start') return bash(step.cmd)
+      return {
+        json: { status: 'DONE', summary: 'стенд: исправлено', report_path: step.report }
+      }
     }
     default: return {}
   }

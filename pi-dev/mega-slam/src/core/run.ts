@@ -907,14 +907,16 @@ export class RunController {
     await this.endStop(record, `${lost}${busy ? '' : unqueued}`, hidden
       ? `${agentKey}: остановлен, но его запуск неизвестного исхода мог начаться; ` +
         'останови его в pi-web или в списке агентов pi-subagents'
-      : undefined)
+      : undefined, !busy && pending?.unknownLaunch !== true)
   }
 
   // A stop ends here: at once, with the turn it interrupted or with its session found
-  // idle on a restart.
+  // idle on a restart. ended is false when the turn may go on: a failed interrupt or a
+  // launch of unknown outcome, even one interrupted by its session.
   private async endStop (
-    record: AgentRecord, note: string, pause?: string
+    record: AgentRecord, note: string, pause?: string, ended = true
   ): Promise<void> {
+    const stage = record.pending?.stage
     record.intent = undefined
     record.pending = undefined
     record.retired = true
@@ -925,11 +927,42 @@ export class RunController {
     if (paused !== undefined) {
       this.state.paused = { since: new Date().toISOString(), reason: paused }
     }
+    // The stop waits in the state for the stage that asked the agent, as an accepted
+    // answer does: the save of the stop keeps it, and a failed hook leaves it there.
+    if (stage !== undefined && this.hears(stage)) {
+      const stop = { stage, agentKey: record.key, ended }
+      this.state.stops = [...this.state.stops ?? [], stop]
+    }
     await this.save()
     await this.ledger.event(`${record.key}: остановлен${note}` +
       (titles === '' ? '' : `, вопросы сняты: ${titles}`))
     if (paused !== undefined) await this.announcePause(paused)
     if (paused !== undefined) await this.watchPaused()
+    await this.deliverStops()
+  }
+
+  // Only the current stage that declares the hook hears that its agent stopped.
+  private hears (stageId: string): boolean {
+    return this.state.stage?.id === stageId &&
+      this.deps.stages[stageId]?.onAgentStopped !== undefined
+  }
+
+  // Hands the stops to their stages, as deliverInbox an answer: a stop leaves the state
+  // before its stage runs, so the save of the stage stores both, and a failed stage
+  // puts it back for continue.
+  private async deliverStops (): Promise<void> {
+    while (this.state.paused === undefined) {
+      const [stop, ...rest] = this.state.stops ?? []
+      if (stop === undefined) return
+      this.state.stops = rest.length === 0 ? undefined : rest
+      try {
+        await this.dispatch(stop.stage, async (stage, context, data) =>
+          await stage.onAgentStopped?.(context, data, stop.agentKey, stop.ended))
+      } catch (error) {
+        this.state.stops = [stop, ...this.state.stops ?? []]
+        throw error
+      }
+    }
   }
 
   // A request dropped by the exit of its stage ends with its turn or with its session
@@ -1407,6 +1440,7 @@ export class RunController {
     await this.save()
     await this.ledger.event('продолжение прогона')
     await this.deliverInbox()
+    await this.deliverStops()
     // Replies go first: an answer to a request of an interrupted run joins the message
     // that resumes it.
     for (const prompt of this.state.prompts.filter((item) => item.reply !== undefined)) {
@@ -1759,6 +1793,10 @@ export class RunController {
       if (this.state.inbox !== undefined) {
         await this.pauseRun(`ответ ${this.state.inbox.answer.agentKey} принят до ` +
           'перезапуска, этап его не обработал; continue передаст его этапу', false)
+      }
+      if (this.state.stops !== undefined) {
+        await this.pauseRun('остановка агента принята до перезапуска, этап её не ' +
+          'обработал; continue передаст её этапу', false)
       }
       if (this.state.prompts.some((item) => item.reply !== undefined)) {
         await this.pauseRun('ответ человека принят до перезапуска и не доставлен; ' +

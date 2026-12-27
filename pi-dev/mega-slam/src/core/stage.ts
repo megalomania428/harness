@@ -18,7 +18,8 @@ export interface RequestSpec {
   purpose: string
   // Another session of the same role and model, such as the second reviewer of a pair.
   slot?: string
-  // A new session instead of the persistent one: only on a decision of the architect.
+  // A new session instead of the persistent one: on a decision of the architect or for
+  // the next model of a role after the core gave up on the previous one.
   // An agent stopped by retire or by stop takes requests only with it or with revive.
   fresh?: boolean
   // The stopped agent goes on in its own session: only on a decision of the architect.
@@ -118,6 +119,9 @@ export interface Stage {
   readonly onAmendAction?: Handler<[action: AmendAction], StageStep>
   // none and stop of the architect on an amendment, which onAmendAction never sees.
   readonly onAmendSettled?: Handler<[action: 'none' | 'stop'], StageStep>
+  // The stop of an agent the stage asked has ended; ended is false when its turn may
+  // still go on, after a failed interrupt or a launch of unknown outcome.
+  readonly onAgentStopped?: Handler<[agentKey: string, ended: boolean], StageStep>
 }
 // The stages in the order of the run; a stage exits with the input of the next one.
 export const STAGE_ORDER = ['setup', 'inspection', 'spec-review', 'execution'] as const

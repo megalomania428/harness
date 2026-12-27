@@ -1,9 +1,12 @@
-// cspell:ignore спека спеки спеку
+// cspell:ignore спека спеки спеку доработчику
 import { readdir, readFile } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
 import type { FormContext, StageContext, StageStep } from '../../core/stage.ts'
 import { isDirectory, isFile } from '../../paths.ts'
-import { requestExecutor, type ExecutionData, type WorkerAnswer } from './executor.ts'
+import {
+  whose, type ExecutionData, type ExecutorRun, type WorkerAnswer
+} from './executor.ts'
+import { checkNext, requestWorker, withCheck } from './fix.ts'
 // A turn of the executor or the fixer as the report check sees it.
 export interface ReportInput {
   answer: WorkerAnswer
@@ -36,8 +39,11 @@ const TREE_RE = /^tree=([0-9a-f]{40}|[0-9a-f]{64})$/
 const PATH_CHARS = String.raw`\p{L}\p{N}\p{M}_~+@%=/-`
 const LOG_REF_RE = new RegExp(`(?<![.:${PATH_CHARS}])[.${PATH_CHARS}]*\\.log` +
   `(?=(_*)(?![${PATH_CHARS}]|\\.[${PATH_CHARS}]))`, 'gu')
-const AGAIN = 'Вернуть исполнителю ещё раз'
 const LATER = 'Отложить'
+// The dative name of the role of a run for the form.
+function whom (run: ExecutorRun): string {
+  return run.fix === undefined ? 'исполнителю' : 'доработчику'
+}
 // What the agent left unreadable is its contradiction, not a failure of the stage.
 async function attempt<T> (action: () => Promise<T>): Promise<T | Error> {
   try {
@@ -216,23 +222,27 @@ function returnNote (
 async function returnReport (
   ctx: StageContext, data: ExecutionData, problems: readonly string[], comment: string
 ): Promise<StageStep> {
-  await requestExecutor(ctx, data, returnNote(data, problems, comment))
+  await requestWorker(ctx, data, returnNote(data, problems, comment))
   return { kind: 'continue', data }
 }
-// Task 130 replaces this call with the check by the architect.
-async function architectPending (
-  ctx: StageContext, data: ExecutionData
-): Promise<StageStep> {
-  await ctx.ledger.event(`отчёт исполнителя ${data.run.n} проверен, ждёт проверки ` +
-    'архитектором')
-  return { kind: 'continue', data }
+// A spec of fixes of an amendment in the queue replaces the check of the architect, so a
+// status other than DONE would never reach it: the next turn gets it as an event.
+function withStatus (data: ExecutionData): ExecutionData {
+  const { run } = data
+  const status = run.answer?.status
+  if (status === undefined || status === 'DONE') return data
+  if ((data.check?.queued ?? []).length === 0) return data
+  const event = `Запуск ${whose(run)} ${run.n} закончил со статусом ${status}, отчёт ` +
+    `${run.reportPath}: его проверку архитектором заменила спека исправлений по ` +
+    'поправке из очереди.'
+  return withCheck(data, { events: [...(data.check?.events ?? []), event] })
 }
 export async function checkExecutorReport (
   ctx: StageContext, data: ExecutionData
 ): Promise<StageStep> {
   const run = data.run
   if (run.answer === undefined || run.snapshot === undefined) {
-    throw new Error(`the executor run ${run.n} has no answer`)
+    throw new Error(`the run ${run.n} of the ${whom(run)} has no answer`)
   }
   const check = await checkReport({
     answer: run.answer,
@@ -242,7 +252,7 @@ export async function checkExecutorReport (
     attachments: run.attachments ?? []
   })
   if (check.problems.length === 0) {
-    await ctx.ledger.event(`отчёт исполнителя ${run.n} прошёл проверку: статус ` +
+    await ctx.ledger.event(`отчёт ${whose(run)} ${run.n} прошёл проверку: статус ` +
       `${run.answer.status}, полная проверка на итоговом снимке – ` +
       `${check.fullCheck ?? 'нет'}`)
     const passed: ExecutionData = {
@@ -250,14 +260,14 @@ export async function checkExecutorReport (
       step: 'architect',
       run: { ...run, returns: 0, problems: undefined, fullCheck: check.fullCheck }
     }
-    return await architectPending(ctx, passed)
+    return await checkNext(ctx, withStatus(passed))
   }
   const returns = (run.returns ?? 0) + 1
-  await ctx.ledger.event(`отчёт исполнителя ${run.n} не прошёл проверку ` +
+  await ctx.ledger.event(`отчёт ${whose(run)} ${run.n} не прошёл проверку ` +
     `(${String(returns)} подряд): ${check.problems.join('; ')}`)
   const held = { ...run, returns, problems: check.problems, fullCheck: undefined }
   if (returns > MAX_REPORT_RETURNS) {
-    await ctx.prompt('Отчёт исполнителя не прошёл проверку', REPORT_FORM)
+    await ctx.prompt(`Отчёт ${whose(run)} не прошёл проверку`, REPORT_FORM)
     const rejected: ExecutionData = { ...data, step: 'rejected', run: held }
     return { kind: 'continue', data: rejected }
   }
@@ -267,22 +277,31 @@ export async function checkExecutorReport (
 export async function reportForm (
   ctx: FormContext, data: ExecutionData
 ): Promise<unknown> {
+  // An amendment fix took the place of the rejected report: the form closes, and its
+  // value finds no step rejected.
+  if (data.step !== 'rejected') return 'stale'
   const ui = ctx.ui
   if (ui === undefined || !ui.hasUI) return undefined
-  const choice = await ui.ui.select(`Отчёт исполнителя ${data.run.n} ` +
+  const again = `Вернуть ${whom(data.run)} ещё раз`
+  const choice = await ui.ui.select(`Отчёт ${whose(data.run)} ${data.run.n} ` +
     `${String(data.run.returns ?? 0)} раза подряд не прошёл проверку: ` +
-    `${(data.run.problems ?? []).join('; ')}`, [AGAIN, LATER])
-  if (choice !== AGAIN) return undefined
-  const comment = await ui.ui.input('Комментарий исполнителю', 'можно оставить пустым')
-  return { comment: comment?.trim() ?? '' }
+    `${(data.run.problems ?? []).join('; ')}`, [again, LATER])
+  if (choice !== again) return undefined
+  const comment = await ui.ui.input(`Комментарий ${whom(data.run)}`,
+    'можно оставить пустым')
+  return { comment: comment?.trim() ?? '', run: `${whose(data.run)} ${data.run.n}` }
 }
 export async function reportFormAnswer (
   ctx: StageContext, data: ExecutionData, value: unknown
 ): Promise<StageStep> {
-  if (data.step !== 'rejected') return { kind: 'continue', data }
-  const comment = (value as { comment: string }).comment
-  await ctx.ledger.event(`отчёт исполнителя ${data.run.n}: пользователь вернул его ` +
-    'исполнителю')
+  // A late value of the form of an earlier rejected run finds another run.
+  const given = value as { comment: string, run?: string }
+  if (data.step !== 'rejected' || given.run !== `${whose(data.run)} ${data.run.n}`) {
+    return { kind: 'continue', data }
+  }
+  const comment = given.comment
+  await ctx.ledger.event(`отчёт ${whose(data.run)} ${data.run.n}: пользователь вернул ` +
+    `его ${whom(data.run)}`)
   const run = { ...data.run, returns: 0 }
   const back: ExecutionData = { ...data, step: 'executor', run }
   return await returnReport(ctx, back, data.run.problems ?? [], comment)

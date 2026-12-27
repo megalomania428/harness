@@ -1,6 +1,6 @@
 // cspell:ignore gpgsign NOSYSTEM PREC sessiond subagents unref USERPROFILE
 // cspell:ignore Ревью регламента
-// cspell:ignore Скаут спеке спеки
+// cspell:ignore Скаут спеке спеки Доработчик спека
 // The stand framework: the files of one scenario, the drivers of pi-web, of a terminal
 // Pi in the RPC mode and of its TUI under tmux, and the node:test wrapper of a
 // scenario. It runs inside the stand image, see scripts/stand.sh: MS_STAND_PREFIX names
@@ -31,6 +31,8 @@ export const SCOUT_HEAD = 'Скаут: поиск фактов'
 export const SCOUT_PREC_HEAD = 'Скаут: прецеденты'
 export const REVIEW_HEAD = 'Ревью спеки'
 export const EXEC_HEAD = 'Исполнитель: выполнение спеки'
+export const CHECK_HEAD = 'Архитектор: проверка результата'
+export const FIXER_HEAD = 'Доработчик: спека исправлений'
 export const ANSWERS = 'Ответы человека на твои вопросы'
 export const RESUMED = 'Прогон продолжен после паузы'
 export const DEFAULT_WAIT_MS = 90_000

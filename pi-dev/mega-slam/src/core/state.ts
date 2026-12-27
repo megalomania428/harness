@@ -195,6 +195,8 @@ export interface RunState extends RunIdentity {
   contractWrites?: ContractWrite[]
   // An accepted answer until its stage handled it, so a restart cannot lose it.
   inbox?: { stage: string, answer: AgentAnswer }
+  // The stops of agents until the stages that asked them handled them, as inbox.
+  stops?: Array<{ stage: string, agentKey: string, ended: boolean }>
   // What a stage handler asked for, saved with its new data and done after it.
   outbox?: StageEffect[]
   counters: { questions: number, assignments: number, prompts: number }
