@@ -13,6 +13,7 @@ import { isDirectory, isFile, pathExists, pathStats } from '../../paths.ts'
 import { writeReviewBundle } from '../../review-bundle.ts'
 import { snapshotTree } from '../../snapshot.ts'
 import { baseHashes, manifest, writeReplaceDiff } from '../../spec-files.ts'
+import type { FinalData } from './final.ts'
 import type { CheckState } from './fix.ts'
 // The exit of spec-review and the input of execution: the approved version of the spec.
 export interface ApprovedSpec {
@@ -24,10 +25,11 @@ export interface WorkerAnswer {
   summary: string
   report_path: string
 }
-// A spec of fixes of the architect or of an amendment and the fixer it goes to.
+// A spec of fixes of the architect or of an amendment and the fixer it goes to; one of
+// the final review goes to the executor, which has no complexity.
 export interface FixSpec {
   path: string
-  complexity: 'simple' | 'complex'
+  complexity?: 'simple' | 'complex'
   feedback: string
 }
 // A launch of the executor or the fixer and what the regulation found in the work tree
@@ -49,10 +51,12 @@ export interface ExecutorRun {
   problems?: string[]
   // The log of the full check on the snapshot after the latest accepted answer.
   fullCheck?: string
-  // A fixer run: its spec of fixes and the manifest of the attachments of that spec at
-  // the launch, '' without them.
+  // A run by a spec of fixes: the spec and the manifest of its attachments at the
+  // launch, '' without them.
   fix?: FixSpec
   manifest?: string
+  // The executor runs the spec of fixes of the final review; otherwise a fixer does.
+  executor?: true
   // An amendment stopped the run before its answer.
   stopped?: boolean
   // What the architect sent the run back for, until its next check: a model that
@@ -62,9 +66,10 @@ export interface ExecutorRun {
 export interface ExecutionData {
   // 'executor' is a turn of the executor or the fixer, 'report' an answer before its
   // check, 'rejected' waits for the human by a form. 'architect' is a turn of the check
-  // by the architect; the steps after it are those of fix.ts.
+  // by the architect; the steps after it are those of fix.ts. 'final' is the final
+  // review of final.ts, 'reviewed' the work it passed.
   step: 'executor' | 'report' | 'architect' | 'rejected' | 'research' | 'missing' |
-  'stalled' | 'refused' | 'waiting' | 'limit' | 'accepted' | 'stopping'
+  'stalled' | 'refused' | 'waiting' | 'limit' | 'stopping' | 'final' | 'reviewed'
   spec: ApprovedSpec & { version: string }
   t0: string
   // The snapshot the architect last checked, T0 before the first check: the start of
@@ -79,6 +84,9 @@ export interface ExecutionData {
   diffs: number
   run: ExecutorRun
   check?: CheckState
+  final?: FinalData
+  // The tree the final review passed, for the commit.
+  approved?: { snapshot: string, diff: string }
 }
 export const EXECUTOR_PURPOSE = 'execution:executor'
 const SPEC_RE = /^spec-v([0-9]{2})\.md$/
@@ -251,14 +259,17 @@ export async function stemSet (stem: string): Promise<string> {
 async function specSet (runDir: string, version: string): Promise<string> {
   return await stemSet(specPart(runDir, version, ''))
 }
+export function isFixer (run: ExecutorRun): boolean {
+  return run.fix !== undefined && run.executor !== true
+}
 // The genitive name of the role of a run for the ledger.
 export function whose (run: ExecutorRun): string {
-  return run.fix === undefined ? 'исполнителя' : 'доработчика'
+  return isFixer(run) ? 'доработчика' : 'исполнителя'
 }
-function executorModels (ctx: StageContext): string[] {
+export function executorModels (ctx: StageContext): string[] {
   return (ctx.state.setup?.models.executor ?? []).map(modelArgument)
 }
-function launch (ctx: StageContext, runs: number, model: string): ExecutorRun {
+export function launch (ctx: StageContext, runs: number, model: string): ExecutorRun {
   const n = pad2(runs)
   return {
     n,
@@ -281,10 +292,10 @@ export function returnPreface (
   run: ExecutorRun, feedback: string, replaced = false
 ): string {
   // Only the executor checks the base of the attachments before it copies them.
-  const done = run.fix === undefined
-    ? 'Уже сделанное не переделывать: сверка базы вложений теперь не совпадёт, и это ' +
+  const done = isFixer(run)
+    ? 'Уже сделанное не переделывать.'
+    : 'Уже сделанное не переделывать: сверка базы вложений теперь не совпадёт, и это ' +
       'не повод для BLOCKED.'
-    : 'Уже сделанное не переделывать.'
   const head = replaced
     ? 'Архитектор вернул работу прежней модели этого запуска, она отказала, а ' +
       'расхождение отчёта с артефактами или diff осталось.'
@@ -310,22 +321,35 @@ export async function requestExecutor (
   if (!await pathExists(data.run.logsDir)) {
     await mkdir(data.run.logsDir, { recursive: true })
   }
+  const fix = data.run.fix
+  const paths = { report_path: data.run.reportPath, logs_dir: data.run.logsDir }
   await ctx.request({
     role: 'executor',
     model: data.run.model,
-    template: { stage: 'execution', name: 'executor-spec' },
-    data: {
-      spec_set: await specSet(ctx.state.runDir, data.spec.version),
-      report_path: data.run.reportPath,
-      logs_dir: data.run.logsDir,
-      launch_note: launchNote(data.run.n)
-    },
+    ...(fix === undefined
+      ? {
+          template: { stage: 'execution', name: 'executor-spec' },
+          data: {
+            spec_set: await specSet(ctx.state.runDir, data.spec.version),
+            ...paths,
+            launch_note: launchNote(data.run.n)
+          }
+        }
+      // The spec of fixes of the final review is a turn of stage 4.
+      : {
+          template: { stage: 'execution', name: 'executor-fix' },
+          data: {
+            fix_spec_set: await stemSet(fix.path.replace(/\.md$/, '')), ...paths
+          },
+          stageNo: '4'
+        }),
     purpose: EXECUTOR_PURPOSE,
     ...(revive ? { revive } : {}),
     ...(preface === undefined ? {} : { preface })
   })
+  const spec = fix === undefined ? '' : `, ${basename(fix.path)}`
   await ctx.ledger.event(preface === undefined
-    ? `запуск исполнителя ${data.run.n}: ${data.run.model}`
+    ? `запуск исполнителя ${data.run.n}: ${data.run.model}${spec}`
     : `возврат исполнителю ${data.run.n}: ${data.run.model}`)
 }
 // The stage cannot send the spec back to review, so a refused start waits for the
@@ -458,13 +482,17 @@ export async function replaceExecutor (
     return undefined
   }
   // The failed launch may have edited the spec as well; a replacement gets only the
-  // approved text, as the first launch did.
+  // approved text, as the first launch did. A run by a spec of fixes follows the
+  // approved spec already carried out, which nothing compares any more.
+  const { fix, executor, manifest: attached, returned } = data.run
   const spec = data.spec.path
   // A spec the regulation cannot reach or read cannot show the approved SHA256 either;
   // no error of the check leaves the handler, so the run pauses for continue.
-  const sha256 = await isFile(spec)
-    .then(async (file) => file ? await fileSha256(spec) : '')
-    .catch(() => '')
+  const sha256 = fix !== undefined
+    ? data.spec.sha256
+    : await isFile(spec)
+      .then(async (file) => file ? await fileSha256(spec) : '')
+      .catch(() => '')
   if (sha256 !== data.spec.sha256) {
     await ctx.ledger.event(`${failed}; ${spec} изменена после одобрения, замены нет`)
     return undefined
@@ -474,7 +502,9 @@ export async function replaceExecutor (
     ...data,
     model: next,
     executorRuns: runs,
-    run: { ...launch(ctx, runs, models[next]), returned: data.run.returned }
+    run: {
+      ...launch(ctx, runs, models[next]), returned, fix, executor, manifest: attached
+    }
   }
   await ctx.ledger.event(`${failed}; его заменяет ${models[next]}`)
   await requestExecutor(ctx, updated, replacedPreface(updated.run))

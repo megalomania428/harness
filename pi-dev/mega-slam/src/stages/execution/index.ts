@@ -3,6 +3,10 @@ import {
   EXECUTOR_PURPOSE, finishExecutor, replaceExecutor, startExecutor, type ExecutionData
 } from './executor.ts'
 import {
+  finalAmendContext, finalAmended, finalAnswer, finalFailed, finalForm, finalFormAnswer,
+  finalHuman, finalSettled
+} from './final.ts'
+import {
   ARCHITECT, FIXER_PURPOSE, agentStopped, amendContext, amendSettled, amended,
   checkAnswer, checkForm, checkFormAnswer, checkHuman, released, replaceFixer,
   researchAnswer, researchFailure
@@ -10,37 +14,55 @@ import {
 import {
   REPORT_FORM, checkExecutorReport, reportForm, reportFormAnswer
 } from './report.ts'
-// Stage 3 of the skill: the approved spec goes to the executor from the snapshot T0, the
-// architect checks each run and sends specs of fixes to the fixer until it accepts.
+// Stage 3 of the skill: the approved spec goes to the executor from the snapshot T0,
+// the architect checks each run and sends specs of fixes to the fixer until it accepts.
+// Stage 4, the final review of final.ts, goes on in the same stage.
+function inReview (data: ExecutionData): boolean {
+  return data.step === 'final' || data.step === 'reviewed'
+}
+// The tags of the questions of the human in the final review.
+const FINAL_QUESTION = /^(ask|limit)-4-/
 const amendedAction: NonNullable<Stage['onAmendAction']> = async (ctx, raw, action) =>
-  await released(ctx, await amended(ctx, raw, action))
+  (raw as ExecutionData).final === undefined
+    ? await released(ctx, await amended(ctx, raw, action))
+    : await finalAmended(ctx, raw, action)
 const amendedSettled: NonNullable<Stage['onAmendSettled']> = async (ctx, raw, action) =>
-  await released(ctx, await amendSettled(ctx, raw, action))
+  (raw as ExecutionData).final === undefined
+    ? await released(ctx, await amendSettled(ctx, raw, action))
+    : await finalSettled(ctx, raw, action)
 export const executionStage: Stage = {
   id: 'execution',
   enter: startExecutor,
   onAnswer: async (ctx, raw, answer) => {
     const data = raw as ExecutionData
+    if (inReview(data)) return await finalAnswer(ctx, data, answer)
     if (answer.purpose === ARCHITECT) return await checkAnswer(ctx, data, answer)
     if (answer.purpose === EXECUTOR_PURPOSE || answer.purpose === FIXER_PURPOSE) {
       return await checkExecutorReport(ctx, await finishExecutor(ctx, data, answer))
     }
     return await researchAnswer(ctx, data, answer)
   },
-  onHuman: async (ctx, raw, tag, answers) =>
-    await checkHuman(ctx, raw as ExecutionData, tag, answers),
+  onHuman: async (ctx, raw, tag, answers) => {
+    const data = raw as ExecutionData
+    return FINAL_QUESTION.test(tag)
+      ? await finalHuman(ctx, data, tag, answers)
+      : await checkHuman(ctx, data, tag, answers)
+  },
   form: async (ctx, raw, tag) => {
     const data = raw as ExecutionData
     if (tag === REPORT_FORM) return await reportForm(ctx, data)
-    return await checkForm(ctx, data, tag)
+    if (tag.startsWith('check:')) return await checkForm(ctx, data, tag)
+    return await finalForm(ctx, data, tag)
   },
   onForm: async (ctx, raw, tag, value) => {
     const data = raw as ExecutionData
     if (tag === REPORT_FORM) return await reportFormAnswer(ctx, data, value)
-    return await checkFormAnswer(ctx, data, tag, value)
+    if (tag.startsWith('check:')) return await checkFormAnswer(ctx, data, tag, value)
+    return await finalFormAnswer(ctx, data, tag, value)
   },
   onFailure: async (ctx, raw, failure) => {
     const data = raw as ExecutionData
+    if (inReview(data)) return await finalFailed(ctx, data, failure)
     if (failure.purpose === EXECUTOR_PURPOSE) {
       return await replaceExecutor(ctx, data, failure)
     }
@@ -48,7 +70,9 @@ export const executionStage: Stage = {
     if (failure.purpose === ARCHITECT) return undefined
     return await researchFailure(ctx, data, failure)
   },
-  amendContext,
+  amendContext: (ctx, raw) => (raw as ExecutionData).final === undefined
+    ? amendContext(ctx, raw)
+    : finalAmendContext(ctx, raw),
   onAmendAction: amendedAction,
   onAmendSettled: amendedSettled,
   onAgentStopped: async (ctx, raw, agentKey, ended) =>

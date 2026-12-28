@@ -40,17 +40,22 @@ export function overLimit (host: CycleHost): boolean {
   return host.cycle.steps >= host.cycle.limit
 }
 // The cycle stands until the human allows more rounds; the step it holds goes on then.
+// ahead names the step held: with a quorum of the reviewers the question says it comes.
 export async function askLimit<T extends CycleHost> (
-  ctx: StageContext, stageNo: string, host: T, from: From
+  ctx: StageContext, stageNo: string, host: T, from: From, ahead?: string
 ): Promise<T> {
   const steps = String(host.cycle.steps)
-  const open = quorum(host).open
-  const left = open.length === 0 ? 'нет, кворума нет' : open.join(', ')
+  const { open, ok } = quorum(host)
+  const ready = ahead !== undefined && ok
+  const none = ready ? 'нет, кворум редакции есть' : 'нет, кворума нет'
+  const left = open.length === 0 ? none : open.join(', ')
   const tag = `limit-${stageNo}-${pad2(host.cycle.steps)}`
+  const passed = `Цикл ревью этапа ${stageNo} прошёл ${steps} раундов`
   const question: Question = {
     id: 'limit',
-    question: `Цикл ревью этапа ${stageNo} прошёл ${steps} раундов без кворума. ` +
-      'Продолжать?',
+    question: ready
+      ? `${passed}, впереди ${ahead}. Продолжать?`
+      : `${passed} без кворума. Продолжать?`,
     detail: `Открытые замечания: ${left}. Свой ответ – только число раундов, ` +
       'другой текст – не продолжать.',
     options: [
@@ -61,7 +66,7 @@ export async function askLimit<T extends CycleHost> (
   await ctx.ledger.event(`этап ${stageNo}: лимит ${String(host.cycle.limit)} раундов ` +
     `цикла – вопрос человеку, открытые замечания: ${left}`)
   await ctx.ask(`Лимит раундов цикла ревью, этап ${stageNo}`, [question], tag)
-  return { ...host, cycle: { ...host.cycle, held: from, asked: tag } }
+  return { ...host, cycle: { ...host.cycle, held: from, ahead, asked: tag } }
 }
 // The rounds the answer allows, zero for none. The Custom text counts only as a whole
 // number: digits among other words, as in a date, allow nothing.
@@ -70,6 +75,13 @@ export function allowed (answers: Answers): number {
   const custom = (answer?.custom ?? '').trim()
   if (custom !== '') return /^\d+$/.test(custom) ? Number(custom) : 0
   return (answer?.values ?? []).includes(MORE) ? ROUND_LIMIT : 0
+}
+// Stage 4 takes the human as away and keeps no count, so data without it stays as is.
+export async function recount<T extends { presence?: Presence }> (
+  ctx: StageContext, stageNo: string, data: T, round: 'add' | 'reset'
+): Promise<T> {
+  if (data.presence === undefined) return data
+  return { ...data, presence: await counted(ctx, stageNo, data.presence, round) }
 }
 // Why the quorum may not leave yet: an amendment in the queue may replace the version,
 // and a stop of the latest one holds it until the next.

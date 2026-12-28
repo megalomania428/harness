@@ -1,4 +1,4 @@
-// cspell:ignore ревью ревьюер ревьюеру
+// cspell:ignore ревью ревьюер ревьюера ревьюеру ревьюером
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { pad2 } from '../../core/fs.ts'
@@ -15,6 +15,18 @@ export interface Reviewer {
   model: string
   // The model part in the names of the files of the reviewer.
   name: string
+}
+// How the texts of the regulation name a participant of a round by its role.
+export interface Noun {
+  one: string
+  of: string
+  to: string
+  by: string
+}
+export function nounOf (role: Role): Noun {
+  return role === 'expert'
+    ? { one: 'эксперт', of: 'эксперта', to: 'эксперту', by: 'экспертом' }
+    : { one: 'ревьюер', of: 'ревьюера', to: 'ревьюеру', by: 'ревьюером' }
 }
 export interface ReviewFiles {
   plan: string

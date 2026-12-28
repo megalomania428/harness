@@ -8,7 +8,8 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  ARCH_HEAD, CHECK_HEAD, EXEC_HEAD, FIXER_HEAD, type Session
+  ARCH_HEAD, CHECK_HEAD, EXEC_FIX_HEAD, EXEC_HEAD, EXPERT_HEAD, EXPERT_RECHECK_HEAD,
+  FINAL_ARCH_HEAD, FINAL_HEAD, FINAL_RECHECK_HEAD, FIXER_HEAD, type Session
 } from '../lib/harness.ts'
 import type { Rule } from '../lib/provider.ts'
 export interface ExecutionData {
@@ -25,6 +26,7 @@ export interface ExecutionData {
     reportPath: string
     fix?: { path: string, complexity: string }
   }
+  approved?: { snapshot: string, diff: string }
 }
 // The executor of the kind; the check by the architect holds, so the scenarios of the
 // executor end at its turn.
@@ -44,19 +46,47 @@ export function rules (kind: string): Rule[] {
     { id: 'check-hold', role: 'architect', has: CHECK_HEAD, hold: 'check' }
   ]
 }
+// The two rules of an agent whose turn is a tool call and then its answer.
+function turn (id: string, rule: Omit<Rule, 'id' | 'phase'>): Rule[] {
+  return [
+    { id: `${id}-go`, phase: 'start', ...rule },
+    { id: `${id}-done`, phase: 'after', ...rule }
+  ]
+}
 // The check by the architect sends a spec of fixes to the simple fixer and accepts the
-// run of the fixer; it comes before the hold of rules.
+// run of the fixer; it comes before the hold of rules. The reviewers of the final
+// review hold, so the scenario ends at its first round.
 export function fixRules (): Rule[] {
-  const fixer = { role: 'fixer', has: FIXER_HEAD, dynamic: 'fixer' } as const
   return [
     { id: 'check', role: 'architect', has: CHECK_HEAD, kind: 'check' },
-    { id: 'fix-go', phase: 'start', ...fixer },
-    { id: 'fix-done', phase: 'after', ...fixer },
+    ...turn('fix', { role: 'fixer', has: FIXER_HEAD, dynamic: 'fixer' }),
+    { id: 'final-hold', role: 'reviewer', has: FINAL_HEAD, hold: 'final' },
+    ...rules('')
+  ]
+}
+// The architect accepts every run, the reviewers approve, the expert gives one remark
+// of the severity, the architect of the final review sends it to the executor and the
+// recheck takes the fix. They come before the rules without a heading.
+export function finalRules (severity: string): Rule[] {
+  const final = { dynamic: 'final' } as const
+  return [
+    { id: 'accept', role: 'architect', has: CHECK_HEAD, json: { result: 'accept' } },
+    { id: 'final-arch', role: 'architect', has: FINAL_ARCH_HEAD, kind: 'final' },
+    ...turn('rev-recheck',
+      { role: 'reviewer', has: FINAL_RECHECK_HEAD, kind: 'recheck', ...final }),
+    ...turn('exp-recheck',
+      { role: 'expert', has: EXPERT_RECHECK_HEAD, kind: 'recheck', ...final }),
+    ...turn('final-rev',
+      { role: 'reviewer', has: FINAL_HEAD, kind: 'approve', ...final }),
+    ...turn('final-exp',
+      { role: 'expert', has: EXPERT_HEAD, kind: severity, ...final }),
+    ...turn('exec-fix', { role: 'executor', has: EXEC_FIX_HEAD, dynamic: 'fixer' }),
     ...rules('')
   ]
 }
 export const PASSED = 'запрос архитектору на проверку: исполнитель 01'
 export const ACCEPTED = 'работа принята архитектором: доработчик 01'
+export const FINAL_ROUND = 'этап 4, раунд 01: финальное ревью'
 // The request of the check goes to the ledger before the core saves the step.
 export async function passed (s: Session): Promise<void> {
   await s.line(PASSED, 240_000)

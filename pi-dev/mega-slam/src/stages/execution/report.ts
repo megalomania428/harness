@@ -4,7 +4,7 @@ import { basename, isAbsolute, join } from 'node:path'
 import type { FormContext, StageContext, StageStep } from '../../core/stage.ts'
 import { isDirectory, isFile } from '../../paths.ts'
 import {
-  whose, type ExecutionData, type ExecutorRun, type WorkerAnswer
+  isFixer, whose, type ExecutionData, type ExecutorRun, type WorkerAnswer
 } from './executor.ts'
 import { checkNext, requestWorker, withCheck } from './fix.ts'
 // A turn of the executor or the fixer as the report check sees it.
@@ -42,7 +42,7 @@ const LOG_REF_RE = new RegExp(`(?<![.:${PATH_CHARS}])[.${PATH_CHARS}]*\\.log` +
 const LATER = 'Отложить'
 // The dative name of the role of a run for the form.
 function whom (run: ExecutorRun): string {
-  return run.fix === undefined ? 'исполнителю' : 'доработчику'
+  return isFixer(run) ? 'доработчику' : 'исполнителю'
 }
 // What the agent left unreadable is its contradiction, not a failure of the stage.
 async function attempt<T> (action: () => Promise<T>): Promise<T | Error> {

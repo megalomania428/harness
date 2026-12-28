@@ -28,6 +28,8 @@
   "core/16-stop-executor.web.test.ts": 14,
   "execution/executor-run-1.tui.test.ts": 19,
   "execution/executor-run-2.web.test.ts": 16,
+  "execution/final-review-1.tui.test.ts": 35,
+  "execution/final-review-2.web.test.ts": 22,
   "execution/fix-cycle-1.tui.test.ts": 24,
   "execution/fix-cycle-2.web.test.ts": 17,
   "execution/report-check-1.tui.test.ts": 22,

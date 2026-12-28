@@ -37,6 +37,14 @@ export async function inquiryProblems (
   const text = await readFile(path, 'utf8')
   return text.trim() === '' ? [`файл вопросов инспекции ${path} пуст`] : []
 }
+export async function consultProblems (
+  path: string, expected: string
+): Promise<string[]> {
+  if (path !== expected) return [`question_path ${path}: ожидался ${expected}`]
+  if (!await isFile(path)) return [`нет файла вопроса консультации ${path}`]
+  const text = await readFile(path, 'utf8')
+  return text.trim() === '' ? [`файл вопроса консультации ${path} пуст`] : []
+}
 // The spec of fixes an answer names: the path of the turn, a file that is not empty.
 export async function fixSpecProblems (
   path: string, expected: string

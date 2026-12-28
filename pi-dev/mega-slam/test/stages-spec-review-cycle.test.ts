@@ -1,16 +1,20 @@
 // cspell:ignore воспроизводится reclosed
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import type { RequestSpec, StageContext } from '../src/core/stage.ts'
+import type { AgentFailure, RequestSpec, StageContext } from '../src/core/stage.ts'
 import {
-  absorb, consultOver, cycleState, fullRoundState, plan, quorum, startRecheck,
-  verdictOf, type CycleConfig, type CycleHost
+  absorb, batchAnswer, batchFailure, consultOver, cycleState, EXPERT, fullRoundState,
+  plan, quorum, recheckSince, startRecheck, verdictOf, type CycleConfig, type CycleHost
 } from '../src/stages/spec-review/cycle.ts'
 import { decisionProblems, needsFix } from '../src/stages/spec-review/decisions.ts'
 import {
-  deferFixes, emptyRemarkDb, type Mark, type Remark, type RemarkDecision,
-  type RemarkStatus, type Severity
+  deferFixes, emptyRemarkDb, recordDecisions, type Mark, type Remark,
+  type RemarkDecision, type RemarkStatus, type Severity
 } from '../src/stages/spec-review/remarks.ts'
+import { DECLINED, SUBAGENTS } from '../src/stages/spec-review/run.ts'
 const SPEC = '/run/spec-v02.md'
 const WORKER = 'review-2-01-worker.md:1'
 // A remark of worker's round 1 file with one decision of the architect, if any.
@@ -123,9 +127,9 @@ const CONFIG: CycleConfig = {
   recheck: { stage: 'spec-review', name: 'reviewer-recheck' },
   recheckData: ['spec_set']
 }
-function fakeContext (sent: RequestSpec[]): StageContext {
+function fakeContext (sent: RequestSpec[], runDir = '/run'): StageContext {
   return {
-    state: { runDir: '/run' },
+    state: { runDir },
     ledger: { event: async () => {} },
     request: async (spec: RequestSpec) => { sent.push(spec) }
   } as unknown as StageContext
@@ -504,4 +508,302 @@ void test('a full round of the version takes its INFO off the unchecked', () => 
   const next = absorb({ ...taken.host, cycle }, 'decided')
   assert.deepEqual(next.unchecked, [])
   assert.deepEqual(plan(next.host, 'decided', 0, next.unchecked).deferred, [])
+})
+// The host after the academy of the expert lead, whose remark is the only one.
+function academy (remarks: Remark[]): CycleHost {
+  const found = host(remarks.map((item) => ({ ...item, author: `${EXPERT}lead` })))
+  return {
+    ...found,
+    experts: [{
+      model: 'fake/lead:high',
+      name: 'lead',
+      review: '/run/review-4-02-lead.md',
+      state: 'done',
+      verdict: 'REVISE'
+    }]
+  }
+}
+function checkedByExpert (of: CycleHost): CycleHost {
+  return { ...of, cycle: { ...of.cycle, expertChecks: [WORKER] } }
+}
+void test('a full round keeps the version before a fix of an expert CRIT', () => {
+  const numbered = (n: number, item: Remark): Remark =>
+    ({ ...item, id: `review-4-02-lead.md:${String(n)}` })
+  const of = academy([
+    numbered(1, remark('CRIT', 'accepted', {})),
+    numbered(2, { ...remark('CRIT', 'done', {}), severity: 'WARN' }),
+    numbered(3, remark('CRIT', 'rejected', { decision: 'reject' })),
+    numbered(4, remark('WARN', 'accepted', {})),
+    numbered(5, remark('CRIT', 'done', {}))
+  ])
+  const reviewer = { ...remark('CRIT', 'accepted', {}), id: 'review-4-01-lead.md:1' }
+  of.db.remarks.push(reviewer)
+  of.cycle.since = { 'review-4-02-lead.md:5': '/run/spec-v00.md' }
+  of.cycle.checked = '/run/spec-v01.md'
+  assert.deepEqual(fullRoundState(of, '/run/spec-v02-changes.diff').since, {
+    'review-4-02-lead.md:1': '/run/spec-v01.md',
+    'review-4-02-lead.md:2': '/run/spec-v01.md',
+    'review-4-02-lead.md:5': '/run/spec-v00.md'
+  })
+})
+void test('a fixed CRIT of an expert takes a full round only without its recheck', () => {
+  const fixed = academy([remark('CRIT', 'accepted', {})])
+  assert.equal(plan(fixed, 'decided', 0, []).step.kind, 'recheck')
+  assert.equal(plan(checkedByExpert(fixed), 'decided', 0, []).step.kind, 'full')
+  const gone = academy([remark('CRIT', 'accepted', {})])
+  for (const expert of gone.experts ?? []) expert.state = 'failed'
+  assert.equal(plan(gone, 'decided', 0, []).step.kind, 'full')
+  const raised = academy([remark('CRIT', 'accepted', {})])
+  raised.db.remarks[0].id = 'recheck-4-02-01-lead.md:1'
+  assert.equal(plan(raised, 'decided', 0, []).step.kind, 'full')
+})
+void test('a fixed expert CRIT waiting after a round needs its recheck or a round',
+  () => {
+    const waiting = academy([remark('CRIT', 'done', {})])
+    assert.equal(plan(waiting, 'collected', 0, []).step.kind, 'recheck')
+    assert.equal(plan(checkedByExpert(waiting), 'collected', 0, []).step.kind, 'full')
+    assert.equal(plan(checkedByExpert(waiting), 'collected', 1, []).step.kind,
+      'architect')
+  })
+void test('a rejected expert CRIT or WARN is disputed by itself, an INFO is not', () => {
+  for (const severity of ['CRIT', 'WARN'] as const) {
+    const taken = absorb(academy([
+      remark(severity, 'rejected', { decision: 'reject' })
+    ]), 'decided')
+    assert.equal(taken.host.db.remarks[0].status, 'disputed', severity)
+    assert.ok(taken.host.cycle.disputes[0].question.endsWith(
+      'Отклонено замечание академии.'), severity)
+  }
+  const info = absorb(academy([
+    remark('INFO', 'rejected', { decision: 'reject' })
+  ]), 'decided')
+  assert.equal(info.host.cycle.disputes.length, 0)
+  const own = absorb(host([remark('CRIT', 'rejected', { decision: 'reject' })]),
+    'decided')
+  assert.equal(own.host.cycle.disputes.length, 0)
+})
+// The architect rejects again after the consultation of the dispute.
+function rejectedTwice (of: CycleHost): CycleHost {
+  const disputed = consultOver(absorb(of, 'decided').host, WORKER)
+  disputed.db.remarks[0].history.push({
+    kind: 'decision',
+    source: 'architect-4-02',
+    decision: { id: WORKER, decision: 'reject', reason: 'не бывает' }
+  })
+  disputed.db.remarks[0].status = 'rejected'
+  return absorb({ ...disputed, cycle: { ...disputed.cycle, disputes: [] } },
+    'decided').host
+}
+void test('a confirmed rejection of an expert CRIT waits for an answer to it', () => {
+  const rejected = (): Remark => remark('CRIT', 'rejected', { decision: 'reject' })
+  const crit = rejectedTwice(academy([rejected()]))
+  assert.equal(crit.db.remarks[0].status, 'rejected')
+  assert.deepEqual(crit.cycle.confirmed, [WORKER])
+  const warn = rejectedTwice(
+    academy([remark('WARN', 'rejected', { decision: 'reject' })]))
+  assert.equal(warn.db.remarks[0].status, 'settled')
+  // A mark of the recheck before the rejection answers nothing.
+  const marked = rejected()
+  marked.history.splice(1, 0, {
+    kind: 'mark', source: 'recheck-4-02-01-lead.md', mark: 'NOT ADDRESSED', text: ''
+  })
+  const before = rejectedTwice(checkedByExpert(academy([marked])))
+  assert.equal(before.db.remarks[0].status, 'rejected')
+})
+void test('a full round decides a CRIT its expert has answered about', () => {
+  for (const answered of [true, false]) {
+    const lowered = remark('CRIT', 'accepted', { severity: 'WARN' })
+    lowered.severity = 'WARN'
+    lowered.history.push({
+      kind: 'mark', source: 'review-4-03-worker.md', mark: 'ADDRESSED', text: ''
+    })
+    const of = academy([lowered])
+    const taken = absorb(answered ? checkedByExpert(of) : of, 'collected')
+    assert.equal(taken.host.db.remarks[0].status, answered ? 'addressed' : 'done')
+  }
+})
+void test('an expert and a reviewer of one model recheck in files of their own',
+  async () => {
+    const sent: RequestSpec[] = []
+    const of = academy([remark('CRIT', 'accepted', {})])
+    const reviewer = {
+      ...remark('WARN', 'accepted', {}), id: 'review-4-01-lead.md:1', author: 'lead'
+    }
+    const both = { ...of, db: { ...of.db, remarks: [...of.db.remarks, reviewer] } }
+    const config = { ...CONFIG, expert: { stage: 'execution', name: 'expert-recheck' } }
+    const done = await startRecheck(fakeContext(sent), both, both.db.remarks,
+      '/run/diff-02-from-01.patch', config)
+    assert.deepEqual(sent.map((spec) => spec.role), ['expert', 'reviewer'])
+    assert.deepEqual(sent.map((spec) => spec.template.name),
+      ['expert-recheck', 'reviewer-recheck'])
+    const members = done.host.cycle.batch?.members ?? []
+    assert.equal(new Set(members.map((item) => item.path)).size, 2)
+    assert.equal(new Set(sent.map((spec) => spec.purpose)).size, 2)
+    assert.ok(members.every((item) => item.name === 'lead'))
+  })
+void test('a full round keeps a rejected expert CRIT only before an answer to it', () => {
+  for (const answered of [false, true]) {
+    const rejected = marked(remark('CRIT', 'settled', { decision: 'reject' }),
+      'review-4-03-worker.md', 'ACCEPTED_REJECTION')
+    const of = academy([rejected])
+    of.cycle.confirmed = [WORKER]
+    const taken = absorb(answered ? checkedByExpert(of) : of, 'collected')
+    assert.equal(taken.host.db.remarks[0].status, answered ? 'settled' : 'rejected')
+    assert.equal(plan(taken.host, 'collected', 0, []).step.kind,
+      answered ? 'exit' : 'recheck')
+  }
+})
+void test('a lowered CRIT stays accepted with no mark on its fix or a refusal', () => {
+  for (const marks of [[], ['NOT ADDRESSED']] as const) {
+    const lowered = remark('CRIT', 'accepted', { severity: 'WARN' })
+    lowered.severity = 'WARN'
+    for (const mark of marks) marked(lowered, 'review-2-02-lead.md', mark)
+    const first = absorb(host([lowered]), 'collected')
+    assert.equal(first.host.db.remarks[0].status, 'accepted')
+    const again = absorb(first.host, 'collected')
+    assert.equal(again.host.db.remarks[0].status, 'accepted')
+    assert.equal(plan(again.host, 'collected', 0, []).step.kind, 'architect')
+  }
+})
+const EXPERTS: CycleConfig = {
+  ...CONFIG, expert: { stage: 'execution', name: 'expert-recheck' }
+}
+const OTHER = 'review-4-02-worker.md:1'
+// The experts lead and worker found a CRIT each, both accepted into the line K01.
+function twoExperts (
+  first: Partial<Remark> = {}, second: Partial<Remark> = {}
+): CycleHost {
+  const of = academy([{ ...remark('CRIT', 'accepted', {}), ...first }])
+  const other: Remark = {
+    ...remark('CRIT', 'accepted', {}),
+    id: OTHER,
+    author: `${EXPERT}worker`,
+    ...second
+  }
+  const worker = {
+    model: 'fake/worker:medium',
+    name: 'worker',
+    review: '/run/review-4-02-worker.md',
+    state: 'done'
+  }
+  return {
+    ...of,
+    db: { ...of.db, remarks: [...of.db.remarks, other] },
+    experts: [...of.experts ?? [], worker]
+  }
+}
+// The architect joins both CRITs in one line of criteria.md and then rejects them.
+function rejectedTogether (): CycleHost {
+  const of = twoExperts({ criterion: undefined }, { criterion: undefined })
+  const accept = (id: string, property: string): RemarkDecision =>
+    ({ id, decision: 'accept', reason: 'верно', property, scope: 'вся' })
+  const accepted = recordDecisions(of.db,
+    [accept(WORKER, 'данные'), accept(OTHER, 'K01')], 'architect-4-02')
+  assert.deepEqual(accepted.db.remarks.map((item) => item.criterion), [1, 1])
+  const rejected = recordDecisions(accepted.db, [WORKER, OTHER].map((id) =>
+    ({ id, decision: 'reject', reason: 'довод' })), 'architect-4-03')
+  assert.deepEqual(rejected.problems, [])
+  return { ...of, db: rejected.db }
+}
+void test('one expert rechecks the CRIT of one criteria line two experts found',
+  async () => {
+    for (const [of, expected] of [
+      [twoExperts(), [[WORKER, OTHER]]],
+      [twoExperts({}, { criterion: 2 }), [[WORKER], [OTHER]]],
+      [twoExperts({ criterion: undefined }, { criterion: undefined }),
+        [[WORKER], [OTHER]]],
+      [rejectedTogether(), [[WORKER], [OTHER]]]
+    ] as const) {
+      const sent: RequestSpec[] = []
+      const done = await startRecheck(fakeContext(sent), of, of.db.remarks,
+        '/run/diff-02-from-01.patch', EXPERTS)
+      const members = done.host.cycle.batch?.members ?? []
+      assert.deepEqual(members.map((item) => item.ids), expected)
+      assert.deepEqual(sent.map((spec) => spec.role), expected.map(() => 'expert'))
+      assert.equal(sent[0].model, 'fake/lead:high')
+    }
+  })
+async function fails (ctx: StageContext, of: CycleHost, n: number): Promise<CycleHost> {
+  const member = of.cycle.batch?.members[n]
+  assert.ok(member !== undefined)
+  const failure = { agentKey: member.model, purpose: member.purpose, reason: 'нет' }
+  const result = await batchFailure(ctx, of, failure, EXPERTS)
+  assert.ok(result !== undefined)
+  return result.host
+}
+void test('a failed expert of a joined CRIT leaves the turn to the other', async () => {
+  const sent: RequestSpec[] = []
+  const ctx = fakeContext(sent)
+  const of = twoExperts()
+  const started = await startRecheck(ctx, of, of.db.remarks,
+    '/run/diff-02-from-01.patch', EXPERTS)
+  const failed = await fails(ctx, started.host, 0)
+  await startRecheck(ctx, failed, [failed.db.remarks[1]],
+    '/run/diff-02-from-01.patch', EXPERTS)
+  assert.deepEqual(sent.map((spec) => [spec.role, spec.model]),
+    [['expert', 'fake/lead:high'], ['expert', 'fake/worker:medium']])
+})
+void test('experts that failed have checked nothing of the version', async () => {
+  const runDir = await mkdtemp(join(tmpdir(), 'mega-slam-cycle-'))
+  try {
+    const ctx = fakeContext([], runDir)
+    const of = twoExperts({}, { criterion: 2 })
+    const started = await startRecheck(ctx, of, of.db.remarks,
+      '/run/diff-02-from-01.patch', EXPERTS)
+    const first = await fails(ctx, started.host, 0)
+    const second = await fails(ctx, first, 1)
+    const before = of.cycle.checked
+    assert.equal(second.cycle.checked, SPEC)
+    assert.deepEqual(second.cycle.since, { [WORKER]: before, [OTHER]: before })
+    const cycle = fullRoundState(second, '/run/spec-v02-changes.diff')
+    assert.deepEqual(cycle.since, second.cycle.since)
+    const again = await startRecheck(ctx, { ...second, cycle }, [second.db.remarks[1]],
+      '/run/diff-02-from-01.patch', EXPERTS)
+    const member = again.host.cycle.batch?.members[0]
+    assert.ok(member !== undefined)
+    await writeFile(member.path, `${OTHER} ADDRESSED\n`)
+    const answer = {
+      agentKey: member.model,
+      role: 'reviewer' as const,
+      model: member.model,
+      purpose: member.purpose,
+      value: { path: member.path },
+      text: ''
+    }
+    const accepted = await batchAnswer(ctx, again.host, answer, EXPERTS)
+    assert.equal(accepted.kind, 'over')
+    assert.deepEqual(accepted.host.cycle.since, { [WORKER]: before })
+  } finally {
+    await rm(runDir, { recursive: true, force: true })
+  }
+})
+void test('a repeated failure keeps the earlier version of the change', async () => {
+  const ctx = fakeContext([])
+  const of = twoExperts()
+  const started = await startRecheck(ctx, of, of.db.remarks,
+    '/run/diff-02-from-01.patch', EXPERTS)
+  const failed = await fails(ctx, started.host, 0)
+  const cycle = fullRoundState(failed, '/run/spec-v02-changes.diff')
+  const again = await startRecheck(ctx, { ...failed, cycle }, [failed.db.remarks[1]],
+    '/run/diff-02-from-01.patch', EXPERTS)
+  assert.equal(again.host.cycle.batch?.members[0].expert, true)
+  const twice = await fails(ctx, again.host, 0)
+  assert.equal(twice.cycle.since?.[OTHER], of.cycle.checked)
+  const versions = [{ diff: of.cycle.checked }, { diff: SPEC }]
+  const checks = [twice.db.remarks[1]]
+  assert.equal(recheckSince({ ...twice, versions }, checks), of.cycle.checked)
+})
+void test('a declined recheck or a pi-subagents error records no version', async () => {
+  const ctx = fakeContext([])
+  const of = twoExperts()
+  const started = await startRecheck(ctx, of, of.db.remarks,
+    '/run/diff-02-from-01.patch', EXPERTS)
+  const member = started.host.cycle.batch?.members[0]
+  assert.ok(member !== undefined)
+  for (const reason of [DECLINED, `${SUBAGENTS}нет ответа`]) {
+    const failure: AgentFailure =
+      { agentKey: member.model, purpose: member.purpose, reason }
+    assert.equal(await batchFailure(ctx, started.host, failure, EXPERTS), undefined)
+  }
+  assert.equal(started.host.cycle.since, undefined)
 })

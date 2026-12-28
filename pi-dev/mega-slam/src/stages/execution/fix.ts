@@ -22,9 +22,11 @@ import { goneOn } from '../inspection/scouts.ts'
 import { ROUND_LIMIT } from '../spec-review/cycle.ts'
 import { allowed } from '../spec-review/limits.ts'
 import {
-  failedSnapshot, finishExecutor, replacedPreface, requestExecutor, returnPreface,
-  stemSet, type ExecutionData, type ExecutorRun, type FixSpec
+  executorModels, failedSnapshot, finishExecutor, isFixer, launch, replacedPreface,
+  requestExecutor, returnPreface, stemSet, type ExecutionData, type ExecutorRun,
+  type FixSpec
 } from './executor.ts'
+import { startFinal } from './final.ts'
 export const ARCHITECT = 'execution:architect'
 export const FIXER_PURPOSE = 'execution:fixer'
 const STAGE_NO = '3'
@@ -121,7 +123,7 @@ function fixerModels (ctx: StageContext, complexity: FixSpec['complexity']): str
   const list = complexity === 'simple' ? models?.fixer_simple : models?.fixer_complex
   return (list ?? []).map(modelArgument)
 }
-function fixPath (ctx: StageContext, n: number): string {
+export function fixPath (ctx: StageContext, n: number): string {
   return join(ctx.state.runDir, `fix-spec-${pad2(n)}.md`)
 }
 // The files of one turn carry the stage number, so they never meet those of stages 1–2.
@@ -138,13 +140,13 @@ function turnPaths (ctx: StageContext, data: ExecutionData, turn: number): TurnP
   }
 }
 function runName (run: ExecutorRun): string {
-  return run.fix === undefined ? `исполнитель ${run.n}` : `доработчик ${run.n}`
+  return isFixer(run) ? `доработчик ${run.n}` : `исполнитель ${run.n}`
 }
-function runText (data: ExecutionData): string {
+export function runText (data: ExecutionData): string {
   const run = data.run
-  const who = run.fix === undefined
-    ? runName(run)
-    : `${runName(run)} (${run.fix.complexity}, ${basename(run.fix.path)})`
+  const who = run.fix !== undefined && isFixer(run)
+    ? `${runName(run)} (${run.fix.complexity ?? ''}, ${basename(run.fix.path)})`
+    : runName(run)
   const status = run.stopped === true
     ? 'остановлен поправкой, ответа нет'
     : `статус ${run.answer?.status ?? '?'}`
@@ -171,7 +173,7 @@ function formTag (kind: string, data: ExecutionData): string {
   return `${kind}-${STAGE_NO}-${pad2(checkOf(data).turn)}`
 }
 function workerKey (run: ExecutorRun): string {
-  return `${run.fix === undefined ? 'executor' : 'fixer'}/${run.model}`
+  return `${isFixer(run) ? 'fixer' : 'executor'}/${run.model}`
 }
 async function specOfFixes (run: ExecutorRun): Promise<string> {
   if (run.fix === undefined) return ''
@@ -199,7 +201,7 @@ async function requestFixer (
     ...(preface === undefined ? {} : { preface })
   })
   await ctx.ledger.event(preface === undefined
-    ? `запуск доработчика ${run.n} (${fix.complexity}): ${run.model}, ` +
+    ? `запуск доработчика ${run.n} (${fix.complexity ?? ''}): ${run.model}, ` +
       basename(fix.path)
     : `возврат доработчику ${run.n}: ${run.model}`)
 }
@@ -207,10 +209,10 @@ async function requestFixer (
 export async function requestWorker (
   ctx: StageContext, data: ExecutionData, preface?: string
 ): Promise<void> {
-  if (data.run.fix === undefined) {
-    await requestExecutor(ctx, data, preface, stopped(ctx, 'executor', data.run.model))
-  } else {
+  if (isFixer(data.run)) {
     await requestFixer(ctx, data, preface)
+  } else {
+    await requestExecutor(ctx, data, preface, stopped(ctx, 'executor', data.run.model))
   }
 }
 // A new fixer run: the next number of the report and logs, the attachments of the spec
@@ -239,13 +241,43 @@ async function startFixer (
   await requestFixer(ctx, next, replacedPreface(run), fresh)
   return go(next)
 }
+// The spec of fixes of the final review goes to the executor model that worked last, in
+// its session; the cycle of fixes counts anew for it.
+export async function startExecutorFix (
+  ctx: StageContext, data: ExecutionData, fix: FixSpec
+): Promise<StageStep> {
+  const runs = data.executorRuns + 1
+  const files = fix.path.replace(/\.md$/, '-files')
+  const run: ExecutorRun = {
+    ...launch(ctx, runs, executorModels(ctx)[data.model]),
+    fix,
+    executor: true,
+    manifest: await isDirectory(files) ? await manifest(files) : ''
+  }
+  const restarted = withCheck(data, {
+    rounds: 0,
+    limit: ROUND_LIMIT,
+    refused: 0,
+    problems: undefined,
+    asked: undefined,
+    pending: undefined,
+    blocked: undefined,
+    stalled: undefined,
+    stalledFacts: undefined
+  })
+  const next: ExecutionData = {
+    ...restarted, executorRuns: runs, step: 'executor', run, approved: undefined
+  }
+  await requestExecutor(ctx, next, undefined, stopped(ctx, 'executor', run.model))
+  return go(next)
+}
 // The core gave up on the fixer: the next model of the same complexity takes the spec
 // of fixes in its own session; the end of the list pauses the run.
 export async function replaceFixer (
   ctx: StageContext, data: ExecutionData, failure: AgentFailure
 ): Promise<StageStep | undefined> {
   const fix = data.run.fix
-  if (fix === undefined) return undefined
+  if (fix === undefined || !isFixer(data.run)) return undefined
   const failed = `доработчик ${data.run.model} отказал: ${failure.reason}`
   const snapshot = await failedSnapshot(ctx, data, failed, failure.reason)
   if (snapshot === undefined) return undefined
@@ -328,7 +360,6 @@ export async function checkNext (
     'доработчику вместо проверки архитектором')
   return await startFixer(ctx, withCheck(data, { queued: rest }), first, 0)
 }
-// Task 140 replaces this call with the final review.
 async function accepted (ctx: StageContext, raw: ExecutionData): Promise<StageStep> {
   // The accept is the decision on a run the stop left.
   const data: ExecutionData = { ...raw, run: { ...raw.run, stopped: undefined } }
@@ -339,8 +370,8 @@ async function accepted (ctx: StageContext, raw: ExecutionData): Promise<StageSt
     return await checkNext(ctx, data)
   }
   await ctx.ledger.event(`работа принята архитектором: ${runName(data.run)}, снимок ` +
-    `${data.run.snapshot ?? data.last}; ждёт финального ревью`)
-  return go(data, 'accepted')
+    (data.run.snapshot ?? data.last))
+  return await startFinal(ctx, data)
 }
 async function refused (
   ctx: StageContext, data: ExecutionData, problems: string[]
@@ -361,7 +392,8 @@ async function refused (
   return await checkNext(ctx, back)
 }
 async function fixProblems (
-  ctx: StageContext, path: string, expected: string, complexity: FixSpec['complexity']
+  ctx: StageContext, path: string, expected: string,
+  complexity: NonNullable<FixSpec['complexity']>
 ): Promise<string[]> {
   const problems = await fixSpecProblems(path, expected)
   if (fixerModels(ctx, complexity).length === 0) {
@@ -680,12 +712,12 @@ function working (data: ExecutionData): boolean {
   return ['executor', 'report', 'research', 'stopping'].includes(data.step)
 }
 // A note on an amendment: at once when the architect has no turn to take it with.
-async function told (
+export async function told (
   ctx: StageContext, data: ExecutionData, event: string
 ): Promise<StageStep> {
   const next = withCheck(data, { events: [...checkOf(data).events, event] })
   // A cycle the refusal to go on stopped at the limit waits for the architect as well.
-  const idle = data.step === 'waiting' || data.step === 'accepted' ||
+  const idle = data.step === 'waiting' ||
     (data.step === 'limit' && checkOf(data).asked === undefined)
   if (!idle) return go(next)
   return await checkNext(ctx, next)

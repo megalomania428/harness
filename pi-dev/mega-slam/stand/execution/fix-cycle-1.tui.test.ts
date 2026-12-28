@@ -4,24 +4,27 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { assertSetUp, launch, type Session, tui } from '../lib/harness.ts'
-import { ACCEPTED, assignments, fixRules, type ExecutionData } from './helpers.ts'
+import {
+  ACCEPTED, assignments, FINAL_ROUND, fixRules, type ExecutionData
+} from './helpers.ts'
 interface ModelChoice { id: string, thinking: string }
 // fix-cycle 1 and 2: the architect sends a spec of fixes to the simple fixer, the report
-// of the fixer passes and the second check accepts the work.
+// of the fixer passes, the second check accepts the work and the final review starts.
 export async function fixCycle (s: Session): Promise<void> {
   s.play(fixRules())
   await launch(s)
   await s.line(ACCEPTED, 300_000)
-  await s.settled('the saved step accepted', (state) =>
+  await s.line(FINAL_ROUND, 60_000)
+  await s.settled('the saved step final', (state) =>
     state.stage?.id === 'execution' &&
-    (state.stage.data as ExecutionData).step === 'accepted')
+    (state.stage.data as ExecutionData).step === 'final')
   const dir = s.dir()
   const ledger = s.ledger()
   for (const line of ['запрос архитектору на проверку: исполнитель 01',
     'архитектор: спека исправлений fix-spec-01.md, доработчик simple',
     'запуск доработчика 01 (simple)', 'вложения спеки исправлений на месте',
     'отчёт доработчика 01 прошёл проверку: статус DONE',
-    'запрос архитектору на проверку: доработчик 01', 'ждёт финального ревью']) {
+    'запрос архитектору на проверку: доработчик 01', FINAL_ROUND]) {
     assert.ok(ledger.includes(line), `the ledger has "${line}"`)
   }
   const fixers = assignments(dir, 'fixer')

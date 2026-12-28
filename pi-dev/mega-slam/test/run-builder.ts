@@ -265,6 +265,8 @@ export interface BuildOptions {
   agents?: AgentSeed[]
   paused?: string
   committed?: boolean
+  // The results of the stages before the built point.
+  results?: Record<string, unknown>
 }
 export interface BuiltRun {
   root: string
@@ -331,6 +333,7 @@ export async function buildRun (options: BuildOptions = {}): Promise<BuiltRun> {
     ...(options.stage === undefined ? {} : { stage: options.stage }),
     ...(options.setup === undefined ? {} : { setup: options.setup }),
     committed: options.committed === true,
+    ...(options.results === undefined ? {} : { results: options.results }),
     agents,
     counters: { questions: 0, assignments: counter, prompts: 0 },
     ...(options.paused === undefined

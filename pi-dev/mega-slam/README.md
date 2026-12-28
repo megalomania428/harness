@@ -184,6 +184,7 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - A report that passes waits for the check by the architect, whatever the status.
 - The check by the architect lives in `src/stages/execution/fix.ts`: `architect-check.md` with the run and its status, the report, the logs, `diff-<N>.patch` from `T0`, the round bundle, the spec set of the run and the paths of the turn `fix-spec-<NN>.md`, `inquiry-3-<NN>.md`, `ask-3-<NN>.md`, `consult-3-<NN>.md`.
 - `accept` leaves the stage at the step `accepted` with the ledger line «работа принята архитектором … ждёт финального ревью» until the final review of task 140 replaces that call.
+  - the final review of task 140 is `src/stages/execution/final.ts`: `accept` starts it or goes on with it, and the step `accepted` is gone.
 - `fix` needs the next `fix-spec-<NN>.md`, not empty, and models of the chosen `complexity` in the setup. The fixer gets it with `fixer-fix.md` and the feedback of the architect on the first model of `fixer_simple` or `fixer_complex`, with `report-fixer-<NN>.md` and `logs-fixer-<NN>/` of its own count.
   - A fixer of the same model goes on in its session. When the core gives up on it, the next model of the same list takes the spec of fixes in a new session; after the last one the run pauses.
 - `return` sends the work back to the session of the latest run with the feedback in front, to fix the same report and logs.
@@ -193,6 +194,44 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - After 33 launches by `fix` or `return` of the architect the stage asks the human, as the review cycle does: 33 more, a number of rounds, or none, and then the cycle waits for the next amendment. Launches by amendments stay out of the count.
 - An amendment `fix` goes to the complex fixer at once or, while a run of the executor or the fixer, the scouts of the architect or a stop are under way, joins a queue: the specs of fixes of the queue go to the fixer one by one before the next turn of the architect, and an `accept` with a queue sends the queue first. It takes the place of a check held behind the amendment, but for the check of a stopped run, and of a rejected report waiting for its form. `spec` has no place on stage 3 and goes to the architect as an event.
 - After `stop` the stage waits until the core ends the stop of the worker and calls `onAgentStopped` of the stage, then takes the bundles of the stopped run and asks the architect to check it, even with a queue, which the event names; a worker with no request out is taken at once. A `stop` while no run of the executor or the fixer is under way changes nothing: the architect that chose it checks or has checked the latest run. When the core could not interrupt the turn or stopped a launch of unknown outcome, a form waits for the human to tell that the agent has stopped. The core keeps the stop in `state.json` until the stage has handled it, as an accepted answer: a failed snapshot pauses the run, and `continue` hands the stop to the stage again. Only `return` or `fix` of the architect brings a stopped session back.
+
+### Final review
+
+- `src/stages/execution/final.ts` configures the cycle of `src/stages/spec-review/` for a tree: the version under review is `diff-<NN>.patch` from `T0`, its SHA256 is the snapshot of the tree.
+- The base of remarks and `criteria.md` of the spec review go on; its remarks count as closed and no round marks them again.
+- Round 01 goes to every reviewer of the setup with `reviewer-final.md`, the later rounds with `reviewer-final-repeat.md`.
+- With the quorum of the reviewers the academy passes once: every expert of the setup gets `expert-final.md` in a round of its own number, so a model in both roles has files of its own.
+  - In the base of remarks the author of an expert remark is `expert/<name>`.
+  - The verdict of an expert counts for no quorum; its open `CRIT` and `WARN` hold the end of the review.
+- Besides the diff, the files under review are the approved spec, every spec of fixes and the reports and logs of every run.
+- The architect answers with `architect-final.md`; the files of its turns are `remarks-4-<NN>.md`, `inquiry-4-<NN>.md`, `ask-4-<NN>.md`, `consult-4-<NN>.md` and `facts-4-<NN>.md`.
+
+#### Fixes
+
+- `fix` sends `fix-spec-<NN>.md` to the executor with `executor-fix.md`, in the session of the model that worked last, with the next report and logs of the executor.
+- The run goes through the report check and the check by the architect of stage 3, and their cycle of fixes counts anew.
+- Its `accept` returns to the final review with the new tree; a change since a version is `diff-<NN>-from-<MM>.patch`, and without one the remarks file with the decisions.
+
+#### Rechecks and consultations
+
+- A fixed `CRIT` of an expert takes one recheck by an expert with `expert-recheck.md`, a fixed `WARN` a recheck by a reviewer.
+  - The expert is its author; one `CRIT` of two experts, joined to one line of `criteria.md`, is rechecked only by the expert of the first of their remarks.
+- A full round of the reviewers replaces it after `NOT ADDRESSED`, for a `CRIT` raised by a recheck and without the expert.
+- A rejected remark of an expert that was raised as `CRIT` or `WARN` is consulted by the reviewers without being marked `disputable`; a rejected `INFO` is closed.
+- A rejected `CRIT` of an expert stays open after the consultation until a recheck answers it: by its expert once, otherwise by a reviewer.
+  - A full round of the reviewers does not close it before that recheck, unless the expert has already answered about the remark.
+- A failed expert has no substitute: its fixed `CRIT` takes a full round, its rejected one goes to a reviewer.
+- `consult` of the architect goes to the reviewers of the latest full round with the question among the files.
+- `BLOCKED` and a failed model of an expert work as those of a reviewer, but the academy goes on with one expert; without any the run pauses.
+
+#### Limit, amendments and the end
+
+- Full rounds, the academy and recheck batches count toward 33 rounds; consultations and runs of the executor do not.
+- An amendment `fix` joins a queue: its spec of fixes goes to the executor after the current step, and after its `accept` a full round follows.
+  - While the executor runs a spec of fixes, the amendment waits for the accept of that work.
+  - An open question of the architect to the human and a refusal to go on at the limit do not hold the queue.
+- `spec` has no place in the final review and goes to the architect as an event; `stop` keeps the review from its end until the next amendment.
+- The review ends at the step `reviewed`: the ledger says «финальное ревью пройдено, ждёт коммита», and the stage data keeps the approved snapshot and diff for the commit of task 150.
 
 ### Idle watch
 

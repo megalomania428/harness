@@ -17,6 +17,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 type Dynamic =
   | 'reviewer' | 'architect' | 'cycle-reviewer' | 'cycle-architect'
   | 'relim-reviewer' | 'relim-architect' | 'relim-amend' | 'executor' | 'fixer'
+  | 'final'
 export interface Rule {
   id: string
   // The role of the agent, from its system prompt.
@@ -142,6 +143,18 @@ function kindAnswer (rule: Rule, user: string, model: string): unknown {
     writeFileSync(file, '# Спека исправлений стенда\n\n- Добавить fixed.txt.\n')
     return {
       result: 'fix', fix_spec_path: file, complexity: 'simple', feedback: 'нет fixed.txt'
+    }
+  }
+  // The architect of the final review accepts every remark of the round and sends a
+  // spec of fixes to the executor.
+  if (kind === 'final') {
+    const file = pathIn(user, /Спека исправлений – `([^`]+)`/)
+    writeFileSync(file, '# Спека исправлений стенда\n\n- Добавить fixed.txt.\n')
+    const remarks = pathIn(user, /с решениями прошлых раундов: `([^`]+)`/)
+    return {
+      decisions: finalIds(readFileSync(remarks, 'utf8'))
+        .map((id) => ({ id, ...ACCEPT })),
+      next: { action: 'fix', fix_spec_path: file }
     }
   }
   if (kind === 'ask') return { action: 'ask', questions_path: writeQuestions(user) }
@@ -378,6 +391,37 @@ function relimAmend (text: string, phase: string): Step {
   }
   return { json: { action: 'spec', spec_path: next, sha256: sha256Of(next) } }
 }
+const finalIds = (text: string): string[] =>
+  [...new Set(text.match(/review-4-\d\d-[\w.-]+\.md:\d+/g) ?? [])]
+// A reviewer or an expert of the final review. Kind "approve" approves, a severity
+// gives one remark of it, "recheck" marks every listed remark ADDRESSED.
+function finalStep (text: string, kind: string): {
+  cmd: string
+  json: unknown
+  name: string
+} {
+  if (kind === 'recheck') {
+    const recheck = match(text, `(${PATH}/recheck-4-\\d\\d-\\d\\d-([\\w.-]+)\\.md)`)
+    const body = finalIds(text).map((id) => `${id} ADDRESSED – fixed.txt есть\\n`)
+    return {
+      cmd: `printf '${body.join('')}' > "${recheck[1]}"`,
+      json: { path: recheck[1] },
+      name: recheck[2]
+    }
+  }
+  const review = match(text, `(${PATH}/review-4-\\d\\d-([\\w.-]+)\\.md)`)
+  const plan = match(text, `(${PATH}/plan-[a-z]+-4-\\d\\d-[\\w.-]+\\.md)`)[1]
+  const verdict = kind === 'approve' ? 'APPROVED' : 'REVISE'
+  const body = kind === 'approve'
+    ? APPROVED
+    : `REVISE\\n1. [${kind}] fixed.txt:1 – нет fixed.txt; свойство: данные не ` +
+      'теряются; область: любой повтор\\n'
+  return {
+    cmd: `printf '# plan\\n' > "${plan}" && printf '${body}' > "${review[1]}"`,
+    json: { verdict, path: review[1] },
+    name: review[2]
+  }
+}
 // The tree hash command of the report template, run in the worktree of the project.
 // cspell:disable-next-line
 const TREE = String.raw`sh -c '` + [
@@ -421,11 +465,11 @@ function executorStep (text: string, kind: string): { cmd: string, report: strin
     `> "${report}"`
   return { cmd, report }
 }
-// The fixer of fix-cycle writes fixed.txt, which its spec of fixes asks for, its log and
-// its report in one turn.
+// The fixer of fix-cycle, or the executor of the final review, writes fixed.txt, which
+// its spec of fixes asks for, its log and its report in one turn.
 function fixerStep (text: string): { cmd: string, report: string } {
-  const report = match(text, `(${PATH}report-fixer-\\d\\d\\.md)`)[1]
-  const logs = match(text, `(${PATH}logs-fixer-\\d\\d)`)[1]
+  const report = match(text, `(${PATH}report-(?:fixer|executor)-\\d\\d\\.md)`)[1]
+  const logs = match(text, `(${PATH}logs-(?:fixer|executor)-\\d\\d)`)[1]
   const wt = pathIn(text, /в worktree `([^`]+)`/)
   const cmd = `printf 'fixed by the fixer\\n' > "${wt}/fixed.txt" && ` +
     `mkdir -p "${logs}" && ` +
@@ -446,6 +490,7 @@ function dynamicStep (rule: Rule, user: string, phase: string): Step & { who?: s
     case 'reviewer': return split(reviewerStep(user, kind, first))
     case 'cycle-reviewer': return split(cycleReviewer(user, kind, first))
     case 'relim-reviewer': return split(relimReviewer(user, kind, first))
+    case 'final': return split(finalStep(user, kind))
     case 'architect':
       return { ...architectStep(user, kind, first, phase), who: 'architect' }
     case 'cycle-architect':
