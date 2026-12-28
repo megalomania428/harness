@@ -78,9 +78,9 @@ export interface ControllerDeps {
   readonly pollMs?: number
   readonly now?: () => Date
   readonly watchers?: readonly Watcher[]
-  // Called once the run is done and on every reopening of a done run, after the
-  // effects of the operation; the hook keeps its own record of what it did and handles
-  // its own failures.
+  // Called once the run is done, on every reopening of a done run and after a change of
+  // its coordinator, after the effects of the operation; the hook keeps its own record of
+  // what it did and handles its own failures.
   readonly finished?: (host: FinishHost) => Promise<void>
   // Sends the question sets on beside the form; without it they go to the form alone.
   readonly questions?: QuestionChannel
@@ -136,11 +136,15 @@ export type ChannelHost = FinishHost & {
   // Queues a reply again as one that just came, so a close hands it over unhandled.
   readonly replay: (reply: PeerReply) => void
   readonly accept: (promptId: string, answers: Answers) => Promise<boolean>
+  // Called in the work of the queue that changes the coordinator: a done run sends its
+  // outcome right after that work. Only the host of a controller has it.
+  readonly outcomeDue?: () => void
 }
 // The questions of the run beyond the form of the regulation session. asked, answered
 // and reopened run beside the queue of the controller, replied in it; they handle their
-// own failures. Their peerAsk and peerCancel never wait in the queue; the stage effects
-// and the outcome of the run still call pi-subagents in it.
+// own failures. Their peerAsk and peerCancel run outside the queue, a cancel once its
+// ids are read in it; the stage effects and the outcome of the run still call
+// pi-subagents in the queue.
 export interface QuestionChannel {
   // A question set was saved and its form is on its way.
   readonly asked: (host: ChannelHost, prompt: PendingPrompt) => Promise<void>
@@ -243,8 +247,9 @@ export class RunController {
   // The ledger lines on their way.
   private readonly writing = new Set<Promise<void>>()
   private showing = false
-  // The run became done or was reopened done: the hook goes once after the first
-  // operation that leaves the run settled, so the outcome has the lines of every effect.
+  // The run became done, was reopened done or changed its coordinator when done: the hook
+  // goes once after the first operation that leaves the run settled, so the outcome has
+  // the lines of every effect.
   private finishDue = false
   // Agents whose status is asked again by the timer after a restart.
   private readonly watch = new Set<string>()
@@ -367,6 +372,11 @@ export class RunController {
     } while (tail !== this.queue)
     await Promise.allSettled([...this.writing])
     return [...this.unhandled]
+  }
+
+  // Work of a command on the coordinator, beside the queue as that of the channel.
+  async coordinate<T> (work: (host: ChannelHost) => Promise<T>): Promise<T> {
+    return await work(this.channelHost())
   }
 
   // Waits until the queued work is done; tests and commands use it.
@@ -729,7 +739,8 @@ export class RunController {
       detached: (work) => { this.detached(work) },
       replay: (reply) => { this.peerReply(reply) },
       accept: async (promptId, answers) =>
-        await this.acceptReply(promptId, { kind: 'answers', answers, by: 'coordinator' })
+        await this.acceptReply(promptId, { kind: 'answers', answers, by: 'coordinator' }),
+      outcomeDue: () => { if (this.state.phase === 'done') this.finishDue = true }
     }
   }
 

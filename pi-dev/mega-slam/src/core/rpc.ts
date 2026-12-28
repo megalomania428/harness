@@ -110,6 +110,8 @@ export interface Subagents {
   readonly peerMessage: (
     to: string, message: string, data: Record<string, unknown>
   ) => Promise<string>
+  // Queues a card to another session, without a turn of its model and out of its context.
+  readonly peerNote: (to: string, text: string, details: string) => Promise<void>
   // Asks the model of another session for a structured answer and gives the request id;
   // the answer comes as a PeerReply, the question waking a closed session only later.
   readonly peerAsk: (
@@ -311,6 +313,9 @@ export function subagentsClient (events: EventBus, timeoutMs = 60_000): Subagent
         throw new RpcError('bad_reply', 'peerMessage reply without a request id')
       }
       return requestId
+    },
+    peerNote: async (to, text, details) => {
+      await request('peerNote', { to, text, level: 'info', details })
     },
     peerAsk: async (to, message, interview) => {
       const reply = await request('peerAsk',

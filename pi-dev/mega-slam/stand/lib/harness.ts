@@ -335,6 +335,7 @@ export interface Call {
   rule?: string
   who?: string
   results: string
+  probed?: string[]
   hold?: string
   error?: string
 }
@@ -364,6 +365,9 @@ export interface Dialog { id: string, kind: string, title: string, options: stri
 export interface PlayOptions { badFirst?: boolean, holdModerator?: boolean }
 abstract class Base {
   readonly notices: string[] = []
+  // The turns outside the agents the scenario made and checked: assertClean wants
+  // exactly as many.
+  ownTurns = 0
   readonly fx: Fixture
   constructor (fx: Fixture) {
     this.fx = fx
@@ -558,7 +562,8 @@ abstract class Base {
   assertClean (): void {
     const outside = this.calls().filter((call) =>
       !call.agent && !/mega-slam\.(questions|outcome)/.test(call.lastUser))
-    assert.equal(outside.length, 0, 'zero calls of the provider by a regulation session')
+    assert.equal(outside.length, this.ownTurns,
+      'no call of the provider by a regulation session')
   }
 
   dump (error: unknown): void {

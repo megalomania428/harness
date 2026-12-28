@@ -266,6 +266,18 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - In pi-web the session that opened the regulation session by `peer.open` of pi-subagents is the coordinator of the run: the start reads it by the RPC `peerOpener` and keeps it as `coordinator` of `state.json`.
 - The terminal, a session opened by hand and a failed read give a run without a coordinator; the ledger tells which at the start. pi-web is told by its `ask_user`: pi-web without it counts as the terminal.
 - `/mega-slam coordinator` prints the session id and the session file of the coordinator.
+- `/mega-slam coordinator <session>` binds the run to another session, also when it has no coordinator; `/mega-slam coordinator off` leaves it without one.
+  - `<session>` is the full session id or the absolute path of the session file. An id is looked up in the session directory of the regulation and in every project directory under `sessions` of the Pi agent directory.
+  - The regulation session itself, a missing file and a file without a session header are refused. A new session has no file until the first answer of its model.
+  - A session that cannot answer – a child agent, another regulation session, one without `pi-subagents` – is not told apart: its questions expire in seven days, the forms stay.
+  - The coordinator may live in a terminal, but nothing opens a closed terminal session for a question.
+- A change saves the new binding first, with the requests of the former coordinator to withdraw; a change that is not saved is undone.
+  - Then those requests are cancelled by `peerCancel`, a late answer of the former coordinator is refused with a ledger line, and its session gets a card by `peerNote`, outside the context of its model.
+  - The card is tried once, its failure goes to the ledger. A coordinator whose session file is gone gets none.
+  - Every open question set goes to the new coordinator, with its corrections counted anew; the forms stay open.
+  - A done run sends its outcome to the new coordinator, even if the former one confirmed it.
+  - Naming the bound session again changes nothing.
+  - The death of the process right after the save may lose the card and the questions to the new coordinator: they stay in the form.
 - Every question set of the run goes to the coordinator by `peerAsk` of pi-subagents while its form stays open in the regulation session.
   - `reason` is `interview_request`, `interview` is `{ type: "mega-slam.questions", version: 1, runRel, runDir, file, title, questions }`.
   - The question waits for the end of the current turn of the coordinator, 7 days at most.

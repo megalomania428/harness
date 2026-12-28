@@ -6,6 +6,7 @@
 // and spec-review stages to the fixture of the end of execution,
 // stand/fixtures/execution.ts. The scenario files hold the scenario bodies.
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import {
   ARCH_HEAD, REVIEW_HEAD, cut, type Options, type Session, type Web
 } from '../lib/harness.ts'
@@ -68,6 +69,8 @@ export interface PeerEvent {
     interview?: { type?: string, runRel?: string }
     sender?: { sessionId: string }
     status?: string
+    // The session a reply came from.
+    to?: string
   }
 }
 export function peerEvents (s: Session, channel: string): PeerEvent[] {
@@ -86,6 +89,15 @@ export async function reviewersHeld (s: Session): Promise<void> {
     const held = s.holds().filter((line) => line.hold === 'reviewers')
     return held.length >= setup.models.reviewer.length
   }, 180_000)
+}
+// Another session to bind. Pi writes no file before the first answer of a model, and a
+// message to itself makes pi-subagents write it without a turn.
+export async function nextCoordinator (s: Web): Promise<{ id: string, path: string }> {
+  const next = await s.create()
+  const reply = await s.rpc(next.id, 'peerMessage', { to: next.id, message: 'файл' })
+  assert.equal(reply.success, true)
+  assert.ok(existsSync(next.path), `the session file ${next.path}`)
+  return next
 }
 interface Opened { sessionId: string }
 // The current session is the coordinator stub: peerOpen opens the regulation session,

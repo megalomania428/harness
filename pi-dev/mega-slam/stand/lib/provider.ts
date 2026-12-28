@@ -56,6 +56,8 @@ export interface Rule {
   // The answer of a coordinator stub to a question of a peer: subagent_supervisor reply
   // to the request of the card, with this value as JSON.
   reply?: unknown
+  // Texts to look for in the whole request; the record keeps the found ones in probed.
+  probe?: string[]
 }
 interface Step { tool?: Rule['tool'], json?: unknown }
 const PATH = '[^\\s`,]+'
@@ -616,6 +618,8 @@ export default function (pi: ExtensionAPI): void {
             rule: rule?.id,
             who,
             results: results.map(textOf).join(' | ').slice(0, 400),
+            probed: rule?.probe?.filter((text) =>
+              JSON.stringify([context.systemPrompt, messages]).includes(text)),
             ...extra
           })
         }

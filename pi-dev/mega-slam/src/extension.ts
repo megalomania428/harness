@@ -5,7 +5,8 @@ import { basename, join, resolve } from 'node:path'
 import type {
   ExtensionAPI, ExtensionCommandContext, ExtensionContext
 } from '@earendil-works/pi-coding-agent'
-import { coordinatorText, readOpener, reportOutcome } from './coordinator/index.ts'
+import { coordinatorCommand } from './coordinator/change.ts'
+import { readOpener, reportOutcome } from './coordinator/index.ts'
 import { coordinatorQuestions } from './coordinator/questions.ts'
 import { registerAgents, type Registration } from './core/agents.ts'
 import { registerAskTool } from './core/ask-tool.ts'
@@ -303,11 +304,14 @@ export default function megaSlam (pi: ExtensionAPI): void {
     if (word === 'answer') await active.showPrompts()
     if (word === 'note') await note(active, ctx)
     if (word === 'amend') await amend(active, ctx)
-    if (word === 'coordinator') tell(ctx, coordinatorText(active.snapshot))
+    if (word === 'coordinator') {
+      tell(ctx, await coordinatorCommand(active, text.slice(word.length).trim(),
+        ctx.sessionManager.getSessionDir()))
+    }
   }
   pi.registerCommand('mega-slam', {
     description: 'Run regulation: /mega-slam <task or plan path> | status | pause | ' +
-      'continue | answer | note | amend | coordinator',
+      'continue | answer | note | amend | coordinator [<session id or file> | off]',
     handler: async (args, ctx) => {
       session ??= ctx
       try {

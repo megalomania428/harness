@@ -6,7 +6,9 @@ import { RpcError, type PeerReply } from '../core/rpc.ts'
 import { MAX_CORRECTIONS, type ChannelHost, type QuestionChannel } from '../core/run.ts'
 import { isRecord } from '../core/schema.ts'
 import type { PendingPrompt, RunState } from '../core/state.ts'
-import { boundCoordinator, withdrawPending } from './index.ts'
+import {
+  boundCoordinator, cancelWithdrawals, claimWithdrawals, withdrawPending
+} from './index.ts'
 // The interview type of a question set: the code of the coordinator tells it apart from
 // the outcome.
 export const QUESTIONS_TYPE = 'mega-slam.questions'
@@ -119,6 +121,8 @@ interface Send {
   to: string
   requestId?: string
   taken?: string
+  // The coordinator changed after the send: its request is only to withdraw.
+  stale?: boolean
 }
 // The codes pi-subagents refuses a peerAsk with before it writes the request.
 const UNSENT = new Set(['invalid_params', 'no_active_session', 'unsupported_method'])
@@ -168,10 +172,37 @@ function sendingOf (state: Readonly<RunState>): Sending {
 
 // The ids being withdrawn leave the state once cancelled; a late reply to one of them
 // must still not pass for the answer to a send on its way.
-async function withdraw (host: ChannelHost): Promise<void> {
-  const { known } = sendingOf(host.state)
-  for (const requestId of host.state.withdrawals ?? []) known.add(requestId)
-  await withdrawPending(host)
+function claim (state: Readonly<RunState>): string[] {
+  const { known } = sendingOf(state)
+  for (const requestId of state.withdrawals ?? []) known.add(requestId)
+  return claimWithdrawals(state)
+}
+export async function withdraw (host: ChannelHost): Promise<void> {
+  await withdrawPending(host, () => claim(host.state))
+}
+// For the work of the queue that saved the list: it claims the ids at once, so a change
+// queued behind it does not hold their cancels back.
+export function withdrawSaved (host: ChannelHost): void {
+  const mine = claim(host.state)
+  host.detached(async () => { await cancelWithdrawals(host, mine) })
+}
+// The coordinator changes: a question on its way to the former one or still waiting for
+// its send goes no further. Gives what undoes that when the change is not saved.
+export function supersede (state: Readonly<RunState>): () => void {
+  const sending = sendingOf(state)
+  const unsent = [...sending.unsent]
+  const sends = [...sending.sends].filter((send) => send.stale !== true)
+  sending.unsent.clear()
+  for (const send of sends) send.stale = true
+  return () => {
+    for (const [id, problems] of unsent) sending.unsent.set(id, problems)
+    for (const send of sends) send.stale = false
+  }
+}
+// Waits out a change of the coordinator on its way to the disk: a failed save puts back
+// what a send outside the queue may have met changed.
+async function changeSettled (host: ChannelHost): Promise<void> {
+  await host.queued(async () => undefined)
 }
 // The send an early reply answers: the one peerAsk already gave its request id. Without
 // that id – the only send to its sender without one, and none while a send to that sender
@@ -181,12 +212,14 @@ function sendOf (state: Readonly<RunState>, reply: PeerReply): Send | undefined 
   const sending = sendingOf(state)
   const all = [...sending.sends]
   const own = all.find((send) => send.requestId === reply.requestId)
-  if (own !== undefined) return own.taken === undefined ? own : undefined
+  if (own !== undefined) {
+    return own.taken === undefined && own.stale !== true ? own : undefined
+  }
   if (sending.lost.has(reply.to) || sending.known.has(reply.requestId) ||
     state.withdrawals?.includes(reply.requestId) === true) return undefined
   const sends = all.filter((send) => send.to === reply.to &&
     send.requestId === undefined && send.taken === undefined)
-  return sends.length === 1 ? sends[0] : undefined
+  return sends.length === 1 && sends[0].stale !== true ? sends[0] : undefined
 }
 // Gives the open question of that send, holding the request id of the reply as a saved
 // result of peerAsk would; a closed one leaves the reply to wait for the result.
@@ -224,8 +257,12 @@ async function ask (
     } catch (error) {
       if (!tooLarge(error) || !host.open() || !isOpen(host, prompt)) throw error
       // The retry is a request of its own: the binding is checked again before it.
-      const coordinator = await boundCoordinator(host)
-      if (coordinator?.sessionId !== to) {
+      let bound = await boundCoordinator(host)
+      if (bound?.sessionId !== to || send.stale === true) {
+        await changeSettled(host)
+        bound = host.state.coordinator
+      }
+      if (bound?.sessionId !== to || send.stale === true) {
         await withdraw(host)
         return undefined
       }
@@ -257,7 +294,7 @@ async function apply (
   if (send.taken !== requestId && current?.peer?.requestId !== requestId) {
     if (current === undefined || current.reply !== undefined ||
       current.peer?.requestId !== undefined ||
-      host.state.coordinator?.sessionId !== to) {
+      host.state.coordinator?.sessionId !== to || send.stale === true) {
       host.state.withdrawals = [...(host.state.withdrawals ?? []), requestId]
       await host.save()
       await host.ledger.event(`${line} закрыт до отправки; отменяется`)
@@ -365,7 +402,13 @@ async function sendBound (
   const { unsent } = sendingOf(host.state)
   unsent.set(prompt.id, problems)
   await withdraw(host)
-  const coordinator = await boundCoordinator(host)
+  let coordinator = await boundCoordinator(host)
+  while (unsent.get(prompt.id) !== problems || coordinator !== host.state.coordinator) {
+    await changeSettled(host)
+    // A saved change of the coordinator took the question over.
+    if (unsent.get(prompt.id) !== problems) return
+    coordinator = await boundCoordinator(host)
+  }
   if (coordinator === undefined) {
     unsent.delete(prompt.id)
     await withdraw(host)
@@ -423,6 +466,9 @@ async function handleReply (
       } else {
         await host.ledger.event(refused(reply))
       }
+    } else {
+      await host.ledger.event(`ответ координатора ${reply.requestId} не принят: ` +
+        `${reply.to} – не привязанный координатор`)
     }
     return
   }

@@ -87,7 +87,7 @@ export function validSetup (overrides: Partial<SetupConfig> = {}): SetupConfig {
 }
 type Method =
   'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'activity' | 'turns' | 'reply' |
-  'peerOpener' | 'peerMessage' | 'peerAsk' | 'peerCancel'
+  'peerOpener' | 'peerMessage' | 'peerNote' | 'peerAsk' | 'peerCancel'
 interface Call {
   method: Method
   id: string
@@ -189,6 +189,10 @@ export class FakeSubagents implements Subagents {
   peerMessage = async (to: string, message: string): Promise<string> => {
     this.calls.push({ method: 'peerMessage', id: to, text: message })
     return `peer-${String(this.calls.length)}`
+  }
+
+  peerNote = async (to: string, text: string, details: string): Promise<void> => {
+    this.calls.push({ method: 'peerNote', id: to, text: `${text}\n${details}` })
   }
 
   // The request id of an ask is in runId of its call.
