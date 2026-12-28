@@ -82,7 +82,7 @@ The subshell stops at the first failed command, so the check passes only when it
 
 ### Stand
 
-`pi-dev/mega-slam/stand/` is the stand of the package: scenarios of whole runs on Pi, `pi-subagents` and pi-web of their releases with the provider stub, without a human. `scripts/stand.sh` runs them, see «Stand» in the README of the package; the job `stand` of `repo-test.yaml` runs them in a matrix of batches.
+`pi-dev/mega-slam/stand/` is the stand of the package: scenarios of whole runs on Pi, `pi-subagents` and pi-web of their releases with the provider stub, without a human. `scripts/stand.sh` runs them, see «Stand» in the README of the package; the job `stand` of `build.yaml` runs them in a matrix of batches.
 
 #### Rules
 
@@ -105,7 +105,7 @@ The subshell stops at the first failed command, so the check passes only when it
   - Only `**/*.test.ts` are excluded from jscpd and DevSkim: `helpers.ts`, `stand/lib/` and `stand/fixtures/` are linted as the test helpers of the package.
   - A finding of DevSkim on a local address takes a `DevSkim: ignore` comment on its line.
 - `stand/durations.json` holds the measured durations that `--batch` balances by; `--record` updates them after a run.
-- A task that adds or changes scenarios records their durations with `--record`; when a batch outgrows the limit of the CI job, it adds a batch to the matrix of `.github/workflows/repo-test.yaml`.
+- A task that adds or changes scenarios records their durations with `--record`; when a batch outgrows the limit of the CI job, it adds a batch to the matrix of `.github/workflows/build.yaml`.
 - The stand fetches the release tarballs and runs podman, tmux and pi-web: the limits of «Package tests» on the internet and external programs do not cover it.
 
 ## Package `mega-slam`: layout and file ownership

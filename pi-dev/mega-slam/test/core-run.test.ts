@@ -2560,7 +2560,10 @@ void test('a watcher interrupt that outlives its controller writes nothing', asy
   let open = (): void => undefined
   const gate = new Promise<void>((resolve) => { open = resolve })
   const interrupt = built.subagents.interrupt
+  let reach = (): void => undefined
+  const reached = new Promise<void>((resolve) => { reach = resolve })
   built.subagents.interrupt = async (id) => {
+    reach()
     await gate
     await interrupt(id)
   }
@@ -2580,7 +2583,8 @@ void test('a watcher interrupt that outlives its controller writes nothing', asy
     }]
   })
   controller.start()
-  await new Promise((resolve) => setTimeout(resolve, 30))
+  // The intent is saved once the interrupt is called.
+  await reached
   controller.close()
   built.subagents.failNext = new RpcError('failed', 'no such run')
   open()
@@ -2991,3 +2995,190 @@ void test('a turn of the watch a reload closed under its watcher is not resumed'
     assert.equal(await readFile(statePath(built.runDir), 'utf8'), before)
     assert.deepEqual(built.subagents.calls.slice(calls), [])
   })
+// The child a watcher interrupted has not written its session file yet.
+const NO_FILE = new RpcError('failed',
+  "Async run 'seed-1' session file does not exist: /runs/seed-1/session.jsonl")
+// A stub run whose scout a watcher interrupted before a restart, resumed with the text
+// of the watcher: the first resume finds no session file, the next ones fail with then,
+// every resume finds no file when always.
+async function missingFileRun (
+  options: {
+    now?: () => Date
+    always?: boolean
+    then?: Error[]
+    missing?: RpcError
+    pollMs?: number
+  } = {}
+): Promise<StubRun> {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const pending = built.state.agents[AGENT].pending
+  assert.ok(pending !== undefined)
+  pending.watchFor = 'seed-1'
+  built.subagents.setStatus('Run seed-1\nState: paused')
+  const subagents = built.subagents
+  const resume = subagents.resume
+  const missing = options.missing ?? NO_FILE
+  const failures = [missing, ...(options.then ?? [])]
+  subagents.resume = async (id, message) => {
+    const error = options.always === true ? missing : failures.shift()
+    if (error === undefined) return await resume(id, message)
+    subagents.calls.push({ method: 'resume', id, text: message })
+    throw error
+  }
+  const controller = built.controller(STAGES, {
+    pollMs: options.pollMs ?? 5,
+    watchers: [{
+      periodMs: 3_600_000,
+      tick: async () => undefined,
+      resumeText: async (_host, key) => key === AGENT ? 'текст надзора' : undefined
+    }],
+    ...(options.now === undefined ? {} : { now: options.now })
+  })
+  controller.start()
+  await controller.reconcile()
+  await settle(controller)
+  return { built, controller }
+}
+// Waits for a condition with a wide margin instead of a fixed sleep.
+async function until (check: () => boolean | Promise<boolean>): Promise<void> {
+  const end = Date.now() + 15_000
+  while (!await check()) {
+    assert.ok(Date.now() < end, 'the condition did not come true in time')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+function resumeCount (built: BuiltRun): number {
+  return built.subagents.calls.filter((call) => call.method === 'resume').length
+}
+void test('a resume after a watcher interrupt waits for the session file', async () => {
+  const { built, controller } = await missingFileRun()
+  await until(() => resumeCount(built) >= 2)
+  await settle(controller)
+  const resumes = built.subagents.calls.filter((call) => call.method === 'resume')
+  assert.deepEqual(resumes.map((call) => call.text), ['текст надзора', 'текст надзора'])
+  assert.equal(controller.snapshot.paused, undefined)
+  const pending = controller.snapshot.agents[AGENT].pending
+  assert.equal(pending?.runId, built.subagents.lastRun())
+  assert.equal(pending?.missingSince, undefined)
+  const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+  assert.equal(ledger.split('файла сессии ещё нет, продолжение отложено').length, 2)
+  assert.equal(ledger.split('текст надзора отложен до файла сессии').length, 2)
+  assert.equal(ledger.split('текст надзора отправлен').length, 2)
+  controller.close()
+})
+// Read again after each wait: an assertion on the snapshot narrows it for the compiler.
+function pausedReason (controller: RunController): string {
+  return controller.snapshot.paused?.reason ?? ''
+}
+void test('a session file missing for the whole wait pauses the run', async () => {
+  let clock = Date.parse('2099-01-01T00:00:00Z')
+  const now = (): Date => new Date(clock)
+  const { built, controller } = await missingFileRun({ now, always: true })
+  await until(() => resumeCount(built) >= 2)
+  await settle(controller)
+  assert.equal(controller.snapshot.paused, undefined)
+  clock += 30_000
+  await until(() => controller.snapshot.paused !== undefined)
+  await settle(controller)
+  const reason = pausedReason(controller)
+  assert.ok(reason.includes('session file does not exist'), reason)
+  const pending = controller.snapshot.agents[AGENT].pending
+  assert.equal(pending?.stale, true)
+  assert.equal(pending?.missingSince, undefined)
+  // The poll leaves the resume to its timer; the retries add no lines of their own.
+  const resumes = built.subagents.calls.filter((call) => call.method === 'resume')
+  assert.equal(resumes.length, 3)
+  const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+  assert.equal(ledger.split('файла сессии ещё нет, продолжение отложено').length, 2)
+  assert.equal(ledger.split('текст надзора отложен до файла сессии').length, 2)
+  controller.close()
+})
+void test('a retry timer that fired in a pause goes on after continue', async () => {
+  // The poll is too slow for the test: only a timer can bring the retry.
+  const { built, controller } = await missingFileRun({ pollMs: 3_600_000 })
+  try {
+    await until(() => resumeCount(built) === 1)
+    await settle(controller)
+    await controller.pause('пауза теста')
+    // Past the timer of the retry, which finds the run paused.
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+    assert.equal(resumeCount(built), 1)
+    await controller.resume()
+    const since = Date.now()
+    await until(() => resumeCount(built) === 2)
+    assert.ok(Date.now() - since < 3000)
+    await settle(controller)
+    const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+    assert.equal(ledger.split('файла сессии ещё нет, продолжение отложено').length, 2)
+    assert.equal(ledger.split('текст надзора отложен до файла сессии').length, 2)
+  } finally {
+    controller.close()
+  }
+})
+// The path of the session file comes from the directory of the project: its words are
+// no sign of a busy session.
+for (const word of ['running', 'steer', 'busy']) {
+  void test(`a session file path with "${word}" still waits for the file`, async () => {
+    let clock = Date.parse('2099-01-01T00:00:00Z')
+    const now = (): Date => new Date(clock)
+    const missing = new RpcError('failed',
+      `Async run 'seed-1' session file does not exist: /runs/${word}-queue/s.jsonl`)
+    const { built, controller } = await missingFileRun({ now, always: true, missing })
+    try {
+      await until(() => resumeCount(built) >= 2)
+      // No settle here: a busy loop would keep the queue from ever resting.
+      const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+      assert.ok(!ledger.includes('сессия занята'), ledger)
+      assert.equal(controller.snapshot.paused, undefined)
+      assert.equal(ledger.split('файла сессии ещё нет, продолжение отложено').length, 2)
+      clock += 30_000
+      await until(() => controller.snapshot.paused !== undefined)
+      assert.ok(pausedReason(controller).includes('session file does not exist'))
+    } finally {
+      controller.close()
+    }
+  })
+}
+void test('a pause on a timeout starts the wait for the session file anew', async () => {
+  let clock = Date.parse('2099-01-01T00:00:00Z')
+  const now = (): Date => new Date(clock)
+  const timeout = new RpcError('timeout', 'pi-subagents did not answer')
+  const { built, controller } = await missingFileRun({ now, then: [timeout, NO_FILE] })
+  try {
+    await until(() => controller.snapshot.paused !== undefined)
+    await settle(controller)
+    assert.equal(controller.snapshot.agents[AGENT].pending?.missingSince, undefined)
+    clock += 30_000
+    built.subagents.setStatus('session idle')
+    await controller.resume()
+    await settle(controller)
+    assert.equal(controller.snapshot.paused, undefined)
+    const text = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+    assert.equal(text.split('файла сессии ещё нет, продолжение отложено').length, 3)
+  } finally {
+    controller.close()
+  }
+})
+void test('a busy session on the retry ends the wait for the session file', async () => {
+  // The clock passes the whole wait before the retry: a wait the busy session did not
+  // end would pause the run on the next missing file.
+  let clock = Date.parse('2099-01-01T00:00:00Z')
+  const now = (): Date => new Date(clock)
+  const busy = new RpcError('failed', 'the session is running a turn')
+  const { built, controller } = await missingFileRun({ now, then: [busy, NO_FILE] })
+  clock += 30_000
+  await until(async () => (await readFile(join(built.runDir, 'ledger.md'), 'utf8'))
+    .split('файла сессии ещё нет, продолжение отложено').length === 3)
+  await settle(controller)
+  assert.equal(controller.snapshot.paused, undefined)
+  const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+  assert.ok(ledger.includes(`${AGENT}: сессия занята, запрос отложен`))
+  // The missing file after the busy session starts a wait of its own.
+  assert.equal(ledger.split('файла сессии ещё нет, продолжение отложено').length, 3)
+  controller.close()
+})

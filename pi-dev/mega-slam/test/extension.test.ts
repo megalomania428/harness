@@ -3,13 +3,16 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import { SessionManager, type ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import { REGISTER_EVENT } from '../src/core/agents.ts'
 import { NULL_MODEL, NULL_PROVIDER } from '../src/core/models.ts'
 import megaSlam, {
   bindSession, boundRunDir, parseCommand, restoreNullModel, RUN_ENTRY, taskText, tell
 } from '../src/extension.ts'
-import { tempDir } from './helpers.ts'
+import { holdFs, tempDir } from './helpers.ts'
+import { loadState, saveState } from '../src/core/state.ts'
+import { buildRun, fakeBus, type BuiltRun } from './run-builder.ts'
 void test('task.md keeps the argument and an intact copy of the plan', async () => {
   const dir = await tempDir()
   const plan = join(dir, 'plan.md')
@@ -150,3 +153,168 @@ void test('a bound session whose run fails to open stays on the null model', asy
   assert.equal(aborted, 1)
   assert.deepEqual(await handlers.get('input')?.({}, ctx), { action: 'handled' })
 })
+// A reopened regulation session with a question to the coordinator, driven by the
+// events of Pi alone.
+async function reopenedSession (): Promise<{
+  built: BuiltRun
+  start: () => Promise<void>
+  stop: () => void
+  reply: () => void
+  told: string[]
+}> {
+  type Handler = (event: unknown, ctx: unknown) => unknown
+  const built = await buildRun({ phase: 'waiting' })
+  const sessionFile = join(built.root, 'coordinator.jsonl')
+  await writeFile(sessionFile, '')
+  built.state.coordinator = { sessionId: 'coordinator', sessionFile }
+  built.state.prompts = [{
+    id: 'p01',
+    title: 'Запрос агента',
+    file: join(built.runDir, 'questions-01.md'),
+    questions: [{ id: 'reply', question: 'что выбрать?' }],
+    target: { kind: 'supervisor', agentKey: 'x', runId: 'r', replyTo: 't' },
+    peer: { requestId: 'ask-1', to: 'coordinator', corrections: 0 }
+  }]
+  await saveState(built.state)
+  const handlers = new Map<string, Handler>()
+  const events = fakeBus()
+  // pi-subagents answers a registration of agents in the event itself.
+  events.on(REGISTER_EVENT, (request) => {
+    const registration = { dispose: () => undefined }
+    ;(request as { result?: unknown }).result = { ok: true, registration }
+  })
+  const pi = {
+    events,
+    registerProvider: () => undefined,
+    registerCommand: () => undefined,
+    getAllTools: () => [{ name: 'ask_user' }],
+    on: (name: string, handler: Handler) => { handlers.set(name, handler) },
+    setModel: async () => true,
+    appendEntry: () => undefined
+  } as unknown as ExtensionAPI
+  megaSlam(pi)
+  const never = async (): Promise<undefined> => await new Promise(() => undefined)
+  const told: string[] = []
+  const notify = (text: string): void => { told.push(text) }
+  const ctx = {
+    hasUI: true,
+    ui: { notify, select: never, input: never },
+    model: { provider: NULL_PROVIDER, id: NULL_MODEL },
+    modelRegistry: { find: () => NULL },
+    sessionManager: {
+      getEntries: () => [
+        { type: 'custom', customType: RUN_ENTRY, data: { runDir: built.runDir } }
+      ],
+      getSessionId: () => 'session-test'
+    }
+  }
+  return {
+    built,
+    told,
+    start: async () => {
+      await handlers.get('session_start')?.({ reason: 'startup' }, ctx)
+    },
+    stop: () => { void handlers.get('session_shutdown')?.({}, ctx) },
+    reply: () => {
+      events.emit('subagent:peer-reply', {
+        requestId: 'ask-1',
+        to: 'coordinator',
+        status: 'replied',
+        message: '',
+        structuredReply: { answers: { reply: { values: [], custom: 'путь Б' } } }
+      })
+    }
+  }
+}
+async function taken (built: BuiltRun): Promise<void> {
+  const end = Date.now() + 15_000
+  while ((await loadState(built.runDir)).prompts.length > 0) {
+    assert.ok(Date.now() < end, 'the reply was not taken')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+void test('a reply before the controller starts is taken once it starts', async () => {
+  const session = await reopenedSession()
+  try {
+    const started = session.start()
+    session.reply()
+    await started
+    await taken(session.built)
+  } finally {
+    session.stop()
+  }
+})
+void test('a reply a closed session left in its queue goes to the reopened one',
+  async () => {
+    const session = await reopenedSession()
+    try {
+      await session.start()
+      session.reply()
+      session.stop()
+      await session.start()
+      await taken(session.built)
+    } finally {
+      session.stop()
+    }
+  })
+
+void test('a reply between a shutdown and the next start goes to the reopened run',
+  async () => {
+    const session = await reopenedSession()
+    try {
+      await session.start()
+      session.stop()
+      session.reply()
+      await session.start()
+      await taken(session.built)
+    } finally {
+      session.stop()
+    }
+  })
+void test('an opening over a hung storage is refused within the handover limit',
+  { timeout: 30_000 }, async () => {
+    const session = await reopenedSession()
+    const disks: Array<ReturnType<typeof holdFs>> = []
+    const hold = (part: string): ReturnType<typeof holdFs> => {
+      const disk = holdFs('appendFile', (args) => args[1].includes(part))
+      disks.push(disk)
+      return disk
+    }
+    let opening: Promise<void> | undefined
+    try {
+      await session.start()
+      const work = hold('ответ координатора:')
+      session.reply()
+      const end = Date.now() + 15_000
+      while (!work.held()) {
+        assert.ok(Date.now() < end, 'the reply was not taken')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      session.stop()
+      const refusal = hold('не закончил работу')
+      mock.timers.enable({ apis: ['setTimeout'] })
+      let opened = false
+      opening = session.start().then(() => { opened = true })
+      let passed = 0
+      for (let step = 0; step < 180; step++) {
+        // Real turns of the event loop let the opening reach its next timer.
+        await new Promise((resolve) => setImmediate(resolve))
+        if (opened) break
+        mock.timers.tick(500)
+        passed += 500
+      }
+      assert.ok(opened, 'the opening still hangs')
+      assert.ok(refusal.held())
+      assert.ok(passed >= 65_000, `refused too early, after ${String(passed)} ms`)
+      assert.ok(session.told.some((text) =>
+        text.includes('не открыт') && text.includes('не закончил работу')))
+    } finally {
+      mock.timers.reset()
+      for (const disk of disks.reverse()) {
+        disk.open()
+        disk.restore()
+      }
+      await opening
+      session.stop()
+    }
+  })

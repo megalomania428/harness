@@ -1,4 +1,5 @@
-// cspell:ignore subagents закоммичен подсессии
+// cspell:ignore subagents unnarrowed закоммичен подсессии
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
@@ -17,7 +18,7 @@ import {
 } from './questions.ts'
 import { readReply } from './reply.ts'
 import {
-  RpcError, statusActivity, type Completion, type Launch, type Subagents,
+  RpcError, statusActivity, type Completion, type Launch, type PeerReply, type Subagents,
   type SupervisorRequest
 } from './rpc.ts'
 import {
@@ -37,6 +38,12 @@ export const DEFAULT_VARIANT = '06'
 const AMEND_PURPOSE = 'core:amend'
 // The stage of the requests of the watchers: their answers go to the watchers.
 const WATCH_STAGE = 'watch'
+// The child a watcher interrupted writes its session file only with its first message,
+// after pi-subagents has already called it paused: a resume that finds no file goes again
+// every RESUME_RETRY_MS until RESUME_WAIT_MS, then pauses as any failed resume.
+const RESUME_RETRY_MS = 2000
+const RESUME_WAIT_MS = 30_000
+const NO_SESSION_FILE = 'session file does not exist'
 const STAGE_NUMBERS: Readonly<Record<string, string>> = {
   setup: '0', inspection: '1', 'spec-review': '2', execution: '3', watch: '0'
 }
@@ -75,6 +82,8 @@ export interface ControllerDeps {
   // effects of the operation; the hook keeps its own record of what it did and handles
   // its own failures.
   readonly finished?: (host: FinishHost) => Promise<void>
+  // Sends the question sets on beside the form; without it they go to the form alone.
+  readonly questions?: QuestionChannel
 }
 // What a watcher gets from the controller; its calls run in the queue of the
 // controller. A watcher changes only state.watch of the state.
@@ -109,10 +118,41 @@ export interface Watcher {
   // undefined leaves it to the next watcher.
   readonly resumeText?: (host: WatchHost, agentKey: string) => Promise<string | undefined>
 }
-// The writes of WatchHost, which a closed controller skips; open tells the hook before
-// a call to another session that the controller still owns the run.
+// The writes of the run, which a closed controller still makes from the work it has in
+// its queue and skips beside it; open tells the hook before a call to another session
+// that the controller still owns the run.
 export type FinishHost = Pick<WatchHost, 'state' | 'ledger' | 'rpc' | 'save'> & {
   readonly open: () => boolean
+  // Runs a change of the state with its save in the queue of the controller; the calls
+  // to pi-subagents stay outside it. In the hook of a done run, which already runs in
+  // the queue, it runs the change at once.
+  readonly queued: (work: () => Promise<void>) => Promise<void>
+}
+// What the question channel gets: the writes of FinishHost and the answers of another
+// session, taken as those of the form; accept is false for a prompt gone or answered.
+export type ChannelHost = FinishHost & {
+  // Starts work beside the queue; a failure of it pauses the run as one of the queue.
+  readonly detached: (work: () => Promise<void>) => void
+  // Queues a reply again as one that just came, so a close hands it over unhandled.
+  readonly replay: (reply: PeerReply) => void
+  readonly accept: (promptId: string, answers: Answers) => Promise<boolean>
+}
+// The questions of the run beyond the form of the regulation session. asked, answered
+// and reopened run beside the queue of the controller, replied in it; they handle their
+// own failures. Their peerAsk and peerCancel never wait in the queue; the stage effects
+// and the outcome of the run still call pi-subagents in it.
+export interface QuestionChannel {
+  // A question set was saved and its form is on its way.
+  readonly asked: (host: ChannelHost, prompt: PendingPrompt) => Promise<void>
+  // The core closed the question without an answer of the coordinator, such as by an
+  // answer of the form; its request is saved in state.withdrawals.
+  readonly answered: (host: ChannelHost, prompt: PendingPrompt) => Promise<void>
+  readonly replied: (host: ChannelHost, reply: PeerReply) => Promise<void>
+  // The regulation session opened again.
+  readonly reopened: (host: ChannelHost) => Promise<void>
+  // The controller starts: the requests a closed one of this process left on their way
+  // become its own before any reply reaches it.
+  readonly takeOver: (host: ChannelHost) => void
 }
 type Result = Pick<Completion, 'success' | 'state' | 'output' | 'error'>
 function schemas (): Map<string, JsonSchema> {
@@ -129,6 +169,59 @@ function modelPart (model: string): string {
 function message (error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
+// Longer than the timeout of an RPC, so a hung call ends by itself first.
+export const HANDOVER_MS = 65_000
+// The longest a refused handover waits for its ledger line in a storage that may hang.
+const REFUSAL_LINE_MS = 5_000
+
+// undefined once the limit passes first; the promise goes on.
+async function within<T> (promise: Promise<T>, limitMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<undefined>((resolve) => {
+    const expire = (): void => { resolve(undefined) }
+    timer = setTimeout(expire, limitMs) // DevSkim: ignore DS172411
+  })
+  try {
+    return await Promise.race([promise, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// Waits for the work of a closed controller and gives the replies it left unhandled.
+type Release = () => Promise<PeerReply[]>
+
+// A reload makes a new instance of this module: the closed controllers are kept in the
+// process, by the run directory.
+function closedRuns (): Map<string, Set<Release>> {
+  const key = Symbol.for('mega-slam.closed-controllers')
+  const holder = globalThis as { [key]?: Map<string, Set<Release>> }
+  holder[key] ??= new Map()
+  return holder[key]
+}
+
+// The files of a run have one owner: the next controller reads state.json only after the
+// work of the closed ones has ended. Work over the limit keeps the run closed.
+export async function takeOwnership (
+  runDir: string, limitMs = HANDOVER_MS
+): Promise<PeerReply[]> {
+  const closed = closedRuns().get(runDir) ?? new Set<Release>()
+  const replies: PeerReply[] = []
+  for (const release of closed) {
+    const left = await within(release(), limitMs)
+    if (left === undefined) {
+      const reason = 'прежний контроллер прогона не закончил работу за ' +
+        `${String(limitMs / 1000)} с; открой сессию регламента заново`
+      // A failed or hung line must neither replace the refusal nor hold it.
+      const line = ledgerOf(join(runDir, 'ledger.md')).event(reason)
+      await within(line.catch(() => undefined), REFUSAL_LINE_MS)
+      throw new Error(reason)
+    }
+    closed.delete(release)
+    replies.push(...left)
+  }
+  return replies
+}
 // The run controller: the state machine of the run in place of the orchestrator model.
 // Every change of the run goes through one queue, so completions, commands and timers
 // never interleave; forms wait for the human outside of it.
@@ -142,9 +235,13 @@ export class RunController {
   private timer: ReturnType<typeof setInterval> | undefined
   private readonly watchTimers: Array<ReturnType<typeof setInterval>> = []
   private readonly ticking = new Set<Watcher>()
-  // A tick still running when its controller closes writes nothing: a reloaded run has
-  // its own state, which an old save would overwrite.
+  // A closed controller starts no work; the work its queue has goes to its end with its
+  // writes before another controller takes the run over.
   private closed = false
+  // True in the work of the queue, false in the work beside it.
+  private readonly inQueue = new AsyncLocalStorage<boolean>()
+  // The ledger lines on their way.
+  private readonly writing = new Set<Promise<void>>()
   private showing = false
   // The run became done or was reopened done: the hook goes once after the first
   // operation that leaves the run settled, so the outcome has the lines of every effect.
@@ -158,6 +255,16 @@ export class RunController {
   private readonly waitingAmends = new Set<string>()
   // Amendments a busy architect already heard of by steer.
   private readonly steeredAmends = new Set<string>()
+  // Replies of peer sessions whose work has not started: pi-subagents gives each once.
+  private readonly unhandled = new Set<PeerReply>()
+  // The reply of the work of the queue: handled once a save stores what it did.
+  private replying: PeerReply | undefined
+  // A dropped question whose withdrawal goes once a save has stored it.
+  private toWithdraw: PendingPrompt | undefined
+  // The open forms by prompt: an answer of the coordinator closes its form.
+  private readonly dismissals = new Map<string, AbortController>()
+  // The timers of the resumes that wait for the session file of the agent.
+  private readonly retries = new Map<string, ReturnType<typeof setTimeout>>()
   // The effects of the stage handler that runs now.
   private effects: StageEffect[] | undefined
   // Counts the saves, so a drain can tell whether a failed effect reached state.json.
@@ -165,7 +272,24 @@ export class RunController {
   constructor (state: RunState, deps: ControllerDeps) {
     this.state = state
     this.deps = deps
-    this.ledger = ledgerOf(join(state.runDir, 'ledger.md'), deps.now)
+    const ledger = ledgerOf(join(state.runDir, 'ledger.md'), deps.now)
+    this.ledger = {
+      path: ledger.path,
+      event: async (text) => {
+        if (!this.writable()) return
+        const line = ledger.event(text)
+        this.writing.add(line)
+        try {
+          await line
+        } finally {
+          this.writing.delete(line)
+        }
+      }
+    }
+  }
+
+  private writable (): boolean {
+    return !this.closed || this.inQueue.getStore() === true
   }
 
   get snapshot (): Readonly<RunState> {
@@ -179,6 +303,10 @@ export class RunController {
     this.offs.push(this.deps.rpc.onSupervisor((request) => {
       void this.guarded(async () => { await this.onSupervisor(request) })
     }))
+    if (this.deps.questions !== undefined) {
+      this.offs.push(this.deps.rpc.onPeerReply((reply) => { this.peerReply(reply) }))
+      this.deps.questions.takeOver(this.channelHost())
+    }
     // The timer must not keep Pi or a test process alive on its own.
     this.timer = setInterval(() => {
       void this.guarded(async () => { await this.poll() })
@@ -197,12 +325,48 @@ export class RunController {
     }
   }
 
+  peerReply (reply: PeerReply): void {
+    const channel = this.deps.questions
+    if (channel === undefined) return
+    this.unhandled.add(reply)
+    void this.guarded(async () => {
+      this.replying = reply
+      let handled = false
+      try {
+        await channel.replied(this.channelHost(), reply)
+        handled = true
+      } finally {
+        this.replying = undefined
+        if (handled || !this.closed) this.unhandled.delete(reply)
+      }
+    })
+  }
+
+  // takeOwnership of the run waits for this controller and gets the replies left in its
+  // queue. Its forms close: the next controller shows their questions.
   close (): void {
+    if (this.closed) return
     this.closed = true
+    for (const dismissal of this.dismissals.values()) dismissal.abort()
     for (const off of this.offs.splice(0)) off()
     if (this.timer !== undefined) clearInterval(this.timer)
     this.timer = undefined
     for (const timer of this.watchTimers.splice(0)) clearInterval(timer)
+    for (const timer of this.retries.values()) clearTimeout(timer)
+    this.retries.clear()
+    const closed = closedRuns()
+    const releases = closed.get(this.state.runDir) ?? new Set<Release>()
+    closed.set(this.state.runDir, releases.add(async () => await this.release()))
+  }
+
+  private async release (): Promise<PeerReply[]> {
+    let tail: Promise<unknown>
+    do {
+      tail = this.queue
+      await tail
+    } while (tail !== this.queue)
+    await Promise.allSettled([...this.writing])
+    return [...this.unhandled]
   }
 
   // Waits until the queued work is done; tests and commands use it.
@@ -210,10 +374,13 @@ export class RunController {
     await this.serial(async () => undefined)
   }
 
-  private async serial<T> (work: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(work)
+  // Work that starts after close does nothing.
+  private async serial (work: () => Promise<void>): Promise<void> {
+    const run = this.queue.then(async () => {
+      if (!this.closed) await this.inQueue.run(true, work)
+    })
     this.queue = run.catch(() => undefined)
-    return await run
+    await run
   }
 
   // A failure of the regulation itself stops the run for the human instead of losing it.
@@ -222,30 +389,45 @@ export class RunController {
   private async guarded (work: () => Promise<void>): Promise<void> {
     try {
       await this.serial(async () => {
-        await work()
-        // A closed controller leaves the queue to the one that owns state.json now.
-        if (!this.closed) await this.drainOutbox()
-        if (!this.closed && this.finishDue && this.settled()) {
-          this.finishDue = false
-          await this.finish()
+        try {
+          await work()
+          // A closed controller leaves the queue to the one that takes the run over.
+          if (!this.closed) await this.drainOutbox()
+          if (!this.closed && this.finishDue && this.settled()) {
+            this.finishDue = false
+            await this.finish()
+          }
+        } catch (error) {
+          if (!this.closed) throw error
+          // No later work of a closed controller runs, so the failure ends in this one.
+          await this.fail(error)
         }
       })
     } catch (error) {
-      await this.serial(async () => {
-        // The pause goes first: it stays in memory when the disk refuses the save and
-        // the ledger, so continue takes the run up once the disk is back.
-        await this.pauseRun(`ошибка регламента: ${message(error)}`).catch(() => {
-          this.deps.notify(`mega-slam: пауза – ошибка регламента: ${message(error)}; ` +
-            '/mega-slam continue продолжит')
-        })
-        await this.ledger.event(`ошибка регламента: ${message(error)}`)
-      }).catch(() => undefined)
+      await this.serial(async () => { await this.fail(error) }).catch(() => undefined)
     }
+  }
+
+  private async fail (error: unknown): Promise<void> {
+    // The pause goes first: it stays in memory when the disk refuses the save and the
+    // ledger, so continue takes the run up once the disk is back.
+    await this.pauseRun(`ошибка регламента: ${message(error)}`).catch(() => {
+      this.deps.notify(`mega-slam: пауза – ошибка регламента: ${message(error)}; ` +
+        '/mega-slam continue продолжит')
+    })
+    await this.ledger.event(`ошибка регламента: ${message(error)}`)
   }
 
   private async save (): Promise<void> {
     await saveState(this.state)
+    if (this.replying !== undefined) this.unhandled.delete(this.replying)
     this.saves++
+    const dropped = this.toWithdraw
+    if (dropped === undefined) return
+    this.toWithdraw = undefined
+    this.detached(async () => {
+      await this.deps.questions?.answered(this.channelHost(), dropped)
+    })
   }
 
   // ---- stages
@@ -368,7 +550,7 @@ export class RunController {
     }
     const forms = this.state.prompts.filter((item) =>
       item.target.kind === 'stage' && item.target.stage === id)
-    this.state.prompts = this.state.prompts.filter((item) => !forms.includes(item))
+    this.drop(forms)
     for (const form of forms) {
       const note = `вопрос снят при выходе этапа: ${form.title}`
       drops.push({ kind: 'drop', note })
@@ -383,7 +565,7 @@ export class RunController {
   private async drainOutbox (): Promise<void> {
     const outbox = this.state.outbox
     if (outbox === undefined) return
-    while (this.state.paused === undefined) {
+    while (this.state.paused === undefined && !this.closed) {
       const index = outbox.findIndex((effect) => effect.kind !== 'request' ||
         this.state.agents[this.keyOf(effect.spec)]?.pending === undefined)
       if (index < 0) break
@@ -530,7 +712,32 @@ export class RunController {
 
   private async finish (): Promise<void> {
     if (this.deps.finished === undefined) return
-    await this.deps.finished({ ...this.watchHost(), open: () => !this.closed })
+    await this.deps.finished({
+      ...this.watchHost(),
+      ...this.hostWrites(),
+      open: () => !this.closed,
+      queued: async (work) => { await work() }
+    })
+  }
+
+  private channelHost (): ChannelHost {
+    return {
+      ...this.watchHost(),
+      ...this.hostWrites(),
+      open: () => !this.closed,
+      queued: async (work) => { await this.guarded(work) },
+      detached: (work) => { this.detached(work) },
+      replay: (reply) => { this.peerReply(reply) },
+      accept: async (promptId, answers) =>
+        await this.acceptReply(promptId, { kind: 'answers', answers, by: 'coordinator' })
+    }
+  }
+
+  private hostWrites (): Pick<FinishHost, 'ledger' | 'save'> {
+    return {
+      ledger: this.ledger,
+      save: async () => { if (this.writable()) await this.save() }
+    }
   }
 
   // ---- agents
@@ -633,6 +840,7 @@ export class RunController {
     pending.watchFor = undefined
     pending.stale = undefined
     pending.unknownLaunch = undefined
+    pending.missingSince = undefined
     record.runIds.push(launch.runId)
     await this.save()
     await this.ledger.event(
@@ -644,9 +852,14 @@ export class RunController {
   ): Promise<void> {
     const pending = record.pending
     if (pending === undefined) return
-    if (error instanceof RpcError && /running|steer|busy/i.test(error.message)) {
+    // The path of the session file is in the refusal: its words must not read as a busy
+    // session.
+    if (error instanceof RpcError && !error.message.includes(NO_SESSION_FILE) &&
+      /running|steer|busy/i.test(error.message)) {
       // A human turn in the session of the agent: the request waits until it is idle.
+      // The session is there: a wait for its file is over.
       pending.deferred = text
+      pending.missingSince = undefined
       await this.save()
       await this.ledger.event(`${record.key}: сессия занята, запрос отложен`)
       return
@@ -657,12 +870,72 @@ export class RunController {
       // The launch may have started: no second one until the human decides.
       pending.stale = true
       pending.unknownLaunch = true
+      pending.missingSince = undefined
       await this.save()
       const cause = error.code === 'timeout' ? 'нет ответа pi-subagents' : error.message
       await this.pauseRun(`${record.key}: неизвестен исход запуска, ${cause}`)
       return
     }
+    if (error instanceof RpcError && error.message.includes(NO_SESSION_FILE) &&
+      pending.watchFor !== undefined && await this.awaitSessionFile(record, text)) return
     await this.giveUp(record, `pi-subagents: ${message(error)}`)
+  }
+
+  // The resume of a turn a watcher interrupted waits for the session file of the child:
+  // deferred as for a busy session, sent again by a timer of its own, by the poll once
+  // no timer waits.
+  private async awaitSessionFile (record: AgentRecord, text: string): Promise<boolean> {
+    const pending = record.pending
+    if (pending === undefined) return false
+    const now = this.deps.now?.() ?? new Date()
+    const first = pending.missingSince === undefined
+    const since = pending.missingSince ?? now.toISOString()
+    if (now.getTime() - Date.parse(since) >= RESUME_WAIT_MS) {
+      pending.missingSince = undefined
+      return false
+    }
+    pending.missingSince = since
+    pending.deferred = text
+    await this.save()
+    if (first) {
+      await this.ledger.event(
+        `${record.key}: файла сессии ещё нет, продолжение отложено`)
+    }
+    this.retryLater(record.key)
+    return true
+  }
+
+  // One timer per agent: the poll leaves the resume to it while it waits.
+  private retryLater (key: string): void {
+    if (this.retries.has(key)) return
+    const timer = setTimeout(() => { // DevSkim: ignore DS172411
+      void this.guarded(async () => {
+        this.retries.delete(key)
+        await this.sendDeferred(key)
+      })
+    }, RESUME_RETRY_MS)
+    timer.unref()
+    this.retries.set(key, timer)
+  }
+
+  // The deferred message of the agent, unless a pause or the human holds it.
+  private async sendDeferred (key: string): Promise<void> {
+    const record = this.state.agents[key] as AgentRecord | undefined
+    const pending = record?.pending
+    if (this.closed || this.state.paused !== undefined || record === undefined ||
+      pending?.deferred === undefined || pending.stale === true) return
+    const watched = pending.deferredWatch === true
+    const waiting = pending.missingSince !== undefined
+    await this.send(record, pending.deferred)
+    if (!watched) return
+    // A retry that still finds no session file keeps the lines of the first refusal.
+    const after = record.pending
+    if (waiting && after?.deferred !== undefined && after.missingSince !== undefined) {
+      after.deferredWatch = true
+      await this.save()
+      return
+    }
+    await this.watchOutcome(record)
   }
 
   private recordOf (runId: string): AgentRecord | undefined {
@@ -982,8 +1255,22 @@ export class RunController {
   private dropPrompts (agentKey: string): string {
     const dropped = this.state.prompts.filter((item) =>
       item.target.kind !== 'stage' && item.target.agentKey === agentKey)
-    this.state.prompts = this.state.prompts.filter((item) => !dropped.includes(item))
+    this.drop(dropped)
     return dropped.map((item) => item.title).join('; ')
+  }
+
+  // A question of the coordinator dropped with its prompt is withdrawn: its id goes into
+  // the same save, and the cancel follows that save outside the queue.
+  private drop (dropped: PendingPrompt[]): void {
+    this.state.prompts = this.state.prompts.filter((item) => !dropped.includes(item))
+    for (const prompt of dropped) {
+      // The channel hears of every closed question, also of one it never got an id for.
+      this.toWithdraw = prompt
+      const peer = prompt.peer
+      if (peer?.requestId === undefined) continue
+      this.state.withdrawals = [...(this.state.withdrawals ?? []), peer.requestId]
+      peer.requestId = undefined
+    }
   }
 
   private async interrupt (record: AgentRecord): Promise<boolean> {
@@ -1012,8 +1299,8 @@ export class RunController {
     }
   }
 
-  // Every write a watcher starts checks the controller right before it: a reload may
-  // close it at any await, and the reloaded run has its own state and ledger lines.
+  // The writes of the watchers: a reload may close the controller at any await, and a
+  // closed one skips them, so the watcher of the next one starts from a consistent state.
   private async watchSave (): Promise<void> {
     if (!this.closed) await this.save()
   }
@@ -1077,7 +1364,7 @@ export class RunController {
     const outbox = this.state.outbox ?? []
     outbox.push({ kind: 'request', stage: WATCH_STAGE, spec })
     this.state.outbox = outbox
-    await this.save()
+    await this.watchSave()
   }
 
   private async pauseForWatch (reason: string): Promise<void> {
@@ -1115,11 +1402,13 @@ export class RunController {
     }
     const outcome = pending?.runId !== undefined
       ? 'отправлен'
-      : pending?.deferred !== undefined
-        ? 'отложен до свободной сессии'
-        : pending?.unknownLaunch === true
-          ? 'отправлен с неизвестным исходом запуска'
-          : 'не отправлен: запуск не удался'
+      : pending?.deferred !== undefined && pending.missingSince !== undefined
+        ? 'отложен до файла сессии'
+        : pending?.deferred !== undefined
+          ? 'отложен до свободной сессии'
+          : pending?.unknownLaunch === true
+            ? 'отправлен с неизвестным исходом запуска'
+            : 'не отправлен: запуск не удался'
     await this.ledger.event(`${record.key}: текст надзора ${outcome}`)
   }
 
@@ -1181,16 +1470,34 @@ export class RunController {
     const file = questionsPath(this.state.runDir, this.state.counters.questions)
     await writeQuestions(file, title, questions)
     mark?.()
-    await this.addPrompt({ title, file, questions, target })
+    const added = await this.addPrompt({ title, file, questions, target })
+    // Its own work of the queue: the form opens without waiting for pi-subagents.
+    this.detached(async () => {
+      const open = this.state.prompts
+        .find((item) => item.id === added.id && item.reply === undefined)
+      if (open !== undefined) await this.deps.questions?.asked(this.channelHost(), open)
+    })
   }
 
-  private async addPrompt (prompt: Omit<PendingPrompt, 'id'>): Promise<void> {
+  // The calls of the channel to pi-subagents wait up to a timeout: they run beside the
+  // queue, and only their changes of the state go through it.
+  private detached (work: () => Promise<void>): void {
+    this.inQueue.exit(() => {
+      void work().catch(async (error: unknown) => {
+        await this.guarded(async () => { throw error })
+      })
+    })
+  }
+
+  private async addPrompt (prompt: Omit<PendingPrompt, 'id'>): Promise<PendingPrompt> {
     this.state.counters.prompts++
-    this.state.prompts.push({ id: `p${pad2(this.state.counters.prompts)}`, ...prompt })
+    const added = { id: `p${pad2(this.state.counters.prompts)}`, ...prompt }
+    this.state.prompts.push(added)
     await this.save()
     await this.ledger.event(`вопрос человеку: ${prompt.title}` +
       (prompt.file === undefined ? '' : ` (${basename(prompt.file)})`))
-    void this.showPrompts()
+    this.inQueue.exit(() => { void this.showPrompts() })
+    return added
   }
 
   // Shows the open prompts one by one; a form the human puts off stays open until
@@ -1203,7 +1510,7 @@ export class RunController {
       for (;;) {
         const prompt = this.state.prompts
           .find((item) => !seen.has(item.id) && item.reply === undefined)
-        if (prompt === undefined) break
+        if (this.closed || prompt === undefined) break
         seen.add(prompt.id)
         if (!await this.showPrompt(prompt)) {
           this.deps.notify(`mega-slam: «${prompt.title}» ждёт ответа: /mega-slam answer`)
@@ -1219,15 +1526,28 @@ export class RunController {
   private async showPrompt (prompt: PendingPrompt): Promise<boolean> {
     // The work that added the prompt finishes first, so the form sees its stage data.
     await this.idle()
-    if (!this.state.prompts.some((item) => item.id === prompt.id)) return true
+    if (this.closed) return true
+    // The coordinator may have answered while the form waited for the queue; the copy
+    // in the state keeps the type of prompt.reply unnarrowed for the code below.
+    const current = this.state.prompts.find((item) => item.id === prompt.id)
+    if (current === undefined || current.reply !== undefined) return true
     const ui = this.deps.ui()
+    const dismissal = new AbortController()
+    this.dismissals.set(prompt.id, dismissal)
     let reply: PromptReply | undefined
     try {
-      reply = await this.formReply(prompt, ui)
+      reply = await this.formReply(prompt, ui, dismissal.signal)
     } catch (error) {
+      if (this.closed) return true
       await this.ledger.event(`форма «${prompt.title}» не показана: ${message(error)}`)
       return false
+    } finally {
+      this.dismissals.delete(prompt.id)
     }
+    // The coordinator answered while the form was open, and closed it; a form that gave
+    // its answer all the same goes on and hears that the coordinator came first.
+    if (dismissal.signal.aborted && reply === undefined) return true
+    if (this.closed && reply === undefined) return true
     if (reply === undefined) {
       if ((ui === undefined || !ui.hasUI) && prompt.questions !== undefined) {
         this.deps.notify(questionsText(prompt.title, prompt.questions))
@@ -1237,14 +1557,22 @@ export class RunController {
     const given = reply
     let taken = false
     await this.guarded(async () => { taken = await this.acceptReply(prompt.id, given) })
+    if (this.closed) return true
+    const earlier = prompt.reply
+    if (!taken && earlier?.kind === 'answers' && earlier.by === 'coordinator') {
+      this.deps.notify(`mega-slam: на «${prompt.title}» уже отвечено координатором`)
+      await this.ledger.event(
+        `ответ человека на «${prompt.title}» не принят: уже отвечено координатором`)
+      return true
+    }
     return taken
   }
 
   private async formReply (
-    prompt: PendingPrompt, ui: UiContext | undefined
+    prompt: PendingPrompt, ui: UiContext | undefined, signal: AbortSignal
   ): Promise<PromptReply | undefined> {
     if (prompt.questions !== undefined) {
-      const answers = await askHuman(ui, prompt.questions)
+      const answers = await askHuman(ui, prompt.questions, signal)
       return answers === undefined ? undefined : { kind: 'answers', answers }
     }
     const target = prompt.target
@@ -1267,15 +1595,38 @@ export class RunController {
     const prompt = this.state.prompts.find((item) => item.id === id)
     if (prompt === undefined || prompt.reply !== undefined) return false
     prompt.reply = reply
-    await this.save()
-    await this.ledger.event(`ответ человека: ${prompt.title}`)
-    await this.record(prompt)
-    if (this.state.paused !== undefined) {
-      await this.ledger.event(`ответ «${prompt.title}» ждёт продолжения прогона`)
-      return true
+    const coordinator = reply.kind === 'answers' && reply.by === 'coordinator'
+    const peer = prompt.peer
+    if (!coordinator && peer?.requestId !== undefined) {
+      // Saved with the answer: a restart before the withdrawal still withdraws it.
+      this.state.withdrawals = [...(this.state.withdrawals ?? []), peer.requestId]
+      peer.requestId = undefined
     }
-    await this.deliverReply(prompt)
-    return true
+    await this.save()
+    // Before the writes of the run: a failed one must not leave the form open.
+    if (coordinator) {
+      this.dismissals.get(id)?.abort()
+      this.deps.notify(`mega-slam: на «${prompt.title}» ответил координатор`)
+    }
+    try {
+      await this.ledger.event(
+        `${coordinator ? 'ответ координатора' : 'ответ человека'}: ${prompt.title}`)
+      await this.record(prompt)
+      if (this.state.paused !== undefined) {
+        await this.ledger.event(`ответ «${prompt.title}» ждёт продолжения прогона`)
+        return true
+      }
+      await this.deliverReply(prompt)
+      return true
+    } finally {
+      // The withdrawal of the question waits for pi-subagents: the answer and the
+      // effects it brings go first.
+      if (!coordinator) {
+        this.detached(async () => {
+          await this.deps.questions?.answered(this.channelHost(), prompt)
+        })
+      }
+    }
   }
 
   // The prompt leaves the state before the delivery, so the first save of the delivery
@@ -1303,7 +1654,7 @@ export class RunController {
       const questions = prompt.questions ?? []
       this.state.answered.push({ file: prompt.file, questions })
       await appendDecisions(join(this.state.runDir, 'decisions.md'),
-        `${basename(prompt.file)}: ${prompt.title}`, questions, reply.answers)
+        `${basename(prompt.file)}: ${prompt.title}`, questions, reply.answers, reply.by)
     }
     prompt.recorded = true
     await this.save()
@@ -1439,6 +1790,13 @@ export class RunController {
     this.state.paused = undefined
     await this.save()
     await this.ledger.event('продолжение прогона')
+    // A timer that fired in the pause is gone: the wait for a session file goes on.
+    for (const record of Object.values(this.state.agents)) {
+      const pending = record.pending
+      if (pending?.deferred !== undefined && pending.missingSince !== undefined) {
+        this.retryLater(record.key)
+      }
+    }
     await this.deliverInbox()
     await this.deliverStops()
     // Replies go first: an answer to a request of an interrupted run joins the message
@@ -1783,6 +2141,11 @@ export class RunController {
   async reconcile (): Promise<void> {
     await this.guarded(async () => {
       if (this.state.phase === 'done') this.finishDue = true
+      // A coordinator whose session is gone leaves the run before anything asks it.
+      const channel = this.deps.questions
+      if (channel !== undefined) {
+        this.detached(async () => { await channel.reopened(this.channelHost()) })
+      }
       // A crash between the binding of the session and the first save of setup leaves a
       // run that never entered a stage.
       if (this.state.phase === 'setup' && this.state.stage === undefined) {
@@ -1822,6 +2185,10 @@ export class RunController {
           continue
         }
         if (pending.runId !== undefined) live.push(record)
+        // A resume that waited for the session file before the restart goes on waiting.
+        if (pending.deferred !== undefined && pending.missingSince !== undefined) {
+          this.retryLater(record.key)
+        }
       }
       // A paused run asks nothing of its agents before continue.
       for (const record of live) {
@@ -1915,9 +2282,8 @@ export class RunController {
       // A launch of unknown outcome goes out again only through retry: after status or
       // the word of the human.
       if (pending.deferred !== undefined && pending.stale !== true) {
-        const watched = pending.deferredWatch === true
-        await this.send(record, pending.deferred)
-        if (watched) await this.watchOutcome(record)
+        // A resume that waits for the session file goes by its own timer.
+        if (!this.retries.has(record.key)) await this.sendDeferred(record.key)
       } else if (this.watch.has(record.key)) {
         this.watch.delete(record.key)
         if (pending.stale === true) await this.retry(record)

@@ -6,6 +6,7 @@ export const RPC_REQUEST = 'subagents:rpc:v1:request'
 export const RPC_REPLY = 'subagents:rpc:v1:reply:'
 export const COMPLETE_EVENT = 'subagent:async-complete'
 export const SUPERVISOR_EVENT = 'subagent:supervisor-request'
+export const PEER_REPLY_EVENT = 'subagent:peer-reply'
 export class RpcError extends Error {
   readonly code: string
   constructor (code: string, message: string) {
@@ -82,6 +83,17 @@ export interface PeerOpener {
   sessionId: string
   sessionFile: string
 }
+// The answer of another session to a question of this one, subagent:peer-reply of
+// pi-subagents 0.69.0-p010. status: replied, refused or expired; structured: the JSON
+// of a replied interview, parseError: why it is no JSON.
+export interface PeerReply {
+  requestId: string
+  to: string
+  status: string
+  message: string
+  structured?: unknown
+  parseError?: string
+}
 export interface Subagents {
   readonly ping: () => Promise<Record<string, unknown>>
   readonly spawn: (agent: string, task: string, model: string) => Promise<Launch>
@@ -98,6 +110,14 @@ export interface Subagents {
   readonly peerMessage: (
     to: string, message: string, data: Record<string, unknown>
   ) => Promise<string>
+  // Asks the model of another session for a structured answer and gives the request id;
+  // the answer comes as a PeerReply, the question waking a closed session only later.
+  readonly peerAsk: (
+    to: string, message: string, interview: Record<string, unknown>
+  ) => Promise<string>
+  // Withdraws an open question; an answer already given still comes as a PeerReply.
+  readonly peerCancel: (requestId: string) => Promise<void>
+  readonly onPeerReply: (handler: (reply: PeerReply) => void) => () => void
   readonly onComplete: (handler: (completion: Completion) => void) => () => void
   readonly onSupervisor: (handler: (request: SupervisorRequest) => void) => () => void
 }
@@ -146,6 +166,22 @@ export function parseSupervisor (data: unknown): SupervisorRequest | undefined {
     agent: text(data.agent),
     reason: text(data.reason),
     message: text(data.message)
+  }
+}
+export function parsePeerReply (data: unknown): PeerReply | undefined {
+  if (!isRecord(data) || text(data.requestId) === '' || text(data.to) === '' ||
+    text(data.status) === '') return undefined
+  return {
+    requestId: text(data.requestId),
+    to: text(data.to),
+    status: text(data.status),
+    message: text(data.message),
+    ...(Object.hasOwn(data, 'structuredReply')
+      ? { structured: data.structuredReply }
+      : {}),
+    ...(typeof data.structuredReplyParseError === 'string'
+      ? { parseError: data.structuredReplyParseError }
+      : {})
   }
 }
 function parseActivity (data: Record<string, unknown>): RunActivity {
@@ -276,6 +312,20 @@ export function subagentsClient (events: EventBus, timeoutMs = 60_000): Subagent
       }
       return requestId
     },
+    peerAsk: async (to, message, interview) => {
+      const reply = await request('peerAsk',
+        { to, reason: 'interview_request', message, interview })
+      const requestId = text(reply.requestId)
+      if (requestId === '') {
+        throw new RpcError('bad_reply', 'peerAsk reply without a request id')
+      }
+      return requestId
+    },
+    peerCancel: async (requestId) => { await request('peerCancel', { requestId }) },
+    onPeerReply: (handler) => events.on(PEER_REPLY_EVENT, (data) => {
+      const reply = parsePeerReply(data)
+      if (reply !== undefined) handler(reply)
+    }),
     onComplete: (handler) => events.on(COMPLETE_EVENT, (data) => {
       const completion = parseCompletion(data)
       if (completion !== undefined) handler(completion)

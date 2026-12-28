@@ -64,6 +64,7 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - A request about something else starts with `compact_context` when the profile has that tool.
 - Agents do not get `ask_user`: questions come as a `json` block in its form, go to `questions-<NN>.md` and to a form of the regulation session, and the answers go to `decisions.md` and back to the agent.
 - The form is the tabbed one in the TUI and select and input dialogs in pi-web and the RPC mode; without UI the questions and notices go to stderr and wait. A request of `contact_supervisor` gets its answer through the RPC `reply`.
+- A run with a coordinator asks it every question set too, see «Coordinator»: the first answer wins, and an answer of the coordinator closes the open form.
 - A session with UI and without `ask_user` gets the tool of the package with the same question form.
 
 ### Commands and restarts
@@ -258,14 +259,42 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - An agent that moved on while the watch still sees its episode, say after a failed poll, is asked about again only after the threshold.
 - An idle moderator pauses the run: no one else could take its question. A stopped moderator gets no escalations, which the ledger tells once per episode, also when it stopped after its answer.
 - The ledger tells whether the text of the watch went out, waits for a free session or failed to launch; a deferred text tells it again when it goes out.
+- A resume after an interrupt of the watch may find no session file yet: the child writes it only with its first message. The resume goes again every 2 s for 30 s, then the run pauses as for any failed resume.
 
 ### Coordinator
 
 - In pi-web the session that opened the regulation session by `peer.open` of pi-subagents is the coordinator of the run: the start reads it by the RPC `peerOpener` and keeps it as `coordinator` of `state.json`.
 - The terminal, a session opened by hand and a failed read give a run without a coordinator; the ledger tells which at the start. pi-web is told by its `ask_user`: pi-web without it counts as the terminal.
 - `/mega-slam coordinator` prints the session id and the session file of the coordinator.
-- Once the run is done and settled – no effect queued, no pause, no agent stopping or dropping its request – `peerMessage` queues the outcome for the coordinator, which takes it while its session is open: the path of `ledger.md` and its lines from the entry of the last stage, cut to their tail when long, with `data` `{ type: "mega-slam.outcome", version: 1, runRel, runDir }`.
-- The ledger tells the request id of the queued outcome or why it failed. A reopened done run sends the outcome it has not sent; a crash or a close of the session right after the send may send it twice.
+- Every question set of the run goes to the coordinator by `peerAsk` of pi-subagents while its form stays open in the regulation session.
+  - `reason` is `interview_request`, `interview` is `{ type: "mega-slam.questions", version: 1, runRel, runDir, file, title, questions }`.
+  - The question waits for the end of the current turn of the coordinator, 7 days at most.
+  - A set over the size limit of pi-subagents with its text is tried again with a short message, which keeps the problems of a correction; the questions stay in `interview`.
+  - A set that is over the limit even so does not reach the coordinator: the ledger tells it, the form alone asks.
+- The coordinator answers JSON by the question ids, `{ "answers": { "<id>": { "values": [...], "custom": "…" } } }`, checked as the form would give it.
+  - An answer out of shape goes back with its problems three times, then the form alone answers.
+- The calls `peerAsk` and `peerCancel` of the questions wait for pi-subagents beside the queue of the run: the form, the answer of the human and its stage effects never wait for them.
+  - These are the calls of the opening, the answer of the form, a dropped question, the reopening and the retry with corrections; the stage effects and the outcome with its cancels still call pi-subagents in the queue.
+  - A question closed while its `peerAsk` was on its way is withdrawn with the result of the call.
+  - A `peerAsk` on its way when the session closes goes over to the reopened one in the same process; after the death of the process its answer is not taken.
+- Only the coordinator the question went to answers it: the reply is tied to the question by its request id, or by the send on its way while the id is not known yet.
+- The first answer wins. An answer of the coordinator closes the form and goes to `decisions.md` as «Ответ координатора»; an answer of the form withdraws the question by `peerCancel`.
+- An answer that beats the result of `peerAsk` is taken at once only if exactly one set of questions to the coordinator is on its way with its request id unknown. Otherwise it waits for the result, and a form answered meanwhile wins.
+  - After a `peerAsk` to the same coordinator failed past a possible delivery, no such answer is taken at once until a restart, whatever its ids: it waits for the result of a send on its way.
+  - With no send on its way it is held while a question whose send failed is open, and refused once the form closes the last one.
+  - Cancelled and failed requests are remembered until a restart: a late answer to one from before it may pass for the answer to a send on its way.
+- A question closed by the exit of its stage, a stop of its agent or a drop of its request is withdrawn too.
+- A reply that comes while the regulation session opens waits for the run; a reply a closed session left unhandled goes to the reopened one in the same process.
+- A closing session starts no new work and closes its open forms; the work already in its queue ends with its writes, and work beside the queue writes nothing more.
+- The session reopened in the same process reads `state.json` only after that work has ended.
+  - A question or a correction that this work asks and can no longer send goes to the coordinator from the reopened session.
+  - After 65 s the run stays closed even over a hung storage, the ledger tells why if it can, and reopening the session tries again.
+- An expired or refused question, a failed send and a late answer only go to the ledger; the question stays open for the form and `/mega-slam answer`.
+- A coordinator whose session file is gone loses its binding before a question, the outcome and a reopening: the ledger tells it, its open questions are withdrawn, the questions go to the form alone.
+  - Only a missing file counts: another error of its check goes to the ledger and keeps the binding.
+- Once the run is done and settled – no effect queued, no pause, no agent stopping or dropping its request – the outcome goes to the coordinator by `peerAsk` too; its answer goes to the ledger only.
+  - The text is the path of `ledger.md` and its lines from the entry of the last stage, cut to their tail when long; `interview` is `{ type: "mega-slam.outcome", version: 1, runRel, runDir }`.
+- The ledger tells the request id of the sent outcome or why it failed. A reopened done run sends the outcome it has not sent; a crash or a close of the session right after the send may send it twice.
 
 ## Stand
 

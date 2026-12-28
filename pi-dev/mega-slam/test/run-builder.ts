@@ -12,7 +12,8 @@ import { ledgerHeader } from '../src/core/ledger.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
 import { RunController, type ControllerDeps } from '../src/core/run.ts'
 import type {
-  Completion, Launch, PeerOpener, RunActivity, RunTurns, Subagents, SupervisorRequest
+  Completion, Launch, PeerOpener, PeerReply, RunActivity, RunTurns, Subagents,
+  SupervisorRequest
 } from '../src/core/rpc.ts'
 import type { StageRegistry, UiContext } from '../src/core/stage.ts'
 import {
@@ -86,12 +87,14 @@ export function validSetup (overrides: Partial<SetupConfig> = {}): SetupConfig {
 }
 type Method =
   'spawn' | 'resume' | 'steer' | 'interrupt' | 'status' | 'activity' | 'turns' | 'reply' |
-  'peerOpener' | 'peerMessage'
+  'peerOpener' | 'peerMessage' | 'peerAsk' | 'peerCancel'
 interface Call {
   method: Method
   id: string
   text: string
   runId?: string
+  // The interview of a peerAsk.
+  data?: Record<string, unknown>
 }
 // pi-subagents as the regulation sees it: every launch gets a new run id, a test
 // finishes runs by complete() and answers status by setStatus().
@@ -108,6 +111,7 @@ export class FakeSubagents implements Subagents {
   activityGate: Promise<void> | undefined
   private readonly completes = new Set<(completion: Completion) => void>()
   private readonly supervisors = new Set<(request: SupervisorRequest) => void>()
+  private readonly peerReplies = new Set<(reply: PeerReply) => void>()
   failNext: Error | undefined
   // The terminal: a child answers to its latest run, not to a session.
   terminal = false
@@ -125,7 +129,9 @@ export class FakeSubagents implements Subagents {
         statusActivity: {},
         statusTurns: {},
         peerOpen: {},
-        peerMessages: {}
+        peerMessages: {},
+        peerAsks: {},
+        peerLifecycle: {}
       }
     })
 
@@ -185,6 +191,25 @@ export class FakeSubagents implements Subagents {
     return `peer-${String(this.calls.length)}`
   }
 
+  // The request id of an ask is in runId of its call.
+  peerAsk = async (
+    to: string, message: string, interview: Record<string, unknown>
+  ): Promise<string> => {
+    const requestId = `ask-${String(this.calls.length + 1)}`
+    this.calls.push(
+      { method: 'peerAsk', id: to, text: message, runId: requestId, data: interview })
+    return requestId
+  }
+
+  peerCancel = async (requestId: string): Promise<void> => {
+    this.calls.push({ method: 'peerCancel', id: requestId, text: '' })
+  }
+
+  onPeerReply = (handler: (reply: PeerReply) => void): (() => void) => {
+    this.peerReplies.add(handler)
+    return () => { this.peerReplies.delete(handler) }
+  }
+
   onComplete = (handler: (completion: Completion) => void): (() => void) => {
     this.completes.add(handler)
     return () => { this.completes.delete(handler) }
@@ -216,6 +241,10 @@ export class FakeSubagents implements Subagents {
 
   ask (request: SupervisorRequest): void {
     for (const handler of this.supervisors) handler(request)
+  }
+
+  peerReply (reply: PeerReply): void {
+    for (const handler of this.peerReplies) handler(reply)
   }
 }
 // A UI of select and input dialogs that answers from a script; an empty script puts
@@ -276,7 +305,10 @@ export interface BuiltRun {
   spec?: { path: string, sha256: string }
   subagents: FakeSubagents
   ui: FakeUi
-  controller: (stages: StageRegistry, extra?: Partial<ControllerDeps>) => RunController
+  // loaded: the state of a reopened run, read from state.json.
+  controller: (
+    stages: StageRegistry, extra?: Partial<ControllerDeps>, loaded?: RunState
+  ) => RunController
 }
 export async function buildRun (options: BuildOptions = {}): Promise<BuiltRun> {
   const root = await tempDir()
@@ -365,7 +397,7 @@ export async function buildRun (options: BuildOptions = {}): Promise<BuiltRun> {
     ...(spec === undefined ? {} : { spec }),
     subagents,
     ui,
-    controller: (stages, extra = {}) => new RunController(state, {
+    controller: (stages, extra = {}, loaded = state) => new RunController(loaded, {
       rpc: subagents,
       stages,
       ui: () => ui.context,

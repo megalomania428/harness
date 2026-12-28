@@ -53,9 +53,14 @@ export interface Rule {
   dynamic?: Dynamic
   // The reviewer of the scenario whose remarks differ from the others.
   first?: string
+  // The answer of a coordinator stub to a question of a peer: subagent_supervisor reply
+  // to the request of the card, with this value as JSON.
+  reply?: unknown
 }
 interface Step { tool?: Rule['tool'], json?: unknown }
 const PATH = '[^\\s`,]+'
+// The request id in the reply hint of the card of a peer question.
+const REPLY_TO = /replyTo: "([^"]+)"/
 const fence = (value: unknown): string => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``
 const sha256Of = (file: string): string =>
   createHash('sha256').update(readFileSync(file)).digest('hex')
@@ -642,6 +647,14 @@ export default function (pi: ExtensionAPI): void {
           step = built
         } else if (rule?.kind !== undefined) {
           step = { json: kindAnswer(rule, lastUser, model.id) }
+        } else if (rule?.reply !== undefined) {
+          const replyTo = pathIn(lastUser, REPLY_TO)
+          step = {
+            tool: {
+              name: 'subagent_supervisor',
+              args: { action: 'reply', replyTo, message: fence(rule.reply) }
+            }
+          }
         }
         if (rule?.usage !== undefined) {
           const usage = rule.usage

@@ -1,11 +1,14 @@
 // cspell:ignore subagents
-// The shared parts of the scenarios of the coordinator, from the stand of
-// 20261225-05-coordinator-attach: a coordinator stub opens the regulation session by
-// peerOpen of pi-subagents, the done run sends it its outcome once. The run goes through
-// the real setup, inspection and spec-review stages to the fixture of the end of
-// execution, stand/fixtures/execution.ts. The scenario files hold the scenario bodies.
+// The shared parts of the scenarios of the coordinator, from the stands of
+// 20261225-05-coordinator-attach and 20261227-02-coordinator-questions: a coordinator
+// stub opens the regulation session by peerOpen of pi-subagents, the run asks it its
+// questions and, once done, its outcome. The run goes through the real setup, inspection
+// and spec-review stages to the fixture of the end of execution,
+// stand/fixtures/execution.ts. The scenario files hold the scenario bodies.
 import assert from 'node:assert/strict'
-import { ARCH_HEAD, REVIEW_HEAD, cut, type Options, type Web } from '../lib/harness.ts'
+import {
+  ARCH_HEAD, REVIEW_HEAD, cut, type Options, type Session, type Web
+} from '../lib/harness.ts'
 import type { Rule } from '../lib/provider.ts'
 export const COORDINATOR: Options = {
   registry: 'coordinator',
@@ -24,6 +27,66 @@ export const toDone: Rule[] = [
   { id: 'rev-go', phase: 'start', ...reviewer },
   { id: 'rev-done', phase: 'after', ...reviewer }
 ]
+const ANSWERED = 'Пришли ответы пользователя на вопросы'
+// The architect asks the two questions of the stand and gives the spec on the answers;
+// the reviewers of stage 2 are held.
+export const askThenSpec: Rule[] = [
+  { id: 'arch-ask', role: 'architect', has: ARCH_HEAD, kind: 'ask' },
+  { id: 'arch-spec', role: 'architect', has: ANSWERED, kind: 'spec' },
+  { id: 'rev-hold', role: 'reviewer', hold: 'reviewers' }
+]
+const STAND_ANSWERS = {
+  answers: { q1: { values: ['b'] }, q2: { values: [], custom: 'учесть всё' } }
+}
+// The coordinator stub answers a question set as answerQuestions does by the form:
+// «Путь Б» and the free answer «учесть всё»; hold keeps its turn until released.
+export function coordinatorAnswers (hold?: string): Rule[] {
+  return [
+    {
+      id: 'coord-answer',
+      has: 'mega-slam.questions',
+      max: 1,
+      reply: STAND_ANSWERS,
+      ...(hold === undefined ? {} : { hold })
+    },
+    {
+      id: 'coord-answered', has: 'mega-slam.questions', phase: 'after', text: 'ответ дан'
+    }
+  ]
+}
+// The coordinator stub answers the outcome question.
+export const coordinatorAck: Rule[] = [
+  { id: 'coord-ack', has: 'mega-slam.outcome', max: 1, reply: { ack: true } },
+  { id: 'coord-acked', has: 'mega-slam.outcome', phase: 'after', text: 'итог принят' }
+]
+export interface PeerEvent {
+  sessionId: string
+  channel: string
+  data: {
+    requestId: string
+    message: string
+    interview?: { type?: string, runRel?: string }
+    sender?: { sessionId: string }
+    status?: string
+  }
+}
+export function peerEvents (s: Session, channel: string): PeerEvent[] {
+  return s.peerLog().filter((line) => line.channel === channel) as unknown as PeerEvent[]
+}
+// The exit of stage 1 once the answers came.
+export async function inspected (s: Session): Promise<void> {
+  await s.until('the exit of inspection', () =>
+    s.state()?.results.inspection !== undefined, 180_000)
+}
+// The end of a scenario: the reviewers of stage 2 all held, no child starts while the
+// stand goes down.
+export async function reviewersHeld (s: Session): Promise<void> {
+  await s.until('the held reviewers', () => {
+    const setup = s.now().setup as { models: { reviewer: unknown[] } }
+    const held = s.holds().filter((line) => line.hold === 'reviewers')
+    return held.length >= setup.models.reviewer.length
+  }, 180_000)
+}
 interface Opened { sessionId: string }
 // The current session is the coordinator stub: peerOpen opens the regulation session,
 // which takes the dialogs from then on.

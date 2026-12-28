@@ -24,12 +24,14 @@ export interface WorktreeInfo {
   branch: string
   head: string
 }
-// The pi-web session that opened the regulation session; the outcome of the run goes
-// to it. reported: the request id of the queued outcome.
+// The pi-web session that opened the regulation session; the questions and the outcome
+// of the run go to it. reported: the request id of the outcome question; settled: its
+// answer came, so nothing is left to withdraw.
 export interface Coordinator {
   sessionId: string
   sessionFile: string
   reported?: string
+  settled?: boolean
 }
 // A request the agent has not answered yet; it survives a restart of the regulation.
 export interface PendingRequest {
@@ -74,6 +76,9 @@ export interface PendingRequest {
   // The run a watcher interrupts: only its interrupted completion is no Stop of the
   // human. A new launch clears it.
   watchFor?: string
+  // Since when a resume after an interrupt of a watcher finds no session file of the
+  // child; a launch clears it.
+  missingSince?: string
 }
 export interface AgentRecord {
   // The role and the model; one persistent session per key.
@@ -100,7 +105,7 @@ export type PromptTarget =
   | { kind: 'relaunch', agentKey: string }
 // What the human gave to a prompt; a paused run keeps it until /mega-slam continue.
 export type PromptReply =
-  | { kind: 'answers', answers: Answers }
+  | { kind: 'answers', answers: Answers, by?: 'coordinator' }
   | { kind: 'form', value: unknown }
 // A question set or a stage form the human has not answered; /mega-slam answer shows it
 // again, a reopened regulation session shows it at once.
@@ -115,6 +120,9 @@ export interface PendingPrompt {
   // The answers are in decisions.md; written after the reply itself, so a restart in
   // between writes them again rather than never.
   recorded?: boolean
+  // The question to the coordinator: the request id while it waits for an answer, the
+  // session it went to and the answers out of shape it gave so far.
+  peer?: { requestId?: string, to: string, corrections: number }
 }
 // An open idle episode of an agent; the closed ones live in the ledger only.
 export interface IdleEpisode {
@@ -187,6 +195,9 @@ export interface RunState extends RunIdentity {
   committed: boolean
   agents: Record<string, AgentRecord>
   prompts: PendingPrompt[]
+  // Questions to the coordinator that the run withdraws and pi-subagents has not
+  // confirmed yet.
+  withdrawals?: string[]
   // Answered question sets, for amendments of an answer.
   answered: Array<{ file: string, questions: Question[] }>
   // Amendments waiting for the architect.
@@ -220,7 +231,8 @@ export function statePath (runDir: string): string {
   return join(runDir, STATE_FILE)
 }
 export async function saveState (state: RunState): Promise<void> {
-  await writeFileAtomic(statePath(state.runDir), `${JSON.stringify(state, null, 2)}\n`)
+  const text = `${JSON.stringify(state, null, 2)}\n`
+  await writeFileAtomic(statePath(state.runDir), text)
 }
 export async function loadState (runDir: string): Promise<RunState> {
   const value = await readJson(statePath(runDir))

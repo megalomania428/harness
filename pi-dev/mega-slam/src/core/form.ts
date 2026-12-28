@@ -229,9 +229,12 @@ export class FormState {
   }
 }
 async function askInTui (
-  ui: Ui, questions: readonly Question[]
+  ui: Ui, questions: readonly Question[], signal?: AbortSignal
 ): Promise<Answers | undefined> {
+  if (signal?.aborted === true) return undefined
   return await ui.custom<Answers | undefined>((tui, theme, _keybindings, done) => {
+    // Pi closes the form on the first done, whichever comes first.
+    signal?.addEventListener('abort', () => { done(undefined) }, { once: true })
     const state = new FormState(questions)
     return {
       render: (width: number) => state.lines(theme, Math.max(10, width)),
@@ -249,17 +252,19 @@ function titleOf (question: Question, index: number, total: number): string {
   const head = `${index + 1}/${total}. ${question.question}`
   return question.detail === undefined ? head : `${head}\n${question.detail}`
 }
-async function askCustom (ui: Ui, title: string): Promise<string | undefined> {
-  return await ui.input(title, CUSTOM_LABEL)
+async function askCustom (
+  ui: Ui, title: string, signal?: AbortSignal
+): Promise<string | undefined> {
+  return await ui.input(title, CUSTOM_LABEL, { signal })
 }
 // One question by select and input dialogs, the ones pi-web and the RPC mode show;
-// undefined when the human dismissed a dialog.
+// undefined when the human dismissed a dialog or the signal closed it.
 async function askOne (
-  ui: Ui, question: Question, title: string
+  ui: Ui, question: Question, title: string, signal?: AbortSignal
 ): Promise<{ answer: Answer | undefined } | undefined> {
   const options = question.options ?? []
   if (options.length === 0) {
-    const text = await ui.input(title, SKIP_LABEL)
+    const text = await ui.input(title, SKIP_LABEL, { signal })
     if (text === undefined) return undefined
     const custom = text.trim()
     return { answer: custom === '' ? undefined : { values: [], custom } }
@@ -270,14 +275,15 @@ async function askOne (
       `${values.includes(option.value) ? '[x] ' : ''}${index + 1}. ${option.label}` +
       (option.detail === undefined ? '' : ` – ${option.detail}`))
     const extra = question.multiple === true ? [DONE_LABEL] : []
-    const choice = await ui.select(title, [...labels, ...extra, CUSTOM_LABEL, SKIP_LABEL])
+    const choice = await ui.select(title, [...labels, ...extra, CUSTOM_LABEL, SKIP_LABEL],
+      { signal })
     if (choice === undefined) return undefined
     if (choice === SKIP_LABEL) return { answer: undefined }
     if (choice === DONE_LABEL) {
       return { answer: values.length === 0 ? undefined : { values } }
     }
     if (choice === CUSTOM_LABEL) {
-      const custom = await askCustom(ui, title)
+      const custom = await askCustom(ui, title, signal)
       if (custom === undefined) return undefined
       if (custom.trim() === '') continue
       return { answer: { values, custom: custom.trim() } }
@@ -289,11 +295,12 @@ async function askOne (
   }
 }
 async function askByDialogs (
-  ui: Ui, questions: readonly Question[]
+  ui: Ui, questions: readonly Question[], signal?: AbortSignal
 ): Promise<Answers | undefined> {
   const answers: Answers = {}
   for (const [index, question] of questions.entries()) {
-    const result = await askOne(ui, question, titleOf(question, index, questions.length))
+    const title = titleOf(question, index, questions.length)
+    const result = await askOne(ui, question, title, signal)
     if (result === undefined) return undefined
     if (result.answer !== undefined) answers[question.id] = result.answer
   }
@@ -301,13 +308,13 @@ async function askByDialogs (
 }
 // The form of a question set in the regulation session: the tabbed form in the TUI,
 // select and input dialogs where custom components do not exist (pi-web, RPC mode);
-// undefined when there is no UI or the human put the form off.
+// undefined when there is no UI, the human put the form off or the signal closed it.
 export async function askHuman (
-  ui: UiContext | undefined, questions: readonly Question[]
+  ui: UiContext | undefined, questions: readonly Question[], signal?: AbortSignal
 ): Promise<Answers | undefined> {
   if (ui === undefined || !ui.hasUI) return undefined
-  if (ui.mode === 'tui') return await askInTui(ui.ui, questions)
-  return await askByDialogs(ui.ui, questions)
+  if (ui.mode === 'tui') return await askInTui(ui.ui, questions, signal)
+  return await askByDialogs(ui.ui, questions, signal)
 }
 // The questions as text where the session has no UI; they stay open for a session that
 // has one.

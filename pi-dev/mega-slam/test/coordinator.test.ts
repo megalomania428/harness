@@ -1,5 +1,6 @@
 // cspell:ignore subagents
 import assert from 'node:assert/strict'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { reportOutcome } from '../src/coordinator/index.ts'
@@ -9,7 +10,9 @@ import { buildRun } from './run-builder.ts'
 // of the outcome its coordinator got.
 async function outcomeOf (events: string[]): Promise<string> {
   const built = await buildRun({ phase: 'done' })
-  built.state.coordinator = { sessionId: 'coordinator', sessionFile: '/sessions/c.jsonl' }
+  const sessionFile = join(built.root, 'coordinator.jsonl')
+  await writeFile(sessionFile, '')
+  built.state.coordinator = { sessionId: 'coordinator', sessionFile }
   const ledger = ledgerOf(join(built.runDir, 'ledger.md'))
   for (const event of events) await ledger.event(event)
   await reportOutcome({
@@ -17,9 +20,10 @@ async function outcomeOf (events: string[]): Promise<string> {
     ledger,
     rpc: built.subagents,
     save: async () => undefined,
-    open: () => true
+    open: () => true,
+    queued: async (work) => { await work() }
   })
-  const sent = built.subagents.calls.filter((call) => call.method === 'peerMessage')
+  const sent = built.subagents.calls.filter((call) => call.method === 'peerAsk')
   assert.equal(sent.length, 1)
   return sent[0].text
 }

@@ -554,9 +554,10 @@ abstract class Base {
   }
 
   // Every call of the provider came from an agent: the model of a regulation session
-  // took no turn.
+  // took no turn. A coordinator stub answering a question of the run is no such call.
   assertClean (): void {
-    const outside = this.calls().filter((call) => !call.agent)
+    const outside = this.calls().filter((call) =>
+      !call.agent && !/mega-slam\.(questions|outcome)/.test(call.lastUser))
     assert.equal(outside.length, 0, 'zero calls of the provider by a regulation session')
   }
 
@@ -923,11 +924,14 @@ export class Web extends Base {
     this.sockets.clear()
     for (const child of this.processes) {
       if (child.exitCode !== null || child.signalCode !== null) continue
+      const exited = new Promise((resolve) => { child.once('exit', resolve) })
       child.kill('SIGTERM')
-      await new Promise((resolve) => {
-        child.once('exit', resolve)
-        setTimeout(resolve, 10_000).unref() // DevSkim: ignore DS172411
-      })
+      // A daemon that lives on after SIGTERM would keep the test process waiting.
+      const kill = setTimeout(() => { // DevSkim: ignore DS172411
+        child.kill('SIGKILL')
+      }, 10_000)
+      await exited
+      clearTimeout(kill)
     }
   }
 

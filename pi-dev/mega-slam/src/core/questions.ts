@@ -78,7 +78,8 @@ export async function writeQuestions (
   path: string, title: string, questions: readonly Question[]
 ): Promise<void> {
   const body = JSON.stringify({ questions }, null, 2)
-  await writeFileAtomic(path, `# ${title}\n\n\`\`\`json\n${body}\n\`\`\`\n`)
+  const text = `# ${title}\n\n\`\`\`json\n${body}\n\`\`\`\n`
+  await writeFileAtomic(path, text)
 }
 function labelOf (question: Question, value: string): string {
   return question.options?.find((item) => item.value === value)?.label ?? value
@@ -98,14 +99,16 @@ export function answerText (answer: Answer | undefined): string {
 // decisions.md keeps each question, the chosen option and the answer verbatim, without
 // recommendations, like the decisions of the skill.
 export async function appendDecisions (
-  path: string, title: string, questions: readonly Question[], answers: Answers
+  path: string, title: string, questions: readonly Question[], answers: Answers,
+  by?: 'coordinator'
 ): Promise<void> {
+  const who = by === 'coordinator' ? 'координатора' : 'пользователя'
   const lines = [`\n## ${title}\n`]
   questions.forEach((question, index) => {
     const answer = answers[question.id]
     lines.push(`${index + 1}. ${question.question}`)
     lines.push(`   - Выбранный вариант: ${chosen(question, answer)}`)
-    lines.push(`   - Ответ пользователя: ${answerText(answer)}`)
+    lines.push(`   - Ответ ${who}: ${answerText(answer)}`)
   })
   await appendText(path, `${lines.join('\n')}\n`)
 }

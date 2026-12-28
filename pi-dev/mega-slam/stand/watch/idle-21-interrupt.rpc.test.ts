@@ -18,6 +18,8 @@ export async function interruptNoPause (s: Session): Promise<void> {
   assert.equal(countOf(ledger, /пауза:/g), 0, 'no pause line')
   await s.phase('waiting')
   assert.equal(s.now().paused, undefined)
+  // The resume the interrupt asked for may wait for the session file of the child first.
+  assert.equal(countOf(s.ledger(), /пауза:/g), 0, 'no pause line after the resume')
   assert.ok(lastUser(s, 'architect').includes(RESUMED), cut(lastUser(s, 'architect')))
 }
 rpc(

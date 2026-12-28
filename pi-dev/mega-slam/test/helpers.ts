@@ -1,6 +1,7 @@
 // cspell:ignore NOSYSTEM
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
+import fsp, { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // Fixtures use git without the configuration of the user and the system and with a
@@ -50,4 +51,29 @@ export async function withEnv (
       }
     }
   }
+}
+// Holds the first call of a function of node:fs/promises that matches until open, as a
+// slow disk; the modules of the run see the replacement through their named imports.
+export function holdFs (
+  name: 'rename' | 'appendFile', match: (args: string[]) => boolean
+): { held: () => boolean, open: () => void, restore: () => void } {
+  const original = fsp[name] as (...args: unknown[]) => Promise<void>
+  let open = (): void => undefined
+  const gate = new Promise<void>((resolve) => { open = () => { resolve() } })
+  let held = false
+  const restore = (): void => {
+    Object.assign(fsp, { [name]: original })
+    syncBuiltinESMExports()
+  }
+  Object.assign(fsp, {
+    [name]: async (...args: unknown[]) => {
+      if (!held && match(args.map((arg) => String(arg)))) {
+        held = true
+        await gate
+      }
+      await original(...args)
+    }
+  })
+  syncBuiltinESMExports()
+  return { held: () => held, open, restore }
 }

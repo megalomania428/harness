@@ -6,14 +6,15 @@ import type {
   ExtensionAPI, ExtensionCommandContext, ExtensionContext
 } from '@earendil-works/pi-coding-agent'
 import { coordinatorText, readOpener, reportOutcome } from './coordinator/index.ts'
+import { coordinatorQuestions } from './coordinator/questions.ts'
 import { registerAgents, type Registration } from './core/agents.ts'
 import { registerAskTool } from './core/ask-tool.ts'
 import { writeFileAtomic } from './core/fs.ts'
 import { ledgerHeader } from './core/ledger.ts'
 import { NULL_MODEL, NULL_PROVIDER, registerNullProvider } from './core/models.ts'
 import { NAME_RE, namesFromPlan, type RunNames } from './core/names.ts'
-import { subagentsClient } from './core/rpc.ts'
-import { RunController, type ControllerDeps } from './core/run.ts'
+import { subagentsClient, type PeerReply } from './core/rpc.ts'
+import { RunController, takeOwnership, type ControllerDeps } from './core/run.ts'
 import { isRecord } from './core/schema.ts'
 import { loadState, newRunState, saveState, type RunState } from './core/state.ts'
 import { gitText } from './git.ts'
@@ -156,6 +157,21 @@ export default function megaSlam (pi: ExtensionAPI): void {
   let bound = false
   let registrations: Registration[] = []
   let session: ExtensionContext | undefined
+  // pi-subagents gives each reply once, also while no controller runs: before the run is
+  // loaded and between a shutdown and the next start. It waits here for the controller.
+  const early: PeerReply[] = []
+  let offEarly: (() => void) | undefined
+  const listenEarly = (): void => {
+    offEarly ??= rpc.onPeerReply((reply) => { early.push(reply) })
+  }
+  const stopEarly = (): void => {
+    offEarly?.()
+    offEarly = undefined
+  }
+  listenEarly()
+  // The run whose controller the last shutdown closed, and the count of shutdowns.
+  let left: string | undefined
+  let shutdowns = 0
   // pi-web gives its ask_user before session_start. The tool of the package may stay
   // registered for a later session of the process, so it never counts as pi-web.
   let web = false
@@ -168,12 +184,15 @@ export default function megaSlam (pi: ExtensionAPI): void {
     toolNames: () => pi.getAllTools().map((tool) => tool.name),
     notify: (text) => { tell(session, text) },
     watchers: [idleWatch(), escalationWatch()],
-    finished: reportOutcome
+    finished: reportOutcome,
+    questions: coordinatorQuestions
   }
   const attach = async (state: RunState, reason: string): Promise<RunController> => {
     registrations = registerAgents(pi.events)
     const created = new RunController(state, deps)
     created.start()
+    // No await since start: every reply reaches exactly one of the two listeners.
+    stopEarly()
     controller = created
     await created.ledger.event(reason)
     return created
@@ -196,9 +215,11 @@ export default function megaSlam (pi: ExtensionAPI): void {
     const caps = isRecord(ping.capabilities) ? ping.capabilities : {}
     if (caps.callerOwnedRuns !== true || caps.supervisorReply !== true ||
       !isRecord(caps.statusActivity) || !isRecord(caps.statusTurns) ||
-      !isRecord(caps.peerOpen) || !isRecord(caps.peerMessages)) {
+      !isRecord(caps.peerOpen) || !isRecord(caps.peerMessages) ||
+      !isRecord(caps.peerAsks) || !isRecord(caps.peerLifecycle)) {
       throw new Error('нужен pi-subagents 0.69.0-p010: callerOwnedRuns, ' +
-        'supervisorReply, statusActivity, statusTurns, peerOpen и peerMessages')
+        'supervisorReply, statusActivity, statusTurns, peerOpen, peerMessages, ' +
+        'peerAsks и peerLifecycle')
     }
     const opener = await readOpener(rpc, web)
     const mainDir = await gitText(['rev-parse', '--show-toplevel'], { cwd: ctx.cwd })
@@ -306,10 +327,21 @@ export default function megaSlam (pi: ExtensionAPI): void {
     }
     const runDir = boundRunDir(ctx)
     bound = runDir !== undefined
-    if (runDir === undefined) return
+    // Replies kept after a shutdown belong to the run it closed.
+    if (left !== undefined && left !== runDir) early.length = 0
+    left = undefined
+    if (runDir === undefined) {
+      stopEarly()
+      early.length = 0
+      return
+    }
+    const turn = shutdowns
     try {
       const nulled = await restoreNullModel(pi, ctx)
+      early.unshift(...await takeOwnership(runDir))
       const state = await loadState(runDir)
+      // A shutdown during the wait leaves nobody to close a controller.
+      if (turn !== shutdowns) return
       if (state.sessionId !== ctx.sessionManager.getSessionId()) {
         tell(ctx, `mega-slam: прогон ${state.runRel} ведёт другая сессия`, 'warning')
         return
@@ -320,12 +352,19 @@ export default function megaSlam (pi: ExtensionAPI): void {
           'ходы модели сессии прерываются')
       }
       void reopened.reconcile()
+      // Queued after the reconciliation, in the order they came.
+      for (const reply of early.splice(0)) reopened.peerReply(reply)
     } catch (error) {
       tell(ctx, `mega-slam: прогон ${runDir} не открыт: ${message(error)}`, 'error')
     }
   })
   pi.on('session_shutdown', () => {
-    controller?.close()
+    shutdowns++
+    if (controller !== undefined) {
+      left = controller.snapshot.runDir
+      controller.close()
+      listenEarly()
+    }
     controller = undefined
     bound = false
     for (const registration of registrations.splice(0)) registration.dispose()
