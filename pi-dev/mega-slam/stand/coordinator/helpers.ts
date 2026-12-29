@@ -6,7 +6,7 @@
 // and spec-review stages to the fixture of the end of execution,
 // stand/fixtures/execution.ts. The scenario files hold the scenario bodies.
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import {
   ARCH_HEAD, REVIEW_HEAD, cut, type Options, type Session, type Web
 } from '../lib/harness.ts'
@@ -98,6 +98,26 @@ export async function nextCoordinator (s: Web): Promise<{ id: string, path: stri
   assert.equal(reply.success, true)
   assert.ok(existsSync(next.path), `the session file ${next.path}`)
   return next
+}
+// A fork of a session by /clone of pi-web, which hands the runtime of the session over to
+// the fork: the session itself closes until something opens it.
+export async function forkSession (
+  s: Web, id: string
+): Promise<{ id: string, path: string }> {
+  const reply = await s.web('POST', `/api/sessions/${id}/commands/run`,
+    { cwd: s.fx.work, text: '/clone' })
+  const { session } = reply.body as { session?: { id: string, path: string } }
+  assert.ok(session !== undefined, `the clone: ${JSON.stringify(reply.body)}`)
+  assert.notEqual(session.id, id)
+  await s.listen(session.id)
+  return session
+}
+// The entry of a card of pi-subagents with the text in the file of a session.
+export async function noteCard (s: Session, file: string, text: string): Promise<string> {
+  return await s.until(`the card «${text}»`, () =>
+    (existsSync(file) ? readFileSync(file, 'utf8') : '').split('\n')
+      .find((line) => line.includes('pi-subagents.peer-note') && line.includes(text)),
+  60_000)
 }
 interface Opened { sessionId: string }
 // The current session is the coordinator stub: peerOpen opens the regulation session,

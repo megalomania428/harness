@@ -1,6 +1,7 @@
 # mega-slam
 
 <!-- cspell:ignore wtr4sdd FFFD comsplit subagents -->
+<!-- cspell:ignore subsessions -->
 
 `@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill and the role templates of the skill variants `03`–`06`, and the Pi extension that leads a run through its setup; the later stages come with their tasks.
 
@@ -297,6 +298,18 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - The regulation session itself, a missing file and a file without a session header are refused. A new session has no file until the first answer of its model.
   - A session that cannot answer – a child agent, another regulation session, one without `pi-subagents` – is not told apart: its questions expire in seven days, the forms stay.
   - The coordinator may live in a terminal, but nothing opens a closed terminal session for a question.
+- `/mega-slam attach <run>` in a fork of the coordinator binds the run to that fork. `<run>` is the path of the run directory from the specs repository, as the cards and questions name it, or its absolute path.
+  - Only a descendant of the bound coordinator by `parentSession` is bound, at any depth `pi-subagents` reads: 32 parents at most. `/fork` and `/clone` make one, and so do the subsessions of pi-web.
+  - Any other session is refused, and so is every session while the run has no coordinator. The card is tried once, even with no writable ledger; only a writable one tells the refusal and a failed send.
+  - A chain that breaks before the coordinator is refused too: the file of an ancestor is gone or unreadable, or the chain is too long. The card names the cause.
+  - `/mega-slam coordinator <session>` in the regulation session binds a refused session.
+  - The fork sends `peerMessage` with `{ type: "mega-slam.attach", version: 1, runRel, runDir }`.
+  - The coordinator has to be in the chain `pi-subagents` read and in the one the regulation session reads again while handling: a session detached before that is refused.
+  - A fork whose session file is not there then is judged by the first chain alone.
+  - The answer – bound, bound already or refused with the reason – is sent to the fork once, as a card by `peerNote`.
+  - Without a card within a minute in an open regulation session the command is worth a repeat, which changes nothing twice.
+  - The request does not wake a closed regulation session: it waits for its opening, 7 days at most.
+  - In a session without a run `attach` and one word is the command, a longer text is a task as before. A path with spaces is not supported. The regulation session refuses the command.
 - A change saves the new binding first, with the requests of the former coordinator to withdraw; a change that is not saved is undone.
   - Then those requests are cancelled by `peerCancel`, a late answer of the former coordinator is refused with a ledger line, and its session gets a card by `peerNote`, outside the context of its model.
   - The card is tried once, its failure goes to the ledger. A coordinator whose session file is gone gets none.
@@ -304,6 +317,7 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - A done run sends its outcome to the new coordinator, even if the former one confirmed it.
   - Naming the bound session again changes nothing.
   - The death of the process right after the save may lose the card and the questions to the new coordinator: they stay in the form.
+  - A close of the regulation session right after the save may lose the card.
 - Every question set of the run goes to the coordinator by `peerAsk` of pi-subagents while its form stays open in the regulation session.
   - `reason` is `interview_request`, `interview` is `{ type: "mega-slam.questions", version: 1, runRel, runDir, file, title, questions }`.
   - The question waits for the end of the current turn of the coordinator, 7 days at most.
@@ -323,6 +337,7 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - Cancelled and failed requests are remembered until a restart: a late answer to one from before it may pass for the answer to a send on its way.
 - A question closed by the exit of its stage, a stop of its agent or a drop of its request is withdrawn too.
 - A reply that comes while the regulation session opens waits for the run; a reply a closed session left unhandled goes to the reopened one in the same process.
+- An attach request waits the same way, whatever other sessions the process opens. A restart of the process loses one already taken from `pi-subagents`: the command is worth a repeat.
 - A closing session starts no new work and closes its open forms; the work already in its queue ends with its writes, and work beside the queue writes nothing more.
 - The session reopened in the same process reads `state.json` only after that work has ended.
   - A question or a correction that this work asks and can no longer send goes to the coordinator from the reopened session.

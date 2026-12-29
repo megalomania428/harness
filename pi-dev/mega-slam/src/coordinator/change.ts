@@ -24,8 +24,10 @@ async function namesIn (dir: string): Promise<string[]> {
     throw error
   }
 }
-// The id in the header of a session file; undefined for anything else.
-async function sessionIdOf (path: string): Promise<string | undefined> {
+// The header of a session file; undefined for anything else.
+export async function headerOf (
+  path: string
+): Promise<{ id: string, parentSession?: string } | undefined> {
   if (!await isFile(path)) return undefined
   const handle = await open(path)
   try {
@@ -33,9 +35,12 @@ async function sessionIdOf (path: string): Promise<string | undefined> {
       await handle.read(Buffer.alloc(HEADER_BYTES), 0, HEADER_BYTES, 0)
     const line = buffer.toString('utf8', 0, bytesRead).split('\n', 1)[0]
     const header: unknown = JSON.parse(line)
-    return isRecord(header) && header.type === 'session' && typeof header.id === 'string'
-      ? header.id
-      : undefined
+    if (!isRecord(header) || header.type !== 'session' ||
+      typeof header.id !== 'string') return undefined
+    const { id, parentSession } = header
+    return typeof parentSession === 'string' && parentSession !== ''
+      ? { id, parentSession }
+      : { id }
   } catch (error) {
     if (error instanceof SyntaxError) return undefined
     throw error
@@ -43,6 +48,7 @@ async function sessionIdOf (path: string): Promise<string | undefined> {
     await handle.close()
   }
 }
+
 // The files of a session in the session directory of the regulation and in the common
 // tree of Pi, where every project has a directory; a file seen by two paths counts once.
 async function filesOf (id: string, sessionDir: string): Promise<string[]> {
@@ -52,7 +58,7 @@ async function filesOf (id: string, sessionDir: string): Promise<string[]> {
   for (const dir of new Set([resolve(sessionDir), ...projects])) {
     for (const name of await namesIn(dir)) {
       const path = join(dir, name)
-      if (!name.endsWith(`_${id}.jsonl`) || await sessionIdOf(path) !== id) continue
+      if (!name.endsWith(`_${id}.jsonl`) || (await headerOf(path))?.id !== id) continue
       const real = await realpath(path)
       if (!found.has(real)) found.set(real, path)
     }
@@ -65,7 +71,7 @@ export async function findSession (
 ): Promise<Coordinator> {
   if (isAbsolute(argument)) {
     const sessionFile = resolve(argument)
-    const sessionId = await sessionIdOf(sessionFile)
+    const sessionId = (await headerOf(sessionFile))?.id
     if (sessionId === undefined) {
       throw new Error(`${argument} – не файл сессии Pi или его нет; ${NO_FILE}`)
     }
@@ -82,31 +88,35 @@ export async function findSession (
   }
   return { sessionId: argument, sessionFile: files[0] }
 }
-// The card in the session of the former coordinator: no turn of its model and nothing in
-// the context of it. One try: a failure goes to the ledger only.
-async function noteUnbound (
-  host: ChannelHost, to: string, reason: string
+// A card about the run in another session: no turn of its model and nothing in the
+// context of it. One try: a card that fails to send is only recorded in the ledger,
+// under the given name.
+export async function noteSession (
+  host: ChannelHost, to: string, name: string, text: string, reason: string
 ): Promise<void> {
   if (!host.open()) return
-  let line = `запись об отвязке координатору ${to} поставлена в очередь`
+  let line = `${name} ${to} поставлена в очередь`
   try {
-    await host.rpc.peerNote(to, `Сессия отвязана от прогона ${host.state.runRel}`,
+    await host.rpc.peerNote(to, `${text} ${host.state.runRel}`,
       `${reason}\nжурнал: ${host.ledger.path}`)
   } catch (error) {
-    line = `запись об отвязке координатору ${to} не отправлена: ${message(error)}`
+    line = `${name} ${to} не отправлена: ${message(error)}`
   }
   await host.ledger.event(line)
 }
 // same: the run is bound to that session, or to none, already. failed: the state is not
 // saved; a change is undone then, while the drop of a gone coordinator stays in memory.
-export type Change = 'changed' | 'same' | 'failed'
+// refused: allowed turned the change down.
+export type Change = 'changed' | 'same' | 'refused' | 'failed'
 // Binds the run to another session or, without next, to none. The new binding is saved
 // first, with the requests of the former coordinator to withdraw. The same work of the
 // queue then starts beside it their cancel, the card of the former coordinator with the
 // reason and a send of every open question set to the new one, with its corrections
-// counted anew. Called outside the queue of the controller.
+// counted anew. Called outside the queue of the controller. allowed judges the bound
+// coordinator in the work that changes it, so no other change comes between.
 export async function changeCoordinator (
-  host: ChannelHost, next: Coordinator | undefined, reason: string
+  host: ChannelHost, next: Coordinator | undefined, reason: string,
+  allowed: (former: Coordinator | undefined) => boolean | Promise<boolean> = () => true
 ): Promise<Change> {
   // A coordinator whose session is gone leaves by the rule of its own and gets no card.
   const { state } = host
@@ -115,14 +125,15 @@ export async function changeCoordinator (
   let result: Change = 'failed'
   await host.queued(async () => {
     const former = state.coordinator
-    if (former?.sessionId === next?.sessionId) {
-      // A repeat of a live binding cancels nothing. The drop of a gone coordinator may
-      // have met a refused save, so it is saved before its cancels.
+    const same = former?.sessionId === next?.sessionId
+    if (same || !await allowed(former)) {
+      // Neither a repeat of a live binding nor a refusal cancels anything. The drop of a
+      // gone coordinator may have met a refused save, so it is saved before its cancels.
       if (former === undefined && dropped) {
         await host.save()
         withdrawSaved(host)
       }
-      result = 'same'
+      result = same ? 'same' : 'refused'
       return
     }
     const { withdrawals } = state
@@ -152,7 +163,10 @@ export async function changeCoordinator (
       // Started before the queue goes on, so a change that follows supersedes the sends.
       withdrawSaved(host)
       if (former !== undefined) {
-        host.detached(async () => { await noteUnbound(host, former.sessionId, reason) })
+        host.detached(async () => {
+          await noteSession(host, former.sessionId, 'запись об отвязке координатору',
+            'Сессия отвязана от прогона', reason)
+        })
       }
       if (next !== undefined) {
         for (const prompt of open) {

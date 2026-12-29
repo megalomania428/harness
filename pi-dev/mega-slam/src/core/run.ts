@@ -18,8 +18,8 @@ import {
 } from './questions.ts'
 import { readReply } from './reply.ts'
 import {
-  RpcError, statusActivity, type Completion, type Launch, type PeerReply, type Subagents,
-  type SupervisorRequest
+  RpcError, statusActivity, type Completion, type Launch, type PeerMessage,
+  type PeerReply, type Subagents, type SupervisorRequest
 } from './rpc.ts'
 import {
   saveState, type AgentRecord, type ContractWrite, type PendingPrompt, type PromptReply,
@@ -84,6 +84,9 @@ export interface ControllerDeps {
   readonly finished?: (host: FinishHost) => Promise<void>
   // Sends the question sets on beside the form; without it they go to the form alone.
   readonly questions?: QuestionChannel
+  // Takes the messages of other sessions to the code of this one, beside the queue; a
+  // message whose work a close cut short goes to the next controller of the run.
+  readonly messages?: (host: ChannelHost, message: PeerMessage) => Promise<void>
 }
 // What a watcher gets from the controller; its calls run in the queue of the
 // controller. A watcher changes only state.watch of the state.
@@ -204,6 +207,29 @@ function closedRuns (): Map<string, Set<Release>> {
   return holder[key]
 }
 
+// The messages no controller has handled, by run and request. Several sessions of the
+// process may hear one message, each with a copy of its own.
+function leftMessages (): Map<string, Map<string, PeerMessage>> {
+  const key = Symbol.for('mega-slam.left-messages')
+  const holder = globalThis as { [key]?: Map<string, Map<string, PeerMessage>> }
+  holder[key] ??= new Map()
+  return holder[key]
+}
+
+// Keeps messages for the next controller of the run.
+export function leaveMessages (runDir: string, items: Iterable<PeerMessage>): void {
+  const left = leftMessages().get(runDir) ?? new Map<string, PeerMessage>()
+  for (const item of items) left.set(item.requestId, item)
+  leftMessages().set(runDir, left)
+}
+
+// Gives each left message once, to the controller that has just started.
+export function takeMessages (runDir: string): PeerMessage[] {
+  const left = [...leftMessages().get(runDir)?.values() ?? []]
+  leftMessages().delete(runDir)
+  return left
+}
+
 // The files of a run have one owner: the next controller reads state.json only after the
 // work of the closed ones has ended. Work over the limit keeps the run closed.
 export async function takeOwnership (
@@ -262,6 +288,8 @@ export class RunController {
   private readonly steeredAmends = new Set<string>()
   // Replies of peer sessions whose work has not started: pi-subagents gives each once.
   private readonly unhandled = new Set<PeerReply>()
+  // Messages of peer sessions whose work has not ended: pi-subagents gives each once.
+  private readonly messages = new Set<PeerMessage>()
   // The reply of the work of the queue: handled once a save stores what it did.
   private replying: PeerReply | undefined
   // A dropped question whose withdrawal goes once a save has stored it.
@@ -312,6 +340,9 @@ export class RunController {
       this.offs.push(this.deps.rpc.onPeerReply((reply) => { this.peerReply(reply) }))
       this.deps.questions.takeOver(this.channelHost())
     }
+    if (this.deps.messages !== undefined) {
+      this.offs.push(this.deps.rpc.onPeerMessage((item) => { this.peerMessage(item) }))
+    }
     // The timer must not keep Pi or a test process alive on its own.
     this.timer = setInterval(() => {
       void this.guarded(async () => { await this.poll() })
@@ -347,6 +378,23 @@ export class RunController {
     })
   }
 
+  peerMessage (item: PeerMessage): void {
+    const take = this.deps.messages
+    if (take === undefined) return
+    this.messages.add(item)
+    this.detached(async () => {
+      try {
+        await take(this.channelHost(), item)
+      } finally {
+        if (!this.closed) {
+          this.messages.delete(item)
+          // A copy another session of the process kept must not be handled again.
+          leftMessages().get(this.state.runDir)?.delete(item.requestId)
+        }
+      }
+    })
+  }
+
   // takeOwnership of the run waits for this controller and gets the replies left in its
   // queue. Its forms close: the next controller shows their questions.
   close (): void {
@@ -371,6 +419,7 @@ export class RunController {
       await tail
     } while (tail !== this.queue)
     await Promise.allSettled([...this.writing])
+    leaveMessages(this.state.runDir, this.messages)
     return [...this.unhandled]
   }
 

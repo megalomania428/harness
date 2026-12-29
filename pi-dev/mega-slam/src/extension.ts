@@ -5,6 +5,7 @@ import { basename, join, resolve } from 'node:path'
 import type {
   ExtensionAPI, ExtensionCommandContext, ExtensionContext
 } from '@earendil-works/pi-coding-agent'
+import { ATTACH_TYPE, attachCommand, attachRequested } from './coordinator/attach.ts'
 import { coordinatorCommand } from './coordinator/change.ts'
 import { readOpener, reportOutcome } from './coordinator/index.ts'
 import { coordinatorQuestions } from './coordinator/questions.ts'
@@ -15,7 +16,9 @@ import { ledgerHeader } from './core/ledger.ts'
 import { NULL_MODEL, NULL_PROVIDER, registerNullProvider } from './core/models.ts'
 import { NAME_RE, namesFromPlan, type RunNames } from './core/names.ts'
 import { subagentsClient, type PeerReply } from './core/rpc.ts'
-import { RunController, takeOwnership, type ControllerDeps } from './core/run.ts'
+import {
+  RunController, leaveMessages, takeMessages, takeOwnership, type ControllerDeps
+} from './core/run.ts'
 import { isRecord } from './core/schema.ts'
 import { loadState, newRunState, saveState, type RunState } from './core/state.ts'
 import { gitText } from './git.ts'
@@ -29,15 +32,18 @@ export const RUN_ENTRY = 'mega-slam.run'
 const AMEND_ANSWER = 'Новый ответ на вопрос'
 const AMEND_TASK = 'Новая редакция задания'
 const SUBCOMMANDS = [
-  'status', 'pause', 'continue', 'answer', 'note', 'amend', 'coordinator'
+  'status', 'pause', 'continue', 'answer', 'note', 'amend', 'coordinator', 'attach'
 ]
 export type Command = { kind: 'start', task: string } | { kind: 'sub', word: string }
 // A session without a run takes the whole argument as a task, unless it is only the
-// name of a subcommand: a task may well begin with "continue".
+// name of a subcommand: a task may well begin with "continue". attach is for such a
+// session, so it takes one word more: the run.
 export function parseCommand (text: string, bound: boolean): Command {
   if (text === '') return { kind: 'sub', word: 'status' }
-  const word = text.split(/\s+/)[0]
-  if (SUBCOMMANDS.includes(word) && (bound || text === word)) return { kind: 'sub', word }
+  const words = text.split(/\s+/)
+  const word = words[0]
+  const whole = words.length === 1 || (word === 'attach' && words.length === 2)
+  if (SUBCOMMANDS.includes(word) && (bound || whole)) return { kind: 'sub', word }
   return { kind: 'start', task: text }
 }
 function message (error: unknown): string {
@@ -170,6 +176,14 @@ export default function megaSlam (pi: ExtensionAPI): void {
     offEarly = undefined
   }
   listenEarly()
+  // A message names its run: while no controller takes it, it waits in the process for
+  // the next controller of that run, whatever sessions this runtime opens meanwhile.
+  rpc.onPeerMessage((item) => {
+    const { type, runDir } = item.data
+    if (controller === undefined && type === ATTACH_TYPE && typeof runDir === 'string') {
+      leaveMessages(runDir, [item])
+    }
+  })
   // The run whose controller the last shutdown closed, and the count of shutdowns.
   let left: string | undefined
   let shutdowns = 0
@@ -186,15 +200,18 @@ export default function megaSlam (pi: ExtensionAPI): void {
     notify: (text) => { tell(session, text) },
     watchers: [idleWatch(), escalationWatch()],
     finished: reportOutcome,
-    questions: coordinatorQuestions
+    questions: coordinatorQuestions,
+    messages: attachRequested
   }
   const attach = async (state: RunState, reason: string): Promise<RunController> => {
     registrations = registerAgents(pi.events)
     const created = new RunController(state, deps)
     created.start()
-    // No await since start: every reply reaches exactly one of the two listeners.
+    // No await since start: every reply and message reaches exactly one of the two
+    // listeners.
     stopEarly()
     controller = created
+    for (const item of takeMessages(state.runDir)) created.peerMessage(item)
     await created.ledger.event(reason)
     return created
   }
@@ -295,6 +312,13 @@ export default function megaSlam (pi: ExtensionAPI): void {
       await startRun(parsed.task, ctx)
       return
     }
+    if (parsed.word === 'attach') {
+      if (bound) {
+        throw new Error('эта сессия уже ведёт прогон; attach – в сессии без прогона')
+      }
+      tell(ctx, await attachCommand(rpc, text.slice(parsed.word.length).trim()))
+      return
+    }
     const active = controller
     if (active === undefined) throw new Error('в этой сессии нет прогона')
     const word = parsed.word
@@ -311,7 +335,8 @@ export default function megaSlam (pi: ExtensionAPI): void {
   }
   pi.registerCommand('mega-slam', {
     description: 'Run regulation: /mega-slam <task or plan path> | status | pause | ' +
-      'continue | answer | note | amend | coordinator [<session id or file> | off]',
+      'continue | answer | note | amend | coordinator [<session id or file> | off] | ' +
+      'attach <run>',
     handler: async (args, ctx) => {
       session ??= ctx
       try {

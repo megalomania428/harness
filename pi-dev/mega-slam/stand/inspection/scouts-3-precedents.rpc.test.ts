@@ -52,6 +52,10 @@ async function precedentsReload (s: Rpc): Promise<void> {
   await s.until('both scouts asked', () => asked() === 2)
   // A reload before the lead scout answers loses its turn and repeats it.
   await s.line('ответ принят (scouts:facts-01-lead.md)', 60_000)
+  // The provider holds a turn before the core gets the answer to its launch.
+  await s.settled('the saved sessions of both scouts', (state) =>
+    Object.entries(state.agents).filter(([key]) => key.startsWith('scout'))
+      .every(([, agent]) => agent.sessionKey !== undefined))
   const before = scouts()
   const opens = s.opens()
   await s.reload()

@@ -8,8 +8,9 @@ export async function reopenModerator (s: Rpc | Web): Promise<void> {
   await s.send(`/mega-slam ${s.fx.plan}`)
   await s.held('mod')
   const key = s.agentKey('moderator')
-  const sessionBefore = s.now().agents[key].sessionKey
-  assert.ok(sessionBefore !== undefined, 'the moderator has a session')
+  // The provider holds the turn before the core gets the answer to its launch.
+  const sessionBefore = await s.settled('the saved session of the moderator', (state) =>
+    state.agents[key]?.sessionKey)
   const opens = s.opens()
   await s.reload()
   await s.reopened(opens)

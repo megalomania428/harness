@@ -12,8 +12,8 @@ import { ledgerHeader } from '../src/core/ledger.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
 import { RunController, type ControllerDeps } from '../src/core/run.ts'
 import type {
-  Completion, Launch, PeerOpener, PeerReply, RunActivity, RunTurns, Subagents,
-  SupervisorRequest
+  Completion, Launch, PeerMessage, PeerOpener, PeerReply, RunActivity, RunTurns,
+  Subagents, SupervisorRequest
 } from '../src/core/rpc.ts'
 import type { StageRegistry, UiContext } from '../src/core/stage.ts'
 import {
@@ -112,6 +112,7 @@ export class FakeSubagents implements Subagents {
   private readonly completes = new Set<(completion: Completion) => void>()
   private readonly supervisors = new Set<(request: SupervisorRequest) => void>()
   private readonly peerReplies = new Set<(reply: PeerReply) => void>()
+  private readonly peerMessages = new Set<(message: PeerMessage) => void>()
   failNext: Error | undefined
   // The terminal: a child answers to its latest run, not to a session.
   terminal = false
@@ -214,6 +215,11 @@ export class FakeSubagents implements Subagents {
     return () => { this.peerReplies.delete(handler) }
   }
 
+  onPeerMessage = (handler: (message: PeerMessage) => void): (() => void) => {
+    this.peerMessages.add(handler)
+    return () => { this.peerMessages.delete(handler) }
+  }
+
   onComplete = (handler: (completion: Completion) => void): (() => void) => {
     this.completes.add(handler)
     return () => { this.completes.delete(handler) }
@@ -249,6 +255,11 @@ export class FakeSubagents implements Subagents {
 
   peerReply (reply: PeerReply): void {
     for (const handler of this.peerReplies) handler(reply)
+  }
+
+  // A message of another session to the code of this one.
+  deliver (message: PeerMessage): void {
+    for (const handler of this.peerMessages) handler(message)
   }
 }
 // A UI of select and input dialogs that answers from a script; an empty script puts

@@ -7,6 +7,7 @@ export const RPC_REPLY = 'subagents:rpc:v1:reply:'
 export const COMPLETE_EVENT = 'subagent:async-complete'
 export const SUPERVISOR_EVENT = 'subagent:supervisor-request'
 export const PEER_REPLY_EVENT = 'subagent:peer-reply'
+export const PEER_MESSAGE_EVENT = 'subagent:peer-message'
 export class RpcError extends Error {
   readonly code: string
   constructor (code: string, message: string) {
@@ -94,6 +95,21 @@ export interface PeerReply {
   structured?: unknown
   parseError?: string
 }
+// A message of another session to the code of this one, subagent:peer-message of
+// pi-subagents 0.69.0-p010. The sender is read from the headers of its session files;
+// parents: the ids of its ancestors, the nearest first, chainBreak: why the chain ends
+// before its root.
+export interface PeerMessage {
+  requestId: string
+  message: string
+  data: Record<string, unknown>
+  sender: {
+    sessionId: string
+    sessionFile: string
+    parents: string[]
+    chainBreak?: string
+  }
+}
 export interface Subagents {
   readonly ping: () => Promise<Record<string, unknown>>
   readonly spawn: (agent: string, task: string, model: string) => Promise<Launch>
@@ -120,6 +136,7 @@ export interface Subagents {
   // Withdraws an open question; an answer already given still comes as a PeerReply.
   readonly peerCancel: (requestId: string) => Promise<void>
   readonly onPeerReply: (handler: (reply: PeerReply) => void) => () => void
+  readonly onPeerMessage: (handler: (message: PeerMessage) => void) => () => void
   readonly onComplete: (handler: (completion: Completion) => void) => () => void
   readonly onSupervisor: (handler: (request: SupervisorRequest) => void) => () => void
 }
@@ -184,6 +201,27 @@ export function parsePeerReply (data: unknown): PeerReply | undefined {
     ...(typeof data.structuredReplyParseError === 'string'
       ? { parseError: data.structuredReplyParseError }
       : {})
+  }
+}
+// undefined for a card, for a message without data and for one without a sender.
+export function parsePeerMessage (raw: unknown): PeerMessage | undefined {
+  if (!isRecord(raw) || raw.kind !== 'message' || !isRecord(raw.data) ||
+    !isRecord(raw.sender)) return undefined
+  const { data, sender } = raw
+  const sessionId = text(sender.sessionId)
+  const sessionFile = text(sender.sessionFile)
+  if (sessionId === '' || sessionFile === '') return undefined
+  const parents = Array.isArray(sender.parents) ? sender.parents : []
+  return {
+    requestId: text(raw.requestId),
+    message: text(raw.message),
+    data,
+    sender: {
+      sessionId,
+      sessionFile,
+      parents: parents.map((parent) => isRecord(parent) ? text(parent.sessionId) : ''),
+      ...(typeof sender.chainBreak === 'string' ? { chainBreak: sender.chainBreak } : {})
+    }
   }
 }
 function parseActivity (data: Record<string, unknown>): RunActivity {
@@ -330,6 +368,10 @@ export function subagentsClient (events: EventBus, timeoutMs = 60_000): Subagent
     onPeerReply: (handler) => events.on(PEER_REPLY_EVENT, (data) => {
       const reply = parsePeerReply(data)
       if (reply !== undefined) handler(reply)
+    }),
+    onPeerMessage: (handler) => events.on(PEER_MESSAGE_EVENT, (data) => {
+      const message = parsePeerMessage(data)
+      if (message !== undefined) handler(message)
     }),
     onComplete: (handler) => events.on(COMPLETE_EVENT, (data) => {
       const completion = parseCompletion(data)

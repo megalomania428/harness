@@ -5,8 +5,10 @@ import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { mock, test } from 'node:test'
 import { SessionManager, type ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import { ATTACH_TYPE } from '../src/coordinator/attach.ts'
 import { REGISTER_EVENT } from '../src/core/agents.ts'
 import { NULL_MODEL, NULL_PROVIDER } from '../src/core/models.ts'
+import { PEER_MESSAGE_EVENT, RPC_REPLY, RPC_REQUEST } from '../src/core/rpc.ts'
 import megaSlam, {
   bindSession, boundRunDir, parseCommand, restoreNullModel, RUN_ENTRY, taskText, tell
 } from '../src/extension.ts'
@@ -46,6 +48,12 @@ void test('a task that begins with a subcommand starts a run in a session withou
     assert.deepEqual(parseCommand('', true), { kind: 'sub', word: 'status' })
     const plan = '/p/plan.md'
     assert.deepEqual(parseCommand(plan, false), { kind: 'start', task: plan })
+    const attach = { kind: 'sub', word: 'attach' }
+    assert.deepEqual(parseCommand('attach', false), attach)
+    assert.deepEqual(parseCommand('attach  owner/repo/run', false), attach)
+    assert.deepEqual(parseCommand('attach logs to the report', true), attach)
+    const long = 'attach logs to the report'
+    assert.deepEqual(parseCommand(long, false), { kind: 'start', task: long })
   })
 type SessionModel = Parameters<ExtensionAPI['setModel']>[0]
 const NULL = {
@@ -160,12 +168,20 @@ async function reopenedSession (): Promise<{
   start: () => Promise<void>
   stop: () => void
   reply: () => void
+  attach: () => void
+  foreign: () => Promise<void>
+  sibling: () => Promise<void>
+  unbound: () => Promise<void>
   told: string[]
 }> {
   type Handler = (event: unknown, ctx: unknown) => unknown
   const built = await buildRun({ phase: 'waiting' })
   const sessionFile = join(built.root, 'coordinator.jsonl')
-  await writeFile(sessionFile, '')
+  const header = (id: string, parentSession?: string): string =>
+    `${JSON.stringify({ type: 'session', id, parentSession })}\n`
+  await writeFile(sessionFile, header('coordinator'))
+  const forkFile = join(built.root, 'fork.jsonl')
+  await writeFile(forkFile, header('fork', sessionFile))
   built.state.coordinator = { sessionId: 'coordinator', sessionFile }
   built.state.prompts = [{
     id: 'p01',
@@ -223,6 +239,44 @@ async function reopenedSession (): Promise<{
         message: '',
         structuredReply: { answers: { reply: { values: [], custom: 'путь Б' } } }
       })
+    },
+    // A fork of the coordinator asks to bind it; pi-subagents answers every call since.
+    attach: () => {
+      events.on(RPC_REQUEST, (raw) => {
+        const { requestId } = raw as { requestId: string }
+        events.emit(`${RPC_REPLY}${requestId}`,
+          { success: true, data: { requestId: 'sent' } })
+      })
+      events.emit(PEER_MESSAGE_EVENT, {
+        requestId: 'attach-1',
+        kind: 'message',
+        message: '',
+        data: { type: ATTACH_TYPE, version: 1, runDir: built.runDir },
+        sender: {
+          sessionId: 'fork',
+          sessionFile: forkFile,
+          parents: [{ sessionId: 'coordinator' }]
+        }
+      })
+    },
+    // A fork of the regulation session opens: it has the run entry and a runtime of its
+    // own.
+    foreign: async () => {
+      const own = new Map<string, Handler>()
+      const on = (name: string, handler: Handler): void => { own.set(name, handler) }
+      megaSlam({ ...pi, on } as unknown as ExtensionAPI)
+      const sessionManager = { ...ctx.sessionManager, getSessionId: () => 'other' }
+      await own.get('session_start')?.({ reason: 'fork' }, { ...ctx, sessionManager })
+      assert.ok(told.some((text) => text.includes('ведёт другая сессия')))
+    },
+    // The same runtime opens another session with the run entry, then one without a run.
+    sibling: async () => {
+      const sessionManager = { ...ctx.sessionManager, getSessionId: () => 'other' }
+      await handlers.get('session_start')?.({ reason: 'new' }, { ...ctx, sessionManager })
+    },
+    unbound: async () => {
+      const sessionManager = { ...ctx.sessionManager, getEntries: () => [] }
+      await handlers.get('session_start')?.({ reason: 'new' }, { ...ctx, sessionManager })
     }
   }
 }
@@ -271,6 +325,60 @@ void test('a reply between a shutdown and the next start goes to the reopened ru
       session.stop()
     }
   })
+async function forkBound (built: BuiltRun): Promise<void> {
+  const end = Date.now() + 15_000
+  while ((await loadState(built.runDir)).coordinator?.sessionId !== 'fork') {
+    assert.ok(Date.now() < end, 'the fork was not bound')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+
+void test('an attach request before the controller starts is taken once it starts',
+  async () => {
+    const session = await reopenedSession()
+    try {
+      const started = session.start()
+      session.attach()
+      await started
+      await forkBound(session.built)
+    } finally {
+      session.stop()
+    }
+  })
+
+void test('an attach request a close cut short goes to the next opening', async () => {
+  const session = await reopenedSession()
+  try {
+    await session.start()
+    session.attach()
+    session.stop()
+    await session.foreign()
+    await session.start()
+    await forkBound(session.built)
+  } finally {
+    session.stop()
+  }
+})
+
+void test('an attach request after a close outlives other sessions', async () => {
+  for (const late of [false, true]) {
+    const session = await reopenedSession()
+    try {
+      await session.start()
+      session.stop()
+      if (!late) session.attach()
+      await session.sibling()
+      await session.unbound()
+      if (late) session.attach()
+      session.stop()
+      await session.start()
+      await forkBound(session.built)
+    } finally {
+      session.stop()
+    }
+  }
+})
+
 void test('an opening over a hung storage is refused within the handover limit',
   { timeout: 30_000 }, async () => {
     const session = await reopenedSession()
