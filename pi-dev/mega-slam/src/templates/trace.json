@@ -1836,6 +1836,12 @@
           "template": "common/architect.md"
         },
         {
+          "template": "inspection/reviewer-consult.md"
+        },
+        {
+          "template": "execution/reviewer-check-consult.md"
+        },
+        {
           "task": "50",
           "note": "консультация редакции по спорному решению"
         }

@@ -90,6 +90,9 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - `inspect` with `all` sends the inquiry to every scout of the setup at once, with `main` to the first one.
   - Each scout is one persistent session and writes `facts-<NN>-<model>.md`: the model part of the id, with the level only when two scouts of the round share it.
   - `new_topic: true` of the architect compacts the scout sessions before the request.
+- `src/stages/inspection/consult.ts` runs `consult` of stages 1 and 3 like stage 2: every setup reviewer gets the question and contract files, on stage 3 also the approved spec and the last run's spec, diff, report, logs.
+  - Each writes one argument to `consult-<stage>-<NN>-<model>.md`, `NN` being the number of the architect turn that asked; the paths come with the next turn of the architect.
+  - Its sessions are those of the reviews. A question file that is missing, empty or not the one of the turn sends the answer back. «Повторить» of a form checks it the same way.
 - `precedents` searches the specs repository by the keywords itself, writes the candidates to `precedents-<NN>.md` and hands them to every scout.
   - Without candidates or after a failed search no scout starts, and the architect gets the reason.
 - A scout that answers `DONE` without its report gets the request back up to three times in a row and then counts as failed.
@@ -128,8 +131,7 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - A passed answer goes to the base of remarks and `criteria.md`; an answer `spec` or `none` waits while questions are open or events came during the turn.
 - A new version gets `spec-v<NN>-replace.diff` by the code of the entry and `spec-v<NN>-changes.diff`; then the stage waits for the next step of the cycle.
 - `src/stages/spec-review/cycle.ts` takes the next step from the base of remarks after a final answer of the architect and after each full round or recheck, in this order:
-  - a `DISPUTED` mark of any reviewer or a decision marked `disputable` puts the stage on the step `consult`, which waits for the consultation of task 100; the ledger names each dispute;
-    - the consultation of task 100 is `src/stages/spec-review/consult.ts`, one dispute at a time, before anything else;
+  - a `DISPUTED` mark of any reviewer or a decision marked `disputable` puts the stage on the step `consult` of `src/stages/spec-review/consult.ts`, one dispute at a time, before anything else; the ledger names each dispute;
   - remarks to decide go to the architect as above; with none of them the architect gets no turn and no remarks file is written;
   - a fixed `CRIT` or a rewritten mechanism takes a full round of every reviewer of the setup with `reviewer-repeat.md`, marking the remarks not closed before the previous full round;
   - otherwise each author rechecks its fixed `WARN` and its lowered or rejected `CRIT` with `reviewer-recheck.md` in `recheck-2-<NN>-<K>-<model>.md`; these fixes and applied `INFO` go to `deferred.md`;
@@ -184,13 +186,12 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - A full check counts only from a log `<NN>-full-check.log` whose second line `tree=<hash>` equals the snapshot after the answer and whose last line is `rc=0`; the run data keep its path for the commit.
 - A report that passes waits for the check by the architect, whatever the status.
 - The check by the architect lives in `src/stages/execution/fix.ts`: `architect-check.md` with the run and its status, the report, the logs, `diff-<N>.patch` from `T0`, the round bundle, the spec set of the run and the paths of the turn `fix-spec-<NN>.md`, `inquiry-3-<NN>.md`, `ask-3-<NN>.md`, `consult-3-<NN>.md`.
-- `accept` leaves the stage at the step `accepted` with the ledger line «работа принята архитектором … ждёт финального ревью» until the final review of task 140 replaces that call.
-  - the final review of task 140 is `src/stages/execution/final.ts`: `accept` starts it or goes on with it, and the step `accepted` is gone.
+- `accept` starts the final review of `src/stages/execution/final.ts` or goes on with it.
 - `fix` needs the next `fix-spec-<NN>.md`, not empty, and models of the chosen `complexity` in the setup. The fixer gets it with `fixer-fix.md` and the feedback of the architect on the first model of `fixer_simple` or `fixer_complex`, with `report-fixer-<NN>.md` and `logs-fixer-<NN>/` of its own count.
   - A fixer of the same model goes on in its session. When the core gives up on it, the next model of the same list takes the spec of fixes in a new session; after the last one the run pauses.
 - `return` sends the work back to the session of the latest run with the feedback in front, to fix the same report and logs.
 - Each run of the cycle gets a snapshot, the bundles and the report check as the executor does; a fixer run answers for the attachments of its spec of fixes, not of the approved spec. Then the architect checks again.
-- `inspect` and `precedents` go to the scouts of stage 1 and `ask` to the human. `consult` has no handler yet: the form «Повторить», «Вернуть архитектору без этого действия», «Отложить», as on stage 1.
+- `inspect` and `precedents` go to the scouts of stage 1 and `ask` to the human, `consult` to the reviewers as on stage 1. The assignments of stages 3 and 4 tell the architect that the human counts as away.
 - An answer that fails the checks goes back three times in a row, then to the human by a form; a result while questions of the architect are open waits for their answers.
 - After 33 launches by `fix` or `return` of the architect the stage asks the human, as the review cycle does: 33 more, a number of rounds, or none, and then the cycle waits for the next amendment. Launches by amendments stay out of the count.
 - An amendment `fix` goes to the complex fixer at once or, while a run of the executor or the fixer, the scouts of the architect or a stop are under way, joins a queue: the specs of fixes of the queue go to the fixer one by one before the next turn of the architect, and an `accept` with a queue sends the queue first. It takes the place of a check held behind the amendment, but for the check of a stopped run, and of a rejected report waiting for its form. `spec` has no place on stage 3 and goes to the architect as an event.
@@ -346,7 +347,9 @@ The stand runs whole regulation runs on Pi, `pi-subagents` and pi-web of the rel
 
 The directory of the stand, `MS_STAND_DIR` or the temporary one, takes at most 67 characters of letters, digits and `._/+-`: the socket of pi-web lies up to 40 bytes deeper within the 107 of a Unix socket path. A run of more than 100 scenarios takes one character less for each digit of its last index past two and stops with code 2 after the prepare step otherwise. `MS_STAND_JOBS` takes a positive integer. Otherwise the stand stops with code 2.
 
-The areas: `core/` – the core on the fixture stage `stand/fixtures/stage.ts`; `watch/` – the watchers on it; `inspection/`, `spec-review/`, `execution/` – the stages; `coordinator/` – the coordinator with the fixture of the missing end of execution `stand/fixtures/execution.ts`. A scenario file holds its body or calls a body several scenarios share in `helpers.ts` of its area, the file of its other driver imports it, and `helpers.ts` holds the other shared parts.
+The areas: `core/` – the core on the fixture stage `stand/fixtures/stage.ts`; `watch/` – the watchers on it; `inspection/`, `spec-review/`, `execution/` – the stages; `end-to-end/` – whole runs from the plan to the commit; `coordinator/` – the coordinator with the fixture of the missing end of execution `stand/fixtures/execution.ts`.
+
+A scenario file holds its body or calls a body several scenarios share in `helpers.ts` of its area, the file of its other driver imports it, and `helpers.ts` holds the other shared parts.
 
 ## Build, tests and linters
 

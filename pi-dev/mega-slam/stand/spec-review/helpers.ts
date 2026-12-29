@@ -10,12 +10,12 @@ import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import {
-  ARCH_HEAD, REMARKS_HEAD, REVIEW_HEAD, assertSetUp, type Call, cut, launch, type Session
+  ARCH_HEAD, REMARKS_HEAD, REVIEW_HEAD, SPEC_RECHECK_HEAD, assertSetUp, type Call, cut,
+  launch, type Session
 } from '../lib/harness.ts'
 import type { Rule } from '../lib/provider.ts'
 export const A = 'worker'
 export const B = 'lead'
-const RECHECK_HEAD = 'Перепроверка исправлений спеки'
 const BACK = 'Ответ не прошёл проверку регламента'
 export const sha256Of = (file: string): string =>
   createHash('sha256').update(readFileSync(file)).digest('hex')
@@ -127,7 +127,7 @@ export async function decisions (s: Session, kind: string): Promise<void> {
   s.play([
     inspectionSpec,
     ...back,
-    { id: 'recheck-hold', role: 'reviewer', has: RECHECK_HEAD, hold: 'recheck' },
+    { id: 'recheck-hold', role: 'reviewer', has: SPEC_RECHECK_HEAD, hold: 'recheck' },
     ...reviewerRules(''),
     { id: 'arch-go', phase: 'start', ...architect },
     { id: 'arch-done', phase: 'after', ...architect }

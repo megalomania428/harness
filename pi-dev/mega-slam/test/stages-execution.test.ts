@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { RpcError, type Completion } from '../src/core/rpc.ts'
 import type { RunController } from '../src/core/run.ts'
+import { loadState, saveState } from '../src/core/state.ts'
 import { writeReplaceDiff } from '../src/spec-files.ts'
 import type { ExecutionData } from '../src/stages/execution/executor.ts'
 import { executionStage } from '../src/stages/execution/index.ts'
@@ -35,9 +36,10 @@ interface ExecutionRun {
 // replace README.md, unless replace is false, and with binary also logo.bin; the diff of
 // full replacements is the one the reviewers saw.
 async function executionRun (
-  { binary = false, replace = true } = {}
+  { binary = false, replace = true, runRel = 'owner/repo/20990101-01-test' } = {}
 ): Promise<ExecutionRun> {
   const built = await buildRun({
+    runRel,
     stage: { id: 'execution', data: {} },
     setup: validSetup({ models: { ...validSetup().models, executor: EXECUTORS } }),
     worktree: true,
@@ -612,7 +614,13 @@ const UNAPPLIED: Record<string, (run: ExecutionRun) => Promise<void>> = {
   'an action without a handler': async (run) => {
     const question = join(run.built.runDir, 'consult-3-01.md')
     await write(question, '# Вопрос\n')
-    await reply(run, ARCHITECT, { action: 'consult', question_path: question })
+    const real = RESEARCH.consult
+    delete RESEARCH.consult
+    try {
+      await reply(run, ARCHITECT, { action: 'consult', question_path: question })
+    } finally {
+      RESEARCH.consult = real
+    }
     run.built.ui.script.push('Вернуть архитектору без этого действия')
     await run.controller.showPrompts()
     await settle(run.controller)
@@ -871,4 +879,111 @@ void test('a replacing model gets the return of the architect', async () => {
   const spawned = plain.built.subagents.calls.at(-1)?.text ?? ''
   assert.ok(spawned !== '' && !spawned.includes('Архитектор вернул работу'))
   plain.controller.close()
+})
+// The check at the answer never lets such a path through, so only a saved run holds it.
+async function reopenWith (run: ExecutionRun, path: string): Promise<void> {
+  const saved = await loadState(run.built.runDir)
+  const data = saved.stage?.data as ExecutionData
+  const blocked = data.check?.blocked
+  assert.ok(blocked !== undefined)
+  blocked.question_path = path
+  await saveState(saved)
+  run.controller.close()
+  run.built.state = saved
+  run.controller = run.built.controller({ execution: executionStage }, {}, saved)
+  run.controller.start()
+  await run.controller.reconcile()
+  await settle(run.controller)
+}
+// A run saved before the question file was checked waits on the form of step missing.
+for (const file of ['empty', 'missing', 'valid', 'other turn']) {
+  void test(`a retry of the check consultation, the ${file} question file`, async () => {
+    const run = await checked()
+    const question = join(run.built.runDir, 'consult-3-01.md')
+    const other = join(run.built.runDir, 'consult-3-02.md')
+    await write(question, '# Вопрос\n')
+    const real = RESEARCH.consult
+    delete RESEARCH.consult
+    try {
+      await reply(run, ARCHITECT, { action: 'consult', question_path: question })
+      assert.equal(stageData(run.controller).step, 'missing')
+    } finally {
+      RESEARCH.consult = real
+    }
+    if (file === 'empty') await write(question, ' \n')
+    if (file === 'missing') await rm(question)
+    if (file === 'other turn') {
+      await write(other, '# Вопрос другого хода\n')
+      await reopenWith(run, other)
+    }
+    run.built.ui.script.push('Повторить')
+    await run.controller.showPrompts()
+    await settle(run.controller)
+    const data = stageData(run.controller)
+    const reviewers = run.built.subagents.calls
+      .filter((call) => call.text.includes('consult-3-01-'))
+    if (file === 'valid') {
+      assert.equal(data.step, 'research')
+      assert.equal(reviewers.length, 2)
+    } else {
+      assert.equal(data.step, 'architect')
+      assert.equal(data.check?.blocked, undefined)
+      assert.equal(reviewers.length, 0, 'no reviewer starts')
+      const problems: Record<string, string> = {
+        empty: `файл вопроса консультации ${question} пуст`,
+        missing: `нет файла вопроса консультации ${question}`,
+        'other turn': `question_path ${other}: ожидался ${question}`
+      }
+      const turns = architectTurns(run)
+      assert.equal(turns.length, 2)
+      assert.ok(turns[1].includes('Ответ не прошёл проверку регламента'))
+      assert.ok(turns[1].includes(problems[file]))
+    }
+    run.controller.close()
+  })
+}
+// The consultation the architect asks for by its turn, answered by both reviewers; the
+// assignments the reviewers got.
+async function consulted (run: ExecutionRun, turn: string): Promise<string[]> {
+  const question = join(run.built.runDir, `consult-3-${turn}.md`)
+  await write(question, '# Вопрос\n')
+  const before = run.built.subagents.calls.length
+  await reply(run, ARCHITECT, { action: 'consult', question_path: question })
+  const texts = run.built.subagents.calls.slice(before).map((call) => call.text)
+  for (const [name, key] of [['worker', 'worker:medium'], ['lead', 'lead:high']]) {
+    const path = join(run.built.runDir, `consult-3-${turn}-${name}.md`)
+    await write(path, 'довод\n')
+    await reply(run, `reviewer/fake/${key}`, { path })
+  }
+  return texts
+}
+void test('a consultation keeps whole paths of a run directory with ", "', async () => {
+  const run = await executionRun({ runRel: 'owner/repo/20990101-01-a, b' })
+  const dir = run.built.runDir
+  await write(join(dir, 'spec-v01-edits', 'edit.txt'), 'edit\n')
+  await run.controller.begin(run.spec, 'execution')
+  await settle(run.controller)
+  await finish(run)
+  const set = (stem: string): string[] =>
+    ['.md', '-files/', '-edits/', '-replace.diff']
+      .map((part) => `\`${dir}/${stem}${part}\``)
+  const spec = set('spec-v01')
+  const check = async (turn: string, extra: string[]): Promise<void> => {
+    const texts = await consulted(run, turn)
+    assert.equal(texts.length, 2)
+    for (const text of texts) {
+      for (const path of [...spec, ...extra]) {
+        assert.ok(text.includes(path), `turn ${turn} has ${path}`)
+      }
+    }
+  }
+  await check('01', [])
+  await write(join(dir, 'fix-spec-01-files', 'fixed.txt'), 'fixed\n')
+  await write(join(dir, 'fix-spec-01-edits', 'edit.txt'), 'edit\n')
+  await write(join(dir, 'fix-spec-01-replace.diff'), '')
+  await fixBy(run, 1)
+  await write(join(run.wtDir, 'fixed.txt'), 'fixed\n')
+  await fixerDone(run)
+  await check('03', set('fix-spec-01'))
+  run.controller.close()
 })

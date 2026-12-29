@@ -100,6 +100,7 @@ export function turnPaths (
   const dir = ctx.state.runDir
   const tail = `${stageNo}-${pad2(turn)}.md`
   return {
+    stageNo,
     turn,
     spec,
     inquiry: join(dir, `inquiry-${tail}`),

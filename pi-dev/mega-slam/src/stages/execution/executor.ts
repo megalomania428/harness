@@ -254,13 +254,16 @@ export async function writeBundles (
   return { diff, round }
 }
 // The set of a spec or of a spec of fixes by the path of its file without .md.
-export async function stemSet (stem: string): Promise<string> {
+export async function stemPaths (stem: string): Promise<string[]> {
   const parts: string[] = []
   for (const part of SET_PARTS) {
     const path = `${stem}${part}`
     if (await pathExists(path)) parts.push(path)
   }
-  return parts.join(', ')
+  return parts
+}
+export async function stemSet (stem: string): Promise<string> {
+  return (await stemPaths(stem)).join(', ')
 }
 async function specSet (runDir: string, version: string): Promise<string> {
   return await stemSet(specPart(runDir, version, ''))

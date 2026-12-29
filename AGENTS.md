@@ -118,6 +118,7 @@ The stages of the regulation are developed by parallel runs, the tasks 040–210
 - Task 20, the role templates: `src/templates.ts` and `src/templates/`, except the directories of the tasks below.
 - Task 30, the core: `src/extension.ts`, `src/core/`, `src/stages/setup/`, `src/templates/common/`, `src/templates/setup/`, `test/run-builder.ts`, `test/integration/` and `scripts/integration.sh`.
 - A stage owns `src/stages/<stage>/`, `test/stages-<stage>*.test.ts` and `src/templates/<stage>/` with `answers.ts`: `inspection` is tasks 040–050, `spec-review` 060–100, `execution` 110–150.
+- Task 260, the end-to-end run in the terminal: `src/stages/inspection/consult.ts` and `stand/end-to-end/`; it may change any file of the package.
 - Tasks 160–170 own `src/watch/` and `src/templates/watch/`, tasks 180–210 `src/coordinator/`.
 - The framework of the stand is shared, a task only adds to it: `stand/lib/`, `stand/fixtures/`, `stand/durations.json`, `scripts/stand.sh` and `scripts/releases.sh`.
 - The scenarios of the stand and their `helpers.ts` belong to the owner of their area: `stand/core/` to task 30, `stand/<stage>/` to the stage, `stand/watch/` to tasks 160–170, `stand/coordinator/` to tasks 180–210.
@@ -136,6 +137,7 @@ The stages of the regulation are developed by parallel runs, the tasks 040–210
 - A task asks the user instead of changing the behavior of the core, `src/templates/common/` with the spec form inserts of `common/variants/`, or the dependencies in `package.json`.
 - A stage changes `trace.json` only in the rules whose targets lie in its directory.
 - `inspection` hands `inspect`, `precedents` and `consult` of its architect to `RESEARCH` of `src/stages/inspection/research.ts`; task 050 and the end-to-end task add their handlers there.
+- Stage 3 hands its actions to the same table.
 
 ## Code style
 

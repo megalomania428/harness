@@ -17,6 +17,8 @@ export interface ConsultConfig {
   role: Role
   prefix: string
   template: { stage: string, name: string }
+  // Where the architect answers the arguments, for a stage without remarks to decide.
+  replies?: string
 }
 interface Voice {
   name: string
@@ -33,6 +35,7 @@ export interface Consultation {
   question: string
   inputs: string
   voices: Voice[]
+  replies?: string
 }
 export type Consulted =
   | { kind: 'working', consultation: Consultation }
@@ -63,6 +66,8 @@ async function ask (
     ...(preface === undefined ? {} : { preface })
   })
 }
+const REPLIES = 'ответ на каждый довод – в reason решения, решение против большинства ' +
+  'доводов – в autonomous-decisions.md с пометкой «вопреки ревьюерам».'
 function withVoice (
   consultation: Consultation, voice: Voice, patch: Partial<Voice>
 ): Consultation {
@@ -95,9 +100,8 @@ async function over (ctx: StageContext, consultation: Consultation): Promise<Con
   return {
     kind: 'over',
     event: `${head} Доводы: ${files.join(', ')}.${tail} Решить по существу доводов, ` +
-      'а не по их числу: подтвердить решение или пересмотреть его; ответ на каждый ' +
-      'довод – в reason решения, решение против большинства доводов – в ' +
-      'autonomous-decisions.md с пометкой «вопреки ревьюерам».'
+      'а не по их числу: подтвердить решение или пересмотреть его; ' +
+      (consultation.replies ?? REPLIES)
   }
 }
 export async function startConsult (
@@ -118,7 +122,8 @@ export async function startConsult (
     title: `консультация ${pad2(request.n)} по ${request.key}`,
     question: request.question,
     inputs: request.inputs,
-    voices
+    voices,
+    replies: config.replies
   }
   const names = voices.map((item) => item.name).join(', ')
   await ctx.ledger.event(`${consultation.title}: ` +

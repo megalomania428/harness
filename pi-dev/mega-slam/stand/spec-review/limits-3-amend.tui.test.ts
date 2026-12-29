@@ -3,29 +3,11 @@
 import assert from 'node:assert/strict'
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { AMEND_HEAD, launch, type Session, tui } from '../lib/harness.ts'
+import { AMEND_HEAD, amendTask, launch, type Session, tui } from '../lib/harness.ts'
 import {
   A, B, approvedChecks, executorRequest, relimRules, remarkTurns, type ReviewData,
   reviewResult
 } from './helpers.ts'
-// The amendment of the task by the dialogs of /mega-slam amend, in the TUI by the keys.
-async function amend (s: Session, text: string): Promise<void> {
-  await s.send('/mega-slam amend')
-  if (s.mode !== 'tui') {
-    await s.answer((dialog) => dialog.title === 'Поправка прогона',
-      'Новая редакция задания')
-    await s.answer((dialog) => dialog.title.startsWith('Новая редакция задания'), text)
-    return
-  }
-  await s.waitScreen('the amend form', (screen) =>
-    screen.includes('Поправка прогона') && screen.includes('Новая редакция задания'))
-  await s.press('Down')
-  s.keys('Enter')
-  await s.waitScreen('the amend input', (screen) =>
-    screen.includes('Новая редакция задания или путь'))
-  await s.type(text)
-  s.keys('Enter')
-}
 // limits 3 and 4: an amendment in round 1, the exit waits on approved, a full round on
 // v02, the exit with its SHA256.
 export async function amendRound (s: Session): Promise<void> {
@@ -41,7 +23,7 @@ export async function amendRound (s: Session): Promise<void> {
   await launch(s)
   await s.until('both reviewers held in round 1', () =>
     s.holds().filter((hold) => hold.hold === 'rev').length >= 2, 300_000)
-  await amend(s, 'Добавить требование стенда: ответ на поправку – новая версия спеки')
+  await amendTask(s, 'Добавить требование стенда: ответ на поправку – новая версия спеки')
   await s.held('amend', 120_000)
   assert.equal(s.now().amends.length, 1, 'the amendment is in the queue of the core')
   s.release('rev')

@@ -49,7 +49,7 @@ export function rules (kind: string): Rule[] {
   ]
 }
 // The two rules of an agent whose turn is a tool call and then its answer.
-function turn (id: string, rule: Omit<Rule, 'id' | 'phase'>): Rule[] {
+export function turn (id: string, rule: Omit<Rule, 'id' | 'phase'>): Rule[] {
   return [
     { id: `${id}-go`, phase: 'start', ...rule },
     { id: `${id}-done`, phase: 'after', ...rule }

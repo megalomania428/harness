@@ -35,7 +35,7 @@ import {
 } from '../spec-review/index.ts'
 import { exitHold, overLimit } from '../spec-review/limits.ts'
 import type { RemarkDb } from '../spec-review/remarks.ts'
-import { stemSet, writeBundles, type ExecutionData } from './executor.ts'
+import { stemPaths, writeBundles, type ExecutionData } from './executor.ts'
 import { finish, finishState } from './finish.ts'
 import {
   amended, amendSettled as checkSettled, fixPath, released as checkReleased, runText,
@@ -135,8 +135,7 @@ async function finalInputs (ctx: StageContext, data: ExecutionData): Promise<str
   }
   const sets: string[] = []
   for (const stem of stems) {
-    const set = await stemSet(stem)
-    if (set !== '') sets.push(...set.split(', '))
+    sets.push(...await stemPaths(stem))
   }
   const runs = await runFiles(runDir, data, 0, 0)
   return await reviewInputs(runDir, ctx.state.task.planPath, [...sets, ...runs])

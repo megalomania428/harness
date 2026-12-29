@@ -300,6 +300,8 @@ export interface BuildOptions {
   committed?: boolean
   // The results of the stages before the built point.
   results?: Record<string, unknown>
+  // The run directory relative to the specs repository.
+  runRel?: string
 }
 export interface BuiltRun {
   root: string
@@ -318,7 +320,7 @@ export async function buildRun (options: BuildOptions = {}): Promise<BuiltRun> {
   const root = await tempDir()
   const mainDir = await initRepo(join(root, 'main'))
   const specsRepo = await initRepo(join(root, 'specs'))
-  const runRel = 'owner/repo/20990101-01-test'
+  const runRel = options.runRel ?? 'owner/repo/20990101-01-test'
   const runDir = join(specsRepo, runRel)
   await mkdir(runDir, { recursive: true })
   await writeFile(join(runDir, 'task.md'), '# Задание\n\nтестовая задача\n')

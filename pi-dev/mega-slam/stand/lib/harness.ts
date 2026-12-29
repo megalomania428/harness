@@ -1,6 +1,6 @@
 // cspell:ignore gpgsign NOSYSTEM PREC sessiond subagents unref USERPROFILE
 // cspell:ignore Ревью регламента
-// cspell:ignore Скаут спеке спеки Доработчик спека
+// cspell:ignore Скаут спеке спеки Доработчик спека Перепроверка
 // The stand framework: the files of one scenario, the drivers of pi-web, of a terminal
 // Pi in the RPC mode and of its TUI under tmux, and the node:test wrapper of a
 // scenario. It runs inside the stand image, see scripts/stand.sh: MS_STAND_PREFIX names
@@ -30,6 +30,9 @@ export const AMEND_HEAD = 'Архитектор: поправка прогона
 export const SCOUT_HEAD = 'Скаут: поиск фактов'
 export const SCOUT_PREC_HEAD = 'Скаут: прецеденты'
 export const REVIEW_HEAD = 'Ревью спеки'
+export const SPEC_RECHECK_HEAD = 'Перепроверка исправлений спеки'
+export const CONSULT_HEAD = 'Консультация по исследованию'
+export const CHECK_CONSULT_HEAD = 'Консультация по проверке результата'
 export const EXEC_HEAD = 'Исполнитель: выполнение спеки'
 export const CHECK_HEAD = 'Архитектор: проверка результата'
 export const FIXER_HEAD = 'Доработчик: спека исправлений'
@@ -1101,6 +1104,24 @@ export async function answerQuestions (s: Session): Promise<void> {
   s.keys('Enter')
   await s.waitScreen('the submit tab', (text) =>
     text.includes('Отправить') && text.includes('q1:'))
+  s.keys('Enter')
+}
+// The amendment of the task by the dialogs of /mega-slam amend, in the TUI by the keys.
+export async function amendTask (s: Session, text: string): Promise<void> {
+  await s.send('/mega-slam amend')
+  if (s.mode !== 'tui') {
+    await s.answer((dialog) => dialog.title === 'Поправка прогона',
+      'Новая редакция задания')
+    await s.answer((dialog) => dialog.title.startsWith('Новая редакция задания'), text)
+    return
+  }
+  await s.waitScreen('the amend form', (screen) =>
+    screen.includes('Поправка прогона') && screen.includes('Новая редакция задания'))
+  await s.press('Down')
+  s.keys('Enter')
+  await s.waitScreen('the amend input', (screen) =>
+    screen.includes('Новая редакция задания или путь'))
+  await s.type(text)
   s.keys('Enter')
 }
 // The setup of the stand is in state.json and the ledger.

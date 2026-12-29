@@ -28,6 +28,8 @@ interface Scout {
 interface Round {
   name: 'scout-facts' | 'scout-precedents'
   label: string
+  // Absent in a round an earlier version saved.
+  stageNo?: string
   facts: string
   // The template data of every scout of the round besides facts_path.
   data: Record<string, string>
@@ -79,6 +81,7 @@ async function send (
     role: 'scout',
     model: scout.model,
     template: { stage: 'inspection', name: round.name },
+    stageNo: round.stageNo,
     data: { ...round.data, facts_path: scout.report },
     purpose: scout.purpose,
     ...extra
@@ -101,7 +104,8 @@ async function launch (
     state: 'working',
     returns: 0
   }))
-  const round: Round = { ...base, facts: paths.facts, scouts }
+  const { facts, stageNo } = paths
+  const round: Round = { ...base, stageNo, facts, scouts }
   const models = scouts.map((item) => item.model).join(', ')
   await ctx.ledger.event(`${round.label}: скауты ${models}` +
     (action.new_topic === true ? ', сессии сжимаются перед запросом' : ''))

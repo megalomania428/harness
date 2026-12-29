@@ -109,12 +109,16 @@ async function acceptWork (run: Run): Promise<void> {
   await reply(run, ARCHITECT, { result: 'accept' })
 }
 // A run whose first executor run the architect accepted: round 01 is out.
-async function start (expertNames: string[] = ['lead']): Promise<Run> {
+async function start (
+  expertNames: string[] = ['lead'], runRel = 'owner/repo/20990101-01-test',
+  prepare: (runDir: string, wtDir: string) => Promise<void> = async () => {}
+): Promise<Run> {
   const setup = validSetup()
   const expert = expertNames.map((name) => ({
     id: `fake/${name}`, thinking: MODELS[name].split(':')[1]
   }))
   const built = await buildRun({
+    runRel,
     stage: { id: 'execution', data: {} },
     setup: { ...setup, models: { ...setup.models, expert } },
     worktree: true,
@@ -127,6 +131,7 @@ async function start (expertNames: string[] = ['lead']): Promise<Run> {
     git(wtDir, 'checkout', '-q', '-b', built.state.worktree.branch)
     built.state.worktree.head = git(wtDir, 'rev-parse', 'HEAD')
   }
+  await prepare(built.runDir, wtDir)
   const controller = built.controller({ execution: executionStage })
   controller.start()
   const run = { built, controller, wtDir }
@@ -1091,3 +1096,43 @@ void test('the limit question names a stopped recheck, a repeat too', async () =
   await repeated(run, 'перепроверка', { action: 'none', reason: 'дальше' })
   run.controller.close()
 })
+void test('the final review keeps whole the paths of a run directory with ", "',
+  async () => {
+    const run = await start(['lead'], 'owner/repo/20990101-01-a, b', async (dir, wt) => {
+      // A new file already holding its attachment leaves the base of the run clean.
+      await write(join(dir, 'spec-v01-files', 'new.txt'), 'new\n')
+      await write(join(wt, 'new.txt'), 'new\n')
+      await write(join(dir, 'spec-v01-edits', 'edit.txt'), 'edit\n')
+      await write(join(dir, 'spec-v01-replace.diff'), '')
+    })
+    const dir = run.built.runDir
+    const set = (stem: string): string[] => ['.md', '-files/', '-edits/', '-replace.diff']
+      .map((part) => `\`${dir}/${stem}${part}\``)
+    const spec = set('spec-v01')
+    for (const name of ['worker', 'lead']) {
+      const texts = run.built.subagents.calls.map((call) => call.text)
+        .filter((text) => text.includes(`review-4-01-${name}.md`))
+      assert.equal(texts.length, 1, name)
+      for (const path of spec) assert.ok(texts[0].includes(path), `${name} has ${path}`)
+    }
+    await approve(run)
+    await member(run, 'expert', 'lead', `REVISE\n${remark('CRIT', 'дыра')}`)
+    await write(join(dir, 'fix-spec-01-files', 'fixed.txt'), 'fixed\n')
+    await write(join(dir, 'fix-spec-01-edits', 'edit.txt'), 'edit\n')
+    await write(join(dir, 'fix-spec-01-replace.diff'), '')
+    await write(join(run.wtDir, 'fixed.txt'), 'fixed\n')
+    await fix(run, [accept(CRIT_ID)], '02')
+    await recheck(run, 'NOT ADDRESSED – не исправлено')
+    await fix(run, [accept(CRIT_ID)], '03')
+    assert.equal(final(run).round, 3)
+    const fixSet = set('fix-spec-01')
+    for (const item of final(run).reviewers) {
+      const texts = run.built.subagents.calls.map((call) => call.text)
+        .filter((text) => text.includes(item.review))
+      assert.equal(texts.length, 1, item.name)
+      for (const path of [...spec, ...fixSet]) {
+        assert.ok(texts[0].includes(path), `${item.name} has ${path}`)
+      }
+    }
+    run.controller.close()
+  })

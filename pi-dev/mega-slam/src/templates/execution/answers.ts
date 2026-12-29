@@ -30,6 +30,7 @@ export const answers: Readonly<Record<string, JsonSchema>> = {
       actions.none
     )
   }),
+  'reviewer-check-consult': file,
   'reviewer-final': verdict,
   'reviewer-final-repeat': verdict,
   'reviewer-final-recheck': file,

@@ -1,4 +1,5 @@
 import type { AgentAnswer, AgentFailure, StageContext } from '../../core/stage.ts'
+import { consultHandler } from './consult.ts'
 import { inspectHandler, precedentsHandler } from './scouts.ts'
 // The answer of the architect of stage 1, one branch of inspection/answers.ts.
 export interface ArchitectAction {
@@ -17,12 +18,15 @@ export interface ArchitectAction {
 export type ResearchAction = 'inspect' | 'precedents' | 'consult'
 // The files of one architect turn, numbered by the turn.
 export interface TurnPaths {
+  stageNo: string
   turn: number
   spec: string
   inquiry: string
   questions: string
   consult: string
   facts: string
+  // What a consultation is about besides the question and the contract files.
+  subject?: readonly string[]
 }
 // The reports of a research that the next answer of the architect sums up in path.
 export interface FactsSummary {
@@ -50,9 +54,10 @@ export interface ResearchHandler {
     ctx: StageContext, data: unknown, failure: AgentFailure
   ) => Promise<ResearchStep | undefined>
 }
-// The actions stage 1 hands over: the scouts take inspect and precedents, consult has
-// no handler yet. Without a handler the stage asks the human.
+// The actions the stages hand over: the scouts take inspect and precedents, the
+// reviewers consult. Without a handler the stage asks the human.
 export const RESEARCH: Partial<Record<ResearchAction, ResearchHandler>> = {
   inspect: inspectHandler,
-  precedents: precedentsHandler
+  precedents: precedentsHandler,
+  consult: consultHandler
 }

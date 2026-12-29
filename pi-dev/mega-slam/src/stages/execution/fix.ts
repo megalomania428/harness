@@ -1,5 +1,5 @@
 // cspell:ignore доработчик доработчика доработчику доработки спека спеки спекой спеку
-// cspell:ignore спеке
+// cspell:ignore спеке ревьюеры
 import { mkdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { pad2 } from '../../core/fs.ts'
@@ -12,7 +12,7 @@ import type {
 import { isDirectory, pathExists } from '../../paths.ts'
 import { manifest } from '../../spec-files.ts'
 import {
-  fixSpecProblems, inquiryProblems, readQuestions, summaryProblems
+  consultProblems, fixSpecProblems, inquiryProblems, readQuestions, summaryProblems
 } from '../architect-checks.ts'
 import {
   RESEARCH, type ArchitectAction, type FactsSummary, type ResearchAction,
@@ -23,8 +23,8 @@ import { ROUND_LIMIT } from '../spec-review/cycle.ts'
 import { allowed } from '../spec-review/limits.ts'
 import {
   executorModels, failedSnapshot, finishExecutor, isFixer, launch, replacedPreface,
-  requestExecutor, returnPreface, stemSet, type ExecutionData, type ExecutorRun,
-  type FixSpec
+  requestExecutor, returnPreface, stemPaths, stemSet, type ExecutionData,
+  type ExecutorRun, type FixSpec
 } from './executor.ts'
 import { startFinal } from './final.ts'
 export const ARCHITECT = 'execution:architect'
@@ -131,6 +131,7 @@ function turnPaths (ctx: StageContext, data: ExecutionData, turn: number): TurnP
   const file = (name: string): string =>
     join(ctx.state.runDir, `${name}-${STAGE_NO}-${pad2(turn)}.md`)
   return {
+    stageNo: STAGE_NO,
     turn,
     spec: data.spec.path,
     inquiry: file('inquiry'),
@@ -178,6 +179,23 @@ function workerKey (run: ExecutorRun): string {
 async function specOfFixes (run: ExecutorRun): Promise<string> {
   if (run.fix === undefined) return ''
   return await stemSet(run.fix.path.replace(/\.md$/, ''))
+}
+// The spec set the latest run worked by.
+async function runSpecSet (data: ExecutionData): Promise<string> {
+  return data.run.fix === undefined
+    ? await stemSet(data.spec.path.replace(/\.md$/, ''))
+    : await specOfFixes(data.run)
+}
+// What a consultation on the check is about: the approved spec set and the latest run
+// with its spec of fixes.
+async function checkSubject (data: ExecutionData): Promise<string[]> {
+  const { diff, reportPath, logsDir } = data.run
+  const approved = await stemPaths(data.spec.path.replace(/\.md$/, ''))
+  const fixes = data.run.fix === undefined
+    ? []
+    : await stemPaths(data.run.fix.path.replace(/\.md$/, ''))
+  return [...approved, ...fixes, ...(diff === undefined ? [] : [diff]), reportPath,
+    logsDir]
 }
 async function requestFixer (
   ctx: StageContext, data: ExecutionData, preface?: string, fresh = false
@@ -310,9 +328,6 @@ async function requestCheck (
     ? undefined
     : `События регламента:\n- ${state.events.join('\n- ')}\n\nЗадание ниже повторено ` +
       'полностью.'
-  const spec = run.fix === undefined
-    ? await stemSet(data.spec.path.replace(/\.md$/, ''))
-    : await specOfFixes(run)
   await ctx.request({
     role: 'architect',
     model: architectModel(ctx),
@@ -325,7 +340,7 @@ async function requestCheck (
       round_diff: run.round === undefined
         ? 'нет: прежних запусков, сдвинувших дерево, не было'
         : `\`${run.round}\``,
-      spec_set: spec,
+      spec_set: await runSpecSet(data),
       fix_spec_path: fixPath(ctx, state.fixes + 1),
       inquiry_path: paths.inquiry,
       questions_path: paths.questions,
@@ -474,8 +489,7 @@ async function researched (
   })
   return await checkNext(ctx, next)
 }
-// Scouts take inspect and precedents by the handlers of stage 1; consult has no handler
-// yet, and a missing handler asks the human, as on stage 1.
+// The handlers of stage 1 take the actions; a missing handler asks the human, as there.
 async function startAction (
   ctx: StageContext, data: ExecutionData, action: ArchitectAction
 ): Promise<StageStep> {
@@ -489,7 +503,9 @@ async function startAction (
       formTag(MISSING, data))
     return go(blocked, 'missing')
   }
-  const paths = turnPaths(ctx, data, checkOf(data).turn)
+  const paths = {
+    ...turnPaths(ctx, data, checkOf(data).turn), subject: await checkSubject(data)
+  }
   return await researched(ctx, blocked, kind, await handler.start(ctx, action, paths))
 }
 // Why a result may not end the turns yet: events came during the turn or questions of
@@ -522,6 +538,9 @@ export async function checkAnswer (
   }
   if (value.action === 'inspect' || value.action === 'precedents') {
     problems.push(...await inquiryProblems(value.inquiry_path ?? '', paths.inquiry))
+  }
+  if (value.action === 'consult') {
+    problems.push(...await consultProblems(value.question_path ?? '', paths.consult))
   }
   const asked = value.action === 'ask' || value.questions_path !== undefined
   const questions = asked
@@ -690,7 +709,17 @@ export async function checkFormAnswer (
     return await checkNext(ctx, next)
   }
   if (kind === MISSING && blocked !== undefined) {
-    if (value === 'retry') return await startAction(ctx, data, blocked)
+    if (value === 'retry') {
+      // A run saved by an earlier version may hold a question file never checked.
+      if (blocked.action === 'consult') {
+        const problems = await consultProblems(
+          blocked.question_path ?? '', turnPaths(ctx, data, state.turn).consult)
+        if (problems.length > 0) {
+          return await refused(ctx, withCheck(data, { blocked: undefined }), problems)
+        }
+      }
+      return await startAction(ctx, data, blocked)
+    }
     const event = `Действие ${blocked.action} не подключено в этой версии регламента: ` +
       'продолжить без него.'
     const next = withCheck(data, { blocked: undefined, events: [...state.events, event] })
@@ -732,9 +761,9 @@ export function amendContext (ctx: StageContext, raw: unknown): AmendContext {
     state: `этап 3, шаг ${data.step}, последний запуск – ${runText(data)}; спека ` +
       'исправлений по поправке идёт доработчику сложного варианта в конец очереди: ' +
       'очередь идёт доработчику по одной спеке перед следующим ходом архитектора ' +
-      'вместо проверки, а пока работают исполнитель, доработчик или скауты ' +
-      'архитектора, идёт остановка или ждёт проверка остановленного запуска, – после ' +
-      'них; новая версия спеки на этапе 3 неприменима',
+      'вместо проверки, а пока работают исполнитель, доработчик, скауты или ' +
+      'ревьюеры консультации архитектора, идёт остановка или ждёт проверка ' +
+      'остановленного запуска, – после них; новая версия спеки на этапе 3 неприменима',
     nextSpecPath: join(ctx.state.runDir, `spec-v${version}.md`),
     fixSpecPath: fixPath(ctx, checkOf(data).fixes + 1)
   }

@@ -1,11 +1,12 @@
 // cspell:ignore спеки спека
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { after, beforeEach, test } from 'node:test'
 import type { RunController } from '../src/core/run.ts'
 import type { StageRegistry } from '../src/core/stage.ts'
+import { loadState, saveState } from '../src/core/state.ts'
 import { inspectionStage, type InspectionResult } from '../src/stages/inspection/index.ts'
 import { RESEARCH, type ResearchHandler } from '../src/stages/inspection/research.ts'
 import { setupStage } from '../src/stages/setup/index.ts'
@@ -45,6 +46,19 @@ async function started (): Promise<Run> {
 }
 async function answer (run: Run, value: unknown): Promise<void> {
   run.built.subagents.complete(run.built.subagents.lastRun(), json(value))
+  await settle(run.controller)
+}
+// The check at the answer never lets such a path through, so only a saved run holds it.
+async function reopenWith (run: Run, path: string): Promise<void> {
+  const saved = await loadState(run.built.runDir)
+  const data = saved.stage?.data as { blocked: { question_path: string } }
+  data.blocked.question_path = path
+  await saveState(saved)
+  run.controller.close()
+  run.built.state = saved
+  run.controller = run.built.controller(STAGES, {}, saved)
+  run.controller.start()
+  await run.controller.reconcile()
   await settle(run.controller)
 }
 // The assignments of the architect, without the ones of the agents of a research.
@@ -464,3 +478,45 @@ void test('a spec of an amendment after a held spec waits for the answers', asyn
   await answer(run, { action: 'spec', spec_path: spec.path, sha256: spec.sha256 })
   assert.deepEqual(outcome(run)?.spec, spec)
 })
+// A run saved before the question file was checked waits on the form of step missing.
+for (const file of ['empty', 'missing', 'valid', 'other turn']) {
+  void test(`a retry of the consultation with the ${file} question file`, async () => {
+    const run = await started()
+    const question = join(run.built.runDir, 'consult-01.md')
+    const other = join(run.built.runDir, 'consult-02.md')
+    await writeFile(question, '# Вопрос\n')
+    await answer(run, { action: 'consult', question_path: question })
+    assert.equal(run.controller.snapshot.prompts.length, 1)
+    if (file === 'empty') await writeFile(question, ' \n')
+    if (file === 'missing') await rm(question)
+    if (file === 'other turn') {
+      await writeFile(other, '# Вопрос другого хода\n')
+      await reopenWith(run, other)
+    }
+    const log: string[] = []
+    RESEARCH.consult = instant(log)
+    try {
+      run.built.ui.script.push('Повторить')
+      await run.controller.showPrompts()
+      await settle(run.controller)
+    } finally {
+      delete RESEARCH.consult
+    }
+    assert.equal(turns(run).length, 2)
+    if (file === 'valid') {
+      assert.deepEqual(log, ['start'])
+      return
+    }
+    assert.deepEqual(log, [], 'no reviewer starts')
+    const problems: Record<string, string> = {
+      empty: `файл вопроса консультации ${question} пуст`,
+      missing: `нет файла вопроса консультации ${question}`,
+      'other turn': `question_path ${other}: ожидался ${question}`
+    }
+    assert.ok(lastTurn(run).includes('Ответ не прошёл проверку регламента'))
+    assert.ok(lastTurn(run).includes(problems[file]))
+    const data = run.controller.snapshot.stage?.data as Record<string, unknown>
+    assert.equal(data.step, 'architect')
+    assert.equal(data.blocked, undefined)
+  })
+}

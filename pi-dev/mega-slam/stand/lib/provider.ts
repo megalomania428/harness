@@ -1,6 +1,6 @@
 // cspell:ignore DS137138 inquiry mktemp NOSYSTEM relim subagents toolCall toolUse XXXXXX
 // cspell:ignore инспекции Перепроверка ревью Регламент регламента Спека спека спеки
-// cspell:ignore доработчик
+// cspell:ignore аунд доработчик
 // The provider of the stand: scripted replies for the agents of a regulation run. The
 // JSON file STAND_SCRIPT names holds the rules, read on every call; STAND_AUDIT is the
 // JSONL log of the calls, shared by every process of a scenario, so a rule counts its
@@ -17,7 +17,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 type Dynamic =
   | 'reviewer' | 'architect' | 'cycle-reviewer' | 'cycle-architect'
   | 'relim-reviewer' | 'relim-architect' | 'relim-amend' | 'executor' | 'fixer'
-  | 'final' | 'full-check'
+  | 'final' | 'full-check' | 'consult'
 export interface Rule {
   id: string
   // The role of the agent, from its system prompt.
@@ -97,7 +97,7 @@ export const QUESTIONS = {
   ]
 }
 function writeQuestions (user: string): string {
-  const file = pathIn(user, /Раунд вопросов пользователю(?::| –) `([^`]+)`/)
+  const file = pathIn(user, /[Рр]аунд вопросов пользователю(?::| –) `([^`]+)`/)
   writeFileSync(file, `# Вопросы\n\n${fence(QUESTIONS)}\n`)
   return file
 }
@@ -166,7 +166,7 @@ function kindAnswer (rule: Rule, user: string, model: string): unknown {
   }
   if (kind === 'ask') return { action: 'ask', questions_path: writeQuestions(user) }
   if (kind === 'consult') {
-    const file = pathIn(user, /Вопрос консультации: `([^`]+)`/)
+    const file = pathIn(user, /[Вв]опрос консультации(?::| –) `([^`]+)`/)
     writeFileSync(file, '# Консультация\n\nКакой путь надёжнее?\n')
     return { action: 'consult', question_path: file }
   }
@@ -245,7 +245,13 @@ function architectStep (text: string, kind: string, first: string, phase: string
     return { json: { decisions: [], next: { action: 'none' } } }
   }
   if (phase === 'start') {
-    return bash(`printf '# Spec v02\\n\\nA fixed spec of the stand.\\n' > "${next}"`)
+    // The attachments of the first version stay in the next one.
+    const files = next.replace(/spec-v\d\d\.md$/, 'spec-v01-files')
+    const carry = existsSync(files)
+      ? ` && cp -a "${files}" "${next.replace(/\.md$/, '-files')}"`
+      : ''
+    return bash("printf '# Spec v02\\n\\nA fixed spec of the stand.\\n' > " +
+      `"${next}"${carry}`)
   }
   return {
     json: {
@@ -323,6 +329,19 @@ function cycleArchitect (text: string, first: string, phase: string): Step {
       : { id, decision: 'reject', reason: 'повтор после сбоя здесь невозможен' })
   return { json: { decisions, next: specNext(next) } }
 }
+// The argument of a reviewer in its file of the consultation of any stage.
+function consultStep (text: string, argument: string): {
+  cmd: string
+  json: unknown
+  name: string
+} {
+  const consult = match(text, `(${PATH}/consult-\\d-\\d\\d-([\\w.-]+)\\.md)`)
+  return {
+    cmd: `printf '${argument} ${consult[2]}: решение верно\\n' > "${consult[1]}"`,
+    json: { path: consult[1] },
+    name: consult[2]
+  }
+}
 // Scenarios of the review limits. Kind "s1": the first reviewer gives a WARN, the
 // architect rejects it with a new version, the same reviewer marks DISPUTED in the full
 // round, the other one is consulted, the architect confirms the rejection. Kind "s2":
@@ -334,13 +353,7 @@ function relimReviewer (text: string, kind: string, first: string): {
 } {
   const ids = remarkIds(text)
   if (text.includes('Консультация по ревью спеки')) {
-    const consult = match(text, `(${PATH}/consult-2-\\d\\d-([\\w.-]+)\\.md)`)
-    return {
-      cmd: "printf 'Отклонение верно: повтор после сбоя здесь невозможен\\n' " +
-        `> "${consult[1]}"`,
-      json: { path: consult[1] },
-      name: consult[2]
-    }
+    return consultStep(text, 'Повтор после сбоя здесь невозможен, довод')
   }
   const review = match(text, `(${PATH}/review-2-\\d\\d-([\\w.-]+)\\.md)`)
   const name = review[2]
@@ -457,11 +470,11 @@ const TREE = String.raw`sh -c '` + [
 // return of the regulation writes both logs, the second one with the tree hash, and
 // the references. Otherwise one turn writes the report and one log.
 function executorStep (text: string, kind: string): { cmd: string, report: string } {
-  const spec = match(text, `(${PATH})/spec-v\\d\\d\\.md`)[1]
+  const spec = match(text, `(${PATH}/spec-v\\d\\d)\\.md`)[1]
   const report = match(text, `(${PATH}report-executor-\\d\\d\\.md)`)[1]
   const logs = match(text, `(${PATH}logs-executor-\\d\\d)`)[1]
   const wt = pathIn(text, /в worktree `([^`]+)`/)
-  const copy = `cp -a "${spec}/spec-v01-files/." "${wt}/"`
+  const copy = `cp -a "${spec}-files/." "${wt}/"`
   if (kind !== 'no-log-first') {
     return {
       cmd: `${copy} && mkdir -p "${logs}" && printf 'stand host\\nstand\\nrc=0\\n' > ` +
@@ -480,13 +493,14 @@ function executorStep (text: string, kind: string): { cmd: string, report: strin
     `> "${report}"`
   return { cmd, report }
 }
-// The fixer of fix-cycle, or the executor of the final review, writes fixed.txt, which
-// its spec of fixes asks for, its log and its report in one turn.
+// The fixer of fix-cycle, or the executor of the final review, adds a line to fixed.txt,
+// which its spec of fixes asks for, so each run moves the tree, and writes its log and
+// its report in one turn.
 function fixerStep (text: string): { cmd: string, report: string } {
   const report = match(text, `(${PATH}report-(?:fixer|executor)-\\d\\d\\.md)`)[1]
   const logs = match(text, `(${PATH}logs-(?:fixer|executor)-\\d\\d)`)[1]
   const wt = pathIn(text, /в worktree `([^`]+)`/)
-  const cmd = `printf 'fixed by the fixer\\n' > "${wt}/fixed.txt" && ` +
+  const cmd = `printf 'fixed by the fixer\\n' >> "${wt}/fixed.txt" && ` +
     `mkdir -p "${logs}" && ` +
     `printf 'stand host\\nstand\\nrc=0\\n' > "${logs}/01-fixer.log" && ` +
     `printf '# fixer report\\n' > "${report}"`
@@ -516,6 +530,7 @@ function dynamicStep (rule: Rule, user: string, phase: string): Step & { who?: s
     case 'cycle-reviewer': return split(cycleReviewer(user, kind, first))
     case 'relim-reviewer': return split(relimReviewer(user, kind, first))
     case 'final': return split(finalStep(user, kind))
+    case 'consult': return split(consultStep(user, 'Довод стенда'))
     case 'architect':
       return { ...architectStep(user, kind, first, phase), who: 'architect' }
     case 'cycle-architect':
@@ -654,6 +669,7 @@ export default function (pi: ExtensionAPI): void {
             hold: rule.hold,
             role,
             pid: process.pid,
+            users: messages.filter((message) => message.role === 'user').length,
             lastUser: lastUser.slice(0, 30_000)
           })
           while (!existsSync(`${audit}.release-${rule.hold}`)) {

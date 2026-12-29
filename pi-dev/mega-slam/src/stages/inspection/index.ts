@@ -5,7 +5,7 @@ import { modelArgument } from '../../core/models.ts'
 import type { AgentAnswer, Stage, StageContext, StageStep } from '../../core/stage.ts'
 import { pathStats } from '../../paths.ts'
 import {
-  inquiryProblems, readQuestions, specProblems, summaryProblems
+  consultProblems, inquiryProblems, readQuestions, specProblems, summaryProblems
 } from '../architect-checks.ts'
 import {
   RESEARCH, type ArchitectAction, type FactsSummary, type ResearchAction,
@@ -69,6 +69,7 @@ function pathsOf (ctx: StageContext, turn: number): TurnPaths {
   const run = ctx.state.runDir
   const number = pad2(turn)
   return {
+    stageNo: '1',
     turn,
     spec: join(run, 'spec-v01.md'),
     inquiry: join(run, `inquiry-${number}.md`),
@@ -245,6 +246,10 @@ async function architectAnswer (
     const problems = await inquiryProblems(action.inquiry_path ?? '', paths.inquiry)
     if (problems.length > 0) return await rejected(ctx, raw, problems)
   }
+  if (action.action === 'consult') {
+    const problems = await consultProblems(action.question_path ?? '', paths.consult)
+    if (problems.length > 0) return await rejected(ctx, raw, problems)
+  }
   const asked = action.action === 'ask' || action.questions_path !== undefined
   if (asked) {
     const check = await readQuestions(action.questions_path ?? '', paths.questions)
@@ -358,7 +363,17 @@ export const inspectionStage: Stage = {
       return { kind: 'continue', data: await requestArchitect(ctx, next, false) }
     }
     if (tag === 'missing' && data.step === 'missing' && data.blocked !== undefined) {
-      if (value === 'retry') return await startResearch(ctx, data, data.blocked)
+      if (value === 'retry') {
+        // A run saved by an earlier version may hold a question file never checked.
+        if (data.blocked.action === 'consult') {
+          const problems = await consultProblems(
+            data.blocked.question_path ?? '', pathsOf(ctx, data.turn).consult)
+          if (problems.length > 0) {
+            return await rejected(ctx, { ...data, blocked: undefined }, problems)
+          }
+        }
+        return await startResearch(ctx, data, data.blocked)
+      }
       const { blocked, ...rest } = data
       const event = `Действие ${blocked.action} не подключено в этой версии ` +
         'регламента: продолжить без него.'
