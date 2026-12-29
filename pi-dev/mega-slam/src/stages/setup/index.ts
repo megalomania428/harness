@@ -128,9 +128,11 @@ async function makeWorktree (
       taskSyllable: config.task_syllable,
       allowDirty
     })
-    const info = { wtDir: worktree.wtDir, branch: worktree.branch, head: worktree.head }
+    const { wtDir, branch, head } = worktree
+    const left = worktree.dirty.length
+    const info = { wtDir, branch, head, ...(allowDirty ? { dirty: left } : {}) }
     ctx.update({ worktree: info })
-    const dirty = allowDirty ? `, DIRTY=${String(worktree.dirty.length)}` : ''
+    const dirty = allowDirty ? `, DIRTY=${String(left)}` : ''
     await ctx.ledger.event(
       `worktree ${info.wtDir}, ветка ${info.branch}, HEAD ${info.head}${dirty}`)
     return { kind: 'exit', result: { setup: config, worktree: info } }

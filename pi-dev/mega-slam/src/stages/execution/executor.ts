@@ -14,6 +14,7 @@ import { writeReviewBundle } from '../../review-bundle.ts'
 import { snapshotTree } from '../../snapshot.ts'
 import { baseHashes, manifest, writeReplaceDiff } from '../../spec-files.ts'
 import type { FinalData } from './final.ts'
+import type { FinishState } from './finish.ts'
 import type { CheckState } from './fix.ts'
 // The exit of spec-review and the input of execution: the approved version of the spec.
 export interface ApprovedSpec {
@@ -49,7 +50,8 @@ export interface ExecutorRun {
   // Refused reports of the launch in a row and the problems of the latest one.
   returns?: number
   problems?: string[]
-  // The log of the full check on the snapshot after the latest accepted answer.
+  // The log of the full check on the snapshot after the latest accepted answer, or of
+  // the check finish.ts ordered on the same snapshot.
   fullCheck?: string
   // A run by a spec of fixes: the spec and the manifest of its attachments at the
   // launch, '' without them.
@@ -67,9 +69,12 @@ export interface ExecutionData {
   // 'executor' is a turn of the executor or the fixer, 'report' an answer before its
   // check, 'rejected' waits for the human by a form. 'architect' is a turn of the check
   // by the architect; the steps after it are those of fix.ts. 'final' is the final
-  // review of final.ts, 'reviewed' the work it passed.
+  // review of final.ts. The rest are the steps of finish.ts on the work it passed:
+  // 'full-check' is a turn of the executor, 'check-refused' a form about it and
+  // 'committing' waits for the message of the commit.
   step: 'executor' | 'report' | 'architect' | 'rejected' | 'research' | 'missing' |
-  'stalled' | 'refused' | 'waiting' | 'limit' | 'stopping' | 'final' | 'reviewed'
+  'stalled' | 'refused' | 'waiting' | 'limit' | 'stopping' | 'final' | 'full-check' |
+  'check-refused' | 'committing'
   spec: ApprovedSpec & { version: string }
   t0: string
   // The snapshot the architect last checked, T0 before the first check: the start of
@@ -87,6 +92,7 @@ export interface ExecutionData {
   final?: FinalData
   // The tree the final review passed, for the commit.
   approved?: { snapshot: string, diff: string }
+  finish?: FinishState
 }
 export const EXECUTOR_PURPOSE = 'execution:executor'
 const SPEC_RE = /^spec-v([0-9]{2})\.md$/
@@ -233,7 +239,7 @@ async function attachmentMismatches (
 }
 // The bundles after an answer: from T0 and, when the architect has checked the tree
 // since, the round from the snapshot of its latest check.
-async function writeBundles (
+export async function writeBundles (
   wtDir: string, runDir: string, from: { t0: string, last: string }, n: string, to: string
 ): Promise<{ diff: string, round?: string }> {
   const diff = join(runDir, `diff-${n}.patch`)
@@ -467,6 +473,15 @@ export async function failedSnapshot (
     snapshot)
   return snapshot
 }
+// The index of the model after the current one, undefined past the end of the list.
+export async function reserveModel (
+  ctx: StageContext, data: ExecutionData, failed: string
+): Promise<number | undefined> {
+  const next = data.model + 1
+  if (next < executorModels(ctx).length) return next
+  await ctx.ledger.event(`${failed}; резервных моделей нет`)
+  return undefined
+}
 // The core gave up on the executor after its retries: the next model of the setup takes
 // the spec in its own session, as the skill takes the reserve model on a limit error.
 export async function replaceExecutor (
@@ -475,12 +490,8 @@ export async function replaceExecutor (
   const failed = `исполнитель ${data.run.model} отказал: ${failure.reason}`
   const snapshot = await failedSnapshot(ctx, data, failed, failure.reason)
   if (snapshot === undefined) return undefined
-  const models = executorModels(ctx)
-  const next = data.model + 1
-  if (next >= models.length) {
-    await ctx.ledger.event(`${failed}; резервных моделей нет`)
-    return undefined
-  }
+  const next = await reserveModel(ctx, data, failed)
+  if (next === undefined) return undefined
   // The failed launch may have edited the spec as well; a replacement gets only the
   // approved text, as the first launch did. A run by a spec of fixes follows the
   // approved spec already carried out, which nothing compares any more.
@@ -497,6 +508,7 @@ export async function replaceExecutor (
     await ctx.ledger.event(`${failed}; ${spec} изменена после одобрения, замены нет`)
     return undefined
   }
+  const models = executorModels(ctx)
   const runs = data.executorRuns + 1
   const updated: ExecutionData = {
     ...data,

@@ -90,6 +90,8 @@ export interface StageContext {
   // The stage that makes the single commit of the project calls it; notes and
   // amendments are refused after it.
   readonly markCommitted: () => void
+  // At once, not as an effect: a text for the human that waits for no answer.
+  readonly notify: (text: string) => void
 }
 // What the form of a stage sees: it runs while the run goes on, so it only reads.
 export interface FormContext {

@@ -126,6 +126,8 @@ export interface CycleState {
   held?: From
   ahead?: string
   asked?: string
+  // The latest numbered limit question: its rounds and how many were asked at them.
+  limitAsk?: { steps: number, n: number }
   // The latest amendment ended with stop: the exit waits for the next one.
   stopped?: boolean
   // INFO remarks the version applied without a check, by the path of the version.

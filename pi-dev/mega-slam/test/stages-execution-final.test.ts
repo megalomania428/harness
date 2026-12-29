@@ -12,7 +12,7 @@ import type { FinalData } from '../src/stages/execution/final.ts'
 import { executionStage } from '../src/stages/execution/index.ts'
 import { RESEARCH, type ResearchHandler } from '../src/stages/inspection/research.ts'
 import type { RemarkDb } from '../src/stages/spec-review/remarks.ts'
-import { initRepo, write } from './helpers.ts'
+import { git, initRepo, write } from './helpers.ts'
 import { buildRun, json, validSetup, type BuiltRun } from './run-builder.ts'
 // Lets the queue of the controller and the forms outside it run to rest.
 async function settle (controller: RunController): Promise<void> {
@@ -123,6 +123,10 @@ async function start (expertNames: string[] = ['lead']): Promise<Run> {
   })
   const wtDir = built.state.worktree?.wtDir ?? ''
   await initRepo(wtDir)
+  if (built.state.worktree !== undefined) {
+    git(wtDir, 'checkout', '-q', '-b', built.state.worktree.branch)
+    built.state.worktree.head = git(wtDir, 'rev-parse', 'HEAD')
+  }
   const controller = built.controller({ execution: executionStage })
   controller.start()
   const run = { built, controller, wtDir }
@@ -292,13 +296,13 @@ void test('a fixed CRIT of the academy gets one recheck by its expert', async ()
     join(run.built.runDir, 'diff-02-from-01.patch')))
   assert.ok((await ledger(run)).includes(`эксперт lead – ${CRIT_ID}`))
   await recheck(run, 'ADDRESSED')
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   assert.deepEqual(data(run).approved, {
     snapshot: data(run).run.snapshot,
     diff: join(run.built.runDir, 'diff-02.patch')
   })
   assert.ok((await ledger(run)).includes(
-    `финальное ревью пройдено, ждёт коммита: снимок ${data(run).run.snapshot ?? ''}, ` +
+    `финальное ревью пройдено: снимок ${data(run).run.snapshot ?? ''}, ` +
     'diff-02.patch, полная проверка – нет'))
   assert.equal(run.controller.snapshot.phase, 'stage')
   run.controller.close()
@@ -323,7 +327,7 @@ void test('NOT ADDRESSED of the expert leads to a full round without the academy
     for (const name of ['worker', 'lead']) {
       await member(run, 'reviewer', name, `${APPROVED}${CRIT_ID} ADDRESSED – да\n`)
     }
-    assert.equal(data(run).step, 'reviewed')
+    assert.equal(data(run).step, 'full-check')
     assert.equal(final(run).round, 3)
     run.controller.close()
   })
@@ -335,13 +339,13 @@ void test('a fixed WARN of the academy goes to a reviewer', async () => {
   assert.equal(own.name, 'worker')
   assert.ok((await ledger(run)).includes(`worker вместо эксперта – ${CRIT_ID}`))
   await recheck(run, 'ADDRESSED')
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   run.controller.close()
 })
 void test('a rejected INFO of the academy holds nothing', async () => {
   const run = await academy('INFO')
   await architect(run, [reject(CRIT_ID)])
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   assert.equal(final(run).cycle.consults, 0)
   run.controller.close()
 })
@@ -363,7 +367,7 @@ void test('a rejected CRIT of the academy is consulted and answered by its exper
     assert.equal(members(run)[0].expert, true)
     await recheck(run, 'ADDRESSED')
     assert.equal(status(run, CRIT_ID), 'settled')
-    assert.equal(data(run).step, 'reviewed')
+    assert.equal(data(run).step, 'full-check')
     run.controller.close()
   })
 void test('an expert failed on the recheck of a fixed CRIT leads to a full round',
@@ -389,7 +393,7 @@ void test('a reviewer takes the rejected CRIT of a failed expert', async () => {
   assert.equal(final(run).step, 'architect')
   await architect(run, [reject(CRIT_ID)])
   assert.equal(status(run, CRIT_ID), 'settled')
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   assert.equal(final(run).cycle.consults, 1)
   run.controller.close()
 })
@@ -403,7 +407,7 @@ void test('a mark before the rejection is no answer to it', async () => {
   assert.equal(members(run)[0].expert, undefined)
   await recheck(run, 'ADDRESSED')
   assert.equal(status(run, CRIT_ID), 'settled')
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   run.controller.close()
 })
 void test('a refused recheck file goes back to the expert as the expert', async () => {
@@ -450,7 +454,7 @@ void test('a declined recheck or a pi-subagents error keeps the expert', async (
     }
     assert.ok(lastText(run).includes('Академия: перепроверка'), code)
     await recheck(run, 'ADDRESSED')
-    assert.equal(data(run).step, 'reviewed', code)
+    assert.equal(data(run).step, 'full-check', code)
     run.controller.close()
   }
 })
@@ -530,7 +534,7 @@ void test('stop during the fixes holds the commit until the next amendment',
     assert.equal(final(run).step, 'approved')
     assert.equal(data(run).approved, undefined)
     await amend(run, { action: 'none', reason: 'дальше' })
-    assert.equal(data(run).step, 'reviewed')
+    assert.equal(data(run).step, 'full-check')
     run.controller.close()
   })
 void test('the only expert: a failure pauses, BLOCKED offers no exclusion', async () => {
@@ -577,12 +581,19 @@ void test('an amendment during a round: executor, decisions, then a full round',
     assert.equal(data(run).check?.fixes, 2)
     run.controller.close()
   })
-// A run that passed the review without a remark.
+// A run that passed the review without a remark and the full check after it: the
+// moderator writes the message of the commit.
 async function reviewed (): Promise<Run> {
   const run = await start()
   await approve(run)
   await member(run, 'expert', 'lead', APPROVED)
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
+  const report = join(run.built.runDir, 'report-executor-02.md')
+  await write(report, '# Отчёт\n')
+  await write(join(run.built.runDir, 'logs-executor-02', '01-full-check.log'),
+    `host /wt check\ntree=${data(run).run.snapshot ?? ''}\nrc=0\n`)
+  await reply(run, EXECUTOR, { status: 'DONE', summary: 'done', report_path: report })
+  assert.equal(data(run).step, 'committing')
   return run
 }
 void test('an amendment after the review: executor, a full round, no academy again',
@@ -591,12 +602,12 @@ void test('an amendment after the review: executor, a full round, no academy aga
     await amend(run, await fixOrder(run))
     assert.equal(data(run).step, 'executor')
     assert.equal(data(run).approved, undefined)
-    await execute(run, '02')
+    await execute(run, '03')
     await acceptWork(run)
     assert.equal(final(run).step, 'review')
     assert.equal(final(run).round, 3)
     await approve(run)
-    assert.equal(data(run).step, 'reviewed')
+    assert.equal(data(run).step, 'full-check')
     assert.equal((await assignmentsOf(run, 'assignment-expert-4-')).length, 1)
     run.controller.close()
   })
@@ -607,7 +618,7 @@ void test('a new spec has no place in the final review', async () => {
   assert.equal(final(run).step, 'architect')
   assert.ok(lastText(run).includes('Новая версия спеки в финальном ревью неприменима'))
   await architect(run, [])
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'committing')
   run.controller.close()
 })
 void test('an amendment during the fixes waits for the accept of the work', async () => {
@@ -639,7 +650,7 @@ void test('stop during a round keeps the review from its end', async () => {
   await amend(run, { action: 'none', reason: 'дальше' })
   assert.equal(final(run).academy, 'working')
   await member(run, 'expert', 'lead', APPROVED)
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   run.controller.close()
 })
 void test('the limit asks before the academy; a spec of fixes counts anew', async () => {
@@ -723,18 +734,130 @@ void test('a refusal at the limit hands the queue to the executor', async () => 
   await member(run, 'reviewer', 'worker', APPROVED)
   final(run).cycle.steps = final(run).cycle.limit
   await member(run, 'reviewer', 'lead', APPROVED)
-  await amend(run, await fixOrder(run))
-  assert.equal(final(run).step, 'limit')
-  assert.equal(data(run).executorRuns, 1)
   run.built.ui.script.push('2. Не продолжать: цикл ждёт')
   await run.controller.showPrompts()
   await settle(run.controller)
+  assert.equal(final(run).step, 'limit')
+  assert.equal(data(run).executorRuns, 1)
+  await amend(run, await fixOrder(run))
   assert.equal(data(run).step, 'executor')
   assert.equal(final(run).order?.amend, true)
   await execute(run, '02')
   await acceptWork(run)
   assert.equal(final(run).step, 'limit')
+  assert.equal(final(run).cycle.asked, 'limit-4-33-02')
+  run.controller.close()
+})
+void test('a spec of fixes does not wait for the question of the limit', async () => {
+  const run = await start()
+  await member(run, 'reviewer', 'worker', APPROVED)
+  final(run).cycle.steps = final(run).cycle.limit
+  await member(run, 'reviewer', 'lead', APPROVED)
+  await amend(run, await fixOrder(run))
+  assert.equal(data(run).step, 'executor')
+  assert.equal(final(run).cycle.asked, undefined)
+  run.built.ui.script.push('1. Продолжить – ещё 33 раунда')
+  await run.controller.showPrompts()
+  await settle(run.controller)
+  assert.ok((await ledger(run)).includes('ответ на снятый вопрос лимита limit-4-33'))
+  assert.equal(final(run).step, 'fixing')
+  assert.equal(final(run).cycle.limit, 33)
+  await execute(run, '02')
+  await acceptWork(run)
+  assert.equal(final(run).step, 'limit')
+  assert.equal(final(run).cycle.asked, 'limit-4-33-02')
+  run.controller.close()
+})
+// The form the architect stands at: its refused answers, an action without a handler or
+// one all the scouts of which failed.
+async function toForm (run: Run, form: string): Promise<void> {
+  if (form === 'rejected') {
+    for (let turn = 0; turn < 4; turn++) await architect(run, [])
+    return
+  }
+  const inquiry = join(run.built.runDir, 'inquiry-4-01.md')
+  await write(inquiry, '# Вопросы к инспекции\n')
+  const real = RESEARCH.inspect
+  const stalled: ResearchHandler = {
+    start: async () => ({ kind: 'stalled', reason: 'отказ' }),
+    onAnswer: async () => ({ kind: 'stalled', reason: 'отказ' })
+  }
+  if (form === 'missing') delete RESEARCH.inspect
+  else RESEARCH.inspect = stalled
+  try {
+    await architect(run, [accept(CRIT_ID)],
+      { action: 'inspect', mode: 'all', inquiry_path: inquiry })
+  } finally {
+    RESEARCH.inspect = real
+  }
+}
+for (const form of ['rejected', 'missing', 'stalled']) {
+  const name = `a spec of fixes does not wait for the ${form} form of the architect`
+  void test(name, async () => {
+    const run = await academy('CRIT')
+    await toForm(run, form)
+    assert.equal(final(run).step, form)
+    await amend(run, await fixOrder(run))
+    assert.equal(data(run).step, 'executor')
+    assert.equal(data(run).run.executor, true)
+    await run.controller.showPrompts()
+    await settle(run.controller)
+    assert.deepEqual(run.controller.snapshot.prompts, [])
+    assert.equal(final(run).step, 'fixing')
+    await execute(run, '02')
+    await acceptWork(run)
+    assert.equal(final(run).step, 'architect')
+    assert.equal(final(run).architect.rejected, 0)
+    await fix(run, [accept(CRIT_ID)], '03')
+    assert.equal(final(run).step, 'review')
+    assert.equal(final(run).round, 3)
+    run.controller.close()
+  })
+}
+// The limit question, then a spec of fixes that takes it down and a second question at
+// the same count of rounds; the form of the first one may still be answered.
+async function askedTwice (): Promise<Run> {
+  const run = await start()
+  await member(run, 'reviewer', 'worker', APPROVED)
+  final(run).cycle.steps = final(run).cycle.limit
+  await member(run, 'reviewer', 'lead', APPROVED)
   assert.equal(final(run).cycle.asked, 'limit-4-33')
+  await amend(run, await fixOrder(run))
+  await execute(run, '02')
+  await acceptWork(run)
+  assert.equal(final(run).cycle.asked, 'limit-4-33-02')
+  return run
+}
+void test('an answer to a limit question taken down leaves the next one open',
+  async () => {
+    const run = await askedTwice()
+    run.built.ui.script.push('1. Продолжить – ещё 33 раунда')
+    await run.controller.showPrompts()
+    await settle(run.controller)
+    assert.ok((await ledger(run)).includes('ответ на снятый вопрос лимита limit-4-33 '))
+    assert.equal(final(run).step, 'limit')
+    assert.equal(final(run).cycle.limit, 33)
+    assert.equal(final(run).cycle.asked, 'limit-4-33-02')
+    run.built.ui.script.push('1. Продолжить – ещё 33 раунда')
+    await run.controller.showPrompts()
+    await settle(run.controller)
+    assert.equal(final(run).cycle.limit, 66)
+    run.controller.close()
+  })
+void test('each repeat of the limit question has a tag of its own', async () => {
+  const run = await askedTwice()
+  // The old form stays put off, the new one is refused.
+  run.built.ui.script.push(undefined, '2. Не продолжать: цикл ждёт')
+  await run.controller.showPrompts()
+  await settle(run.controller)
+  assert.equal(final(run).cycle.asked, undefined)
+  await amend(run, { action: 'none', reason: 'дальше' })
+  assert.equal(final(run).cycle.asked, 'limit-4-33-03')
+  run.built.ui.script.push('1. Продолжить – ещё 33 раунда')
+  await run.controller.showPrompts()
+  await settle(run.controller)
+  assert.equal(final(run).step, 'limit')
+  assert.equal(final(run).cycle.limit, 33)
   run.controller.close()
 })
 function passes (text: string): number {
@@ -745,21 +868,21 @@ void test('none after the review changes nothing', async () => {
   const approved = data(run).approved
   const launched = run.built.subagents.calls.length
   await amend(run, { action: 'none', reason: 'дальше' })
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'committing')
   assert.deepEqual(data(run).approved, approved)
   assert.equal(passes(await ledger(run)), 1)
   // The only new request is the turn of the amendment itself.
   assert.equal(run.built.subagents.calls.length, launched + 1)
   run.controller.close()
 })
-void test('stop after the review holds it until none passes it again', async () => {
+void test('stop after the review holds the commit until none lets it go on', async () => {
   const run = await reviewed()
   await amend(run, { action: 'stop', reason: 'стоп' })
   assert.equal(data(run).step, 'final')
   assert.equal(final(run).step, 'approved')
   await amend(run, { action: 'none', reason: 'дальше' })
-  assert.equal(data(run).step, 'reviewed')
-  assert.equal(passes(await ledger(run)), 2)
+  assert.equal(data(run).step, 'committing')
+  assert.equal(passes(await ledger(run)), 1)
   run.controller.close()
 })
 const SECOND = 'review-4-02-lead.md:2'
@@ -793,7 +916,7 @@ void test('a full round leaves a rejected CRIT of the academy to its expert',
       assert.equal(members(run)[0].expert, true)
       await recheck(run, mark)
       assert.equal(status(run, CRIT_ID), 'settled')
-      assert.equal(data(run).step, 'reviewed')
+      assert.equal(data(run).step, 'full-check')
       run.controller.close()
     }
   })
@@ -808,7 +931,7 @@ void test('a full round after a failed expert leaves the rejected CRIT to a revi
     await markBoth(run)
     assert.equal(members(run)[0].expert, undefined)
     await recheck(run, 'ADDRESSED')
-    assert.equal(data(run).step, 'reviewed')
+    assert.equal(data(run).step, 'full-check')
     run.controller.close()
   })
 void test('the full round of an amendment leaves a rejected CRIT to its expert',
@@ -828,7 +951,7 @@ void test('the full round of an amendment leaves a rejected CRIT to its expert',
     assert.equal(status(run, CRIT_ID), 'rejected')
     assert.equal(members(run)[0].expert, true)
     await recheck(run, 'ADDRESSED')
-    assert.equal(data(run).step, 'reviewed')
+    assert.equal(data(run).step, 'full-check')
     run.controller.close()
   })
 void test('a spec of an amendment leaves an unchecked lowered CRIT accepted',
@@ -860,7 +983,7 @@ void test('the reviewer of a failed expert gets the change the expert got', asyn
   assert.ok(text.includes(join(run.built.runDir, 'diff-02-from-01.patch')))
   assert.ok(text.includes(join(run.built.runDir, 'report-executor-02.md')))
   await recheck(run, 'ADDRESSED')
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   run.controller.close()
 })
 void test('a replaced expert still gets the change after a full round', async () => {
@@ -879,7 +1002,7 @@ void test('a replaced expert still gets the change after a full round', async ()
   assert.ok(text.includes(join(run.built.runDir, 'diff-02-from-01.patch')))
   assert.ok(text.includes(join(run.built.runDir, 'report-executor-02.md')))
   await recheck(run, 'ADDRESSED')
-  assert.equal(data(run).step, 'reviewed')
+  assert.equal(data(run).step, 'full-check')
   run.controller.close()
 })
 void test('the expert still gets the change after a full round with no failure',
@@ -900,7 +1023,7 @@ void test('the expert still gets the change after a full round with no failure',
     assert.ok(text.includes(join(run.built.runDir, 'diff-02-from-01.patch')))
     assert.ok(text.includes(join(run.built.runDir, 'report-executor-02.md')))
     await recheck(run, 'ADDRESSED')
-    assert.equal(data(run).step, 'reviewed')
+    assert.equal(data(run).step, 'full-check')
     run.controller.close()
   })
 // The text of the latest question to the human and how many there were.

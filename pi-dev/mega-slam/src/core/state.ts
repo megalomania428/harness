@@ -23,6 +23,8 @@ export interface WorktreeInfo {
   wtDir: string
   branch: string
   head: string
+  // Changes of the main work tree the human left out of the run, for its outcome.
+  dirty?: number
 }
 // The pi-web session that opened the regulation session; the questions and the outcome
 // of the run go to it. reported: the request id of the outcome question; settled: its

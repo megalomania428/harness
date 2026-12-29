@@ -35,7 +35,8 @@ import {
 } from '../spec-review/index.ts'
 import { exitHold, overLimit } from '../spec-review/limits.ts'
 import type { RemarkDb } from '../spec-review/remarks.ts'
-import { stemSet, type ExecutionData } from './executor.ts'
+import { stemSet, writeBundles, type ExecutionData } from './executor.ts'
+import { finish, finishState } from './finish.ts'
 import {
   amended, amendSettled as checkSettled, fixPath, released as checkReleased, runText,
   startExecutorFix, told as checkTold, withCheck
@@ -81,6 +82,17 @@ export interface FinalData extends ReviewData {
   versions: FinalVersion[]
   order?: FinalOrder
   queued: string[]
+}
+// The steps after the review passed: final.step stays 'approved' under them.
+export function inFinish (data: ExecutionData): boolean {
+  return data.step === 'full-check' || data.step === 'check-refused' ||
+    data.step === 'committing'
+}
+// The forms of the architect by the step each belongs to.
+const ARCHITECT_FORMS: Record<string, FinalData['step']> = {
+  'architect:rejected': 'rejected',
+  'architect:missing': 'missing',
+  'architect:stalled': 'stalled'
 }
 // The execution data the configuration reads; take changes it before the step leaves.
 interface Box { data: ExecutionData }
@@ -251,10 +263,21 @@ async function takeQueued (
   const order: FinalOrder = {
     path: first, feedback: 'спека исправлений по поправке', from, amend: true
   }
-  const architect = { ...data.architect, held: undefined }
+  // The form or the limit question the cycle stood at is over; the architect decides on
+  // the open remarks anew after the accept.
+  const architect = {
+    ...data.architect,
+    held: undefined,
+    rejected: 0,
+    problems: undefined,
+    blocked: undefined,
+    stalled: undefined,
+    stalledFacts: undefined
+  }
+  const cycle = { ...data.cycle, asked: undefined }
   return {
     kind: 'continue',
-    data: { ...data, queued: rest, step: 'fixing', architect, order }
+    data: { ...data, queued: rest, step: 'fixing', architect, cycle, order }
   }
 }
 // The pass of the academy is over: the quorum counts the reviewers again.
@@ -317,6 +340,7 @@ function finalConfig (box: Box): ReviewConfig<FinalData> {
     cycle: CYCLE,
     consult: CONSULT,
     final: 'fix',
+    numberedLimits: true,
     round: finalRound,
     turn: (ctx: StageContext, data: FinalData, paths: ReviewPaths) => ({
       template: { stage: 'execution', name: 'architect-final' },
@@ -354,18 +378,28 @@ function finalConfig (box: Box): ReviewConfig<FinalData> {
   }
   return config
 }
-// The work waits for the commit of task 150, which replaces this function.
+// The review comes here again after a full check, an event or a stop on a tree it has
+// passed already: the approval stands, and the way to the commit goes on.
 async function finished (
   ctx: StageContext, data: ExecutionData, final: FinalData
 ): Promise<StageStep> {
   const approved = { snapshot: final.spec.sha256, diff: final.spec.path }
-  await ctx.ledger.event('финальное ревью пройдено, ждёт коммита: снимок ' +
-    `${approved.snapshot}, ${basename(approved.diff)}, полная проверка – ` +
-    (data.run.fullCheck ?? 'нет'))
-  const passed: ExecutionData = {
-    ...data, step: 'reviewed', approved, final: { ...final, step: 'approved' }
+  const known = data.approved?.snapshot === approved.snapshot
+  if (!known) {
+    await ctx.ledger.event(`финальное ревью пройдено: снимок ${approved.snapshot}, ` +
+      `${basename(approved.diff)}, полная проверка – ${data.run.fullCheck ?? 'нет'}`)
   }
-  return { kind: 'continue', data: passed }
+  // A spec of fixes drops the approval; the failed checks of the same tree still count.
+  const { asks, failures = 0, failedOn } = data.finish ?? {}
+  const counted = failedOn === approved.snapshot ? { failures, failedOn } : {}
+  const passed: ExecutionData = {
+    ...data,
+    step: 'final',
+    approved,
+    final: { ...final, step: 'approved' },
+    finish: known ? data.finish : { ...finishState(asks), ...counted }
+  }
+  return await finish(ctx, passed)
 }
 // Puts the step of the shared code back into the execution data: a new order starts
 // the executor, an exit of the review ends it.
@@ -376,9 +410,10 @@ async function wrap (
     return await finished(ctx, box.data, step.result as FinalData)
   }
   const final = step.data as FinalData
-  // A spec of fixes waits for the check under way, never for the human.
-  const stands = final.step === 'waiting' ||
-    (final.step === 'limit' && final.cycle.asked === undefined)
+  // A spec of fixes waits for the check under way, never for the human: a form of the
+  // architect or an open limit question gives way to it, as on stage 3.
+  const stands = ['waiting', 'limit', 'rejected', 'missing', 'stalled']
+    .includes(final.step)
   if (stands && final.queued.length > 0) {
     const from = final.step === 'limit' ? final.cycle.held ?? 'collected' : 'collected'
     const taken = await advance(ctx, final, from, finalConfig(box))
@@ -394,10 +429,10 @@ async function wrap (
     const fix = { path: order.path, feedback: order.feedback }
     return await startExecutorFix(ctx, data, fix)
   }
-  const passed = box.data.step === 'reviewed' && final.step === 'approved' &&
+  const passed = inFinish(box.data) && final.step === 'approved' &&
     before.step === 'approved'
   const data: ExecutionData = {
-    ...box.data, step: passed ? 'reviewed' : 'final', final
+    ...box.data, step: passed ? box.data.step : 'final', final
   }
   return { kind: 'continue', data }
 }
@@ -507,6 +542,39 @@ async function reviewing (
   const final = finalOf(data)
   return await wrap(ctx, box, final, await handle(final, finalConfig(box)))
 }
+// The way to the commit gives the review a turn: the specs of fixes in the queue and
+// the events go first, and without them the review ends again at once.
+export async function reviewOn (
+  ctx: StageContext, data: ExecutionData, event?: string
+): Promise<StageStep> {
+  return await reviewing(ctx, { ...data, step: 'final' }, async (final, config) => {
+    const events = [...final.architect.events, ...(event === undefined ? [] : [event])]
+    const architect = { ...final.architect, events }
+    return await advance(ctx, { ...final, architect }, 'collected', config)
+  })
+}
+// A tree that differs from the approved one is a new version for a full round, whoever
+// changed it; the academy does not pass again.
+export async function treeChanged (
+  ctx: StageContext, data: ExecutionData, snapshot: string
+): Promise<StageStep> {
+  const wtDir = ctx.state.worktree?.wtDir
+  if (wtDir === undefined) throw new Error('the run has no worktree')
+  const final = finalOf(data)
+  await ctx.ledger.event(`дерево ${wtDir} изменилось после одобрения: снимок ` +
+    `${snapshot} вместо ${final.spec.sha256}; одобрение снято, нужен полный раунд`)
+  const diffs = data.diffs + 1
+  const { diff } = await writeBundles(wtDir, ctx.state.runDir,
+    { t0: data.t0, last: data.t0 }, pad2(diffs), snapshot)
+  return await resume(ctx, {
+    ...data,
+    step: 'final',
+    diffs,
+    run: { ...data.run, snapshot, diff, round: undefined, fullCheck: undefined },
+    approved: undefined,
+    final: { ...final, cycle: { ...final.cycle, rewritten: true } }
+  })
+}
 export async function finalAnswer (
   ctx: StageContext, data: ExecutionData, answer: AgentAnswer
 ): Promise<StageStep> {
@@ -536,7 +604,11 @@ export async function finalHuman (
 export async function finalForm (
   ctx: FormContext, data: ExecutionData, tag: string
 ): Promise<unknown> {
-  return await form(ctx, finalOf(data), tag, finalConfig({ data }))
+  const final = finalOf(data)
+  // An amendment took the place of the turn the form is about: the form closes.
+  const step = ARCHITECT_FORMS[tag]
+  if (step !== undefined && step !== final.step) return 'stale'
+  return await form(ctx, final, tag, finalConfig({ data }))
 }
 export async function finalFormAnswer (
   ctx: StageContext, data: ExecutionData, tag: string, value: unknown
@@ -568,13 +640,19 @@ export async function finalAmended (
   const data = raw as ExecutionData
   const before = finalOf(data)
   const fixing = before.step === 'fixing'
+  // The full check before the commit is a check under way: it ends first.
+  const checking = data.step === 'full-check'
   // Any next amendment lifts the stop of the previous one.
   const final = { ...before, cycle: { ...before.cycle, stopped: undefined } }
   const lifted: ExecutionData = { ...data, final }
   const tell = async (to: ExecutionData, event: string): Promise<StageStep> => fixing
     ? await checkTold(ctx, to, event)
-    : await reviewing(ctx, to, async (current, config) =>
-      await told(ctx, current, event, config))
+    : await reviewing(ctx, to, async (current, config) => {
+      if (!checking) return await told(ctx, current, event, config)
+      const events = [...current.architect.events, event]
+      const architect = { ...current.architect, events }
+      return { kind: 'continue', data: { ...current, architect } }
+    })
   if (action.action === 'spec') {
     if (fixing) return await finalReleased(ctx, await amended(ctx, lifted, action))
     await ctx.ledger.event(`этап ${STAGE_NO}: новая версия спеки по поправке ` +
@@ -601,7 +679,7 @@ export async function finalAmended (
   }
   // A held end of the review goes on here, a standing cycle takes the queue in wrap.
   return await finalReleased(ctx, await reviewing(ctx, taken, async (current, config) =>
-    current.step === 'approved'
+    current.step === 'approved' && !checking
       ? await advance(ctx, current, 'collected', config)
       : { kind: 'continue', data: current }))
 }
@@ -610,8 +688,8 @@ export async function finalSettled (
   ctx: StageContext, raw: unknown, action: 'none' | 'stop'
 ): Promise<StageStep> {
   const data = raw as ExecutionData
-  // The review has passed: none must not pass it a second time.
-  if (data.step === 'reviewed' && action === 'none') return { kind: 'continue', data }
+  // The review has passed and its way to the commit goes on: none leaves it alone.
+  if (inFinish(data) && action === 'none') return { kind: 'continue', data }
   const final = finalOf(data)
   if (final.step === 'fixing') {
     const stopped = action === 'stop' ? true : undefined
@@ -624,23 +702,26 @@ export async function finalSettled (
     }
     return await finalReleased(ctx, await checkSettled(ctx, marked, action))
   }
-  const open: ExecutionData = data.step === 'reviewed'
-    ? { ...data, step: 'final' }
-    : data
+  // The core stops the executor of a full check; the next one starts after the hold.
+  const open: ExecutionData = inFinish(data) ? { ...data, step: 'final' } : data
   return await finalReleased(ctx, await reviewing(ctx, open, async (current, config) =>
     await amendSettled(ctx, current, action, config)))
 }
 export function finalAmendContext (ctx: StageContext, raw: unknown): AmendContext {
   const data = raw as ExecutionData
   const final = finalOf(data)
-  const step = data.step === 'reviewed' ? data.step : final.step
+  const step = inFinish(data) ? data.step : final.step
+  const when = data.step === 'full-check'
+    ? 'после конца полной проверки перед коммитом'
+    : data.step === 'committing' || data.step === 'check-refused'
+      ? 'сразу, коммита без неё не будет'
+      : 'после конца текущего шага'
   const state = final.step === 'fixing'
     ? `этап ${STAGE_NO}: выполняется спека исправлений финального ревью, шаг этапа 3 ` +
       `${data.step}, последний запуск – ${runText(data)}; спека исправлений по ` +
       'поправке (fix) пойдёт исполнителю после принятия текущей работы'
     : `этап ${STAGE_NO}, финальное ревью, шаг ${step}, изменения ${final.spec.path}; ` +
-      'спека исправлений (fix) идёт исполнителю после конца текущего шага, затем ' +
-      'полный раунд редакции'
+      `спека исправлений (fix) идёт исполнителю ${when}, затем полный раунд редакции`
   const version = pad2(Number(data.spec.version) + 1)
   return {
     architect: { model: architectModel(ctx) },

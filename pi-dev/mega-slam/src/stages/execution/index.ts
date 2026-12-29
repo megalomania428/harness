@@ -4,8 +4,13 @@ import {
 } from './executor.ts'
 import {
   finalAmendContext, finalAmended, finalAnswer, finalFailed, finalForm, finalFormAnswer,
-  finalHuman, finalSettled
+  finalHuman, finalSettled, inFinish
 } from './final.ts'
+import {
+  BRANCH_FORM, CHECK_FORM, CHECK_PURPOSE, COMMIT_PURPOSE, MESSAGE_QUESTION, branchAnswer,
+  checkDone, checkFailed, checkRefusedAnswer, checkRefusedForm, humanMessage,
+  moderatorFailed, moderatorMessage
+} from './finish.ts'
 import {
   ARCHITECT, FIXER_PURPOSE, agentStopped, amendContext, amendSettled, amended,
   checkAnswer, checkForm, checkFormAnswer, checkHuman, released, replaceFixer,
@@ -16,9 +21,10 @@ import {
 } from './report.ts'
 // Stage 3 of the skill: the approved spec goes to the executor from the snapshot T0,
 // the architect checks each run and sends specs of fixes to the fixer until it accepts.
-// Stage 4, the final review of final.ts, goes on in the same stage.
+// Stage 4, the final review of final.ts and the commit of finish.ts, goes on in the
+// same stage.
 function inReview (data: ExecutionData): boolean {
-  return data.step === 'final' || data.step === 'reviewed'
+  return data.step === 'final' || inFinish(data)
 }
 // The tags of the questions of the human in the final review.
 const FINAL_QUESTION = /^(ask|limit)-4-/
@@ -35,6 +41,12 @@ export const executionStage: Stage = {
   enter: startExecutor,
   onAnswer: async (ctx, raw, answer) => {
     const data = raw as ExecutionData
+    // By the purpose first: a late answer may come at any step after an amendment.
+    const { purpose } = answer
+    if (purpose.startsWith(CHECK_PURPOSE)) return await checkDone(ctx, data, answer)
+    if (purpose.startsWith(COMMIT_PURPOSE)) {
+      return await moderatorMessage(ctx, data, answer)
+    }
     if (inReview(data)) return await finalAnswer(ctx, data, answer)
     if (answer.purpose === ARCHITECT) return await checkAnswer(ctx, data, answer)
     if (answer.purpose === EXECUTOR_PURPOSE || answer.purpose === FIXER_PURPOSE) {
@@ -44,6 +56,9 @@ export const executionStage: Stage = {
   },
   onHuman: async (ctx, raw, tag, answers) => {
     const data = raw as ExecutionData
+    if (tag.startsWith(MESSAGE_QUESTION)) {
+      return await humanMessage(ctx, data, tag, answers)
+    }
     return FINAL_QUESTION.test(tag)
       ? await finalHuman(ctx, data, tag, answers)
       : await checkHuman(ctx, data, tag, answers)
@@ -52,16 +67,28 @@ export const executionStage: Stage = {
     const data = raw as ExecutionData
     if (tag === REPORT_FORM) return await reportForm(ctx, data)
     if (tag.startsWith('check:')) return await checkForm(ctx, data, tag)
+    if (tag.startsWith(CHECK_FORM)) return await checkRefusedForm(ctx, data, tag)
+    // Nothing to ask: the answer of this form only repeats a step of the regulation.
+    if (tag.startsWith(BRANCH_FORM)) return tag
     return await finalForm(ctx, data, tag)
   },
   onForm: async (ctx, raw, tag, value) => {
     const data = raw as ExecutionData
     if (tag === REPORT_FORM) return await reportFormAnswer(ctx, data, value)
     if (tag.startsWith('check:')) return await checkFormAnswer(ctx, data, tag, value)
+    if (tag.startsWith(CHECK_FORM)) {
+      return await checkRefusedAnswer(ctx, data, tag, value)
+    }
+    if (tag.startsWith(BRANCH_FORM)) return await branchAnswer(ctx, data, tag)
     return await finalFormAnswer(ctx, data, tag, value)
   },
   onFailure: async (ctx, raw, failure) => {
     const data = raw as ExecutionData
+    const { purpose } = failure
+    if (purpose.startsWith(CHECK_PURPOSE)) return await checkFailed(ctx, data, failure)
+    if (purpose.startsWith(COMMIT_PURPOSE)) {
+      return await moderatorFailed(ctx, data, failure)
+    }
     if (inReview(data)) return await finalFailed(ctx, data, failure)
     if (failure.purpose === EXECUTOR_PURPOSE) {
       return await replaceExecutor(ctx, data, failure)

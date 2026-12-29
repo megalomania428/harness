@@ -268,7 +268,9 @@ export async function startExecutorFix (
   const next: ExecutionData = {
     ...restarted, executorRuns: runs, step: 'executor', run, approved: undefined
   }
-  await requestExecutor(ctx, next, undefined, stopped(ctx, 'executor', run.model))
+  // A stop may still be under way, the session not yet marked as stopped: revive always,
+  // which changes nothing for a working one.
+  await requestExecutor(ctx, next, undefined, true)
   return go(next)
 }
 // The core gave up on the fixer: the next model of the same complexity takes the spec

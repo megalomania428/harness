@@ -8,8 +8,9 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  ARCH_HEAD, CHECK_HEAD, EXEC_FIX_HEAD, EXEC_HEAD, EXPERT_HEAD, EXPERT_RECHECK_HEAD,
-  FINAL_ARCH_HEAD, FINAL_HEAD, FINAL_RECHECK_HEAD, FIXER_HEAD, type Session
+  ARCH_HEAD, CHECK_HEAD, COMMIT_HEAD, EXEC_CHECK_HEAD, EXEC_FIX_HEAD, EXEC_HEAD,
+  EXPERT_HEAD, EXPERT_RECHECK_HEAD, FINAL_ARCH_HEAD, FINAL_HEAD, FINAL_RECHECK_HEAD,
+  FINAL_REPEAT_HEAD, FIXER_HEAD, git, type Session
 } from '../lib/harness.ts'
 import type { Rule } from '../lib/provider.ts'
 export interface ExecutionData {
@@ -28,6 +29,7 @@ export interface ExecutionData {
   }
   approved?: { snapshot: string, diff: string }
 }
+export const MESSAGE = 'add the files of the stand'
 // The executor of the kind; the check by the architect holds, so the scenarios of the
 // executor end at its turn.
 export function rules (kind: string): Rule[] {
@@ -65,8 +67,10 @@ export function fixRules (): Rule[] {
   ]
 }
 // The architect accepts every run, the reviewers approve, the expert gives one remark
-// of the severity, the architect of the final review sends it to the executor and the
-// recheck takes the fix. They come before the rules without a heading.
+// of the severity or approves too, the architect of the final review sends the remark to
+// the executor and the recheck takes the fix. The executor makes the full check and the
+// moderator names the commit. They come before the rules without a heading, and the
+// later rounds before the first, whose heading their assignment has too.
 export function finalRules (severity: string): Rule[] {
   const final = { dynamic: 'final' } as const
   return [
@@ -76,11 +80,16 @@ export function finalRules (severity: string): Rule[] {
       { role: 'reviewer', has: FINAL_RECHECK_HEAD, kind: 'recheck', ...final }),
     ...turn('exp-recheck',
       { role: 'expert', has: EXPERT_RECHECK_HEAD, kind: 'recheck', ...final }),
+    ...turn('final-repeat',
+      { role: 'reviewer', has: FINAL_REPEAT_HEAD, kind: 'repeat', ...final }),
     ...turn('final-rev',
       { role: 'reviewer', has: FINAL_HEAD, kind: 'approve', ...final }),
     ...turn('final-exp',
       { role: 'expert', has: EXPERT_HEAD, kind: severity, ...final }),
     ...turn('exec-fix', { role: 'executor', has: EXEC_FIX_HEAD, dynamic: 'fixer' }),
+    ...turn('exec-check',
+      { role: 'executor', has: EXEC_CHECK_HEAD, dynamic: 'full-check' }),
+    { id: 'commit', role: 'moderator', has: COMMIT_HEAD, json: { message: MESSAGE } },
     ...rules('')
   ]
 }
@@ -94,6 +103,29 @@ export async function passed (s: Session): Promise<void> {
   await s.settled('the saved step architect', (state) =>
     state.stage?.id === 'execution' &&
     (state.stage.data as ExecutionData).step === 'architect')
+}
+// The run is over: one commit on top of the start of the run holds the tree the final
+// review passed last, and nothing is left in the worktree. Returns that tree.
+export async function committed (s: Session): Promise<string> {
+  await s.line('итог прогона: WT_DIR', 420_000)
+  const state = await s.phase('done')
+  const { wtDir, branch, commit } =
+    state.results.execution as Record<'wtDir' | 'branch' | 'commit', string>
+  const read = (...args: string[]): string => git(wtDir, ...args).trim()
+  assert.equal(state.committed, true)
+  assert.equal(read('rev-parse', 'HEAD'), commit)
+  assert.equal(read('rev-parse', 'HEAD^'), git(s.fx.work, 'rev-parse', 'HEAD').trim())
+  assert.equal(read('log', '-1', '--format=%B'), MESSAGE)
+  assert.equal(read('status', '--short'), '')
+  const ledger = s.ledger()
+  const passes = [...ledger.matchAll(/финальное ревью пройдено: снимок ([0-9a-f]+)/g)]
+  const tree = passes.at(-1)?.[1] ?? ''
+  assert.equal(read('rev-parse', 'HEAD^{tree}'), tree)
+  for (const line of [`итог прогона: WT_DIR ${wtDir}, ветка ${branch}, коммит ${commit}`,
+    'решено без тебя: нет', 'этап execution: выход']) {
+    assert.ok(ledger.includes(line), `the ledger has "${line}"`)
+  }
+  return tree
 }
 export function assignments (dir: string, role = 'executor'): string[] {
   return readdirSync(dir)

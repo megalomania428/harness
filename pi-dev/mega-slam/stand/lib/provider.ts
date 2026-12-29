@@ -17,7 +17,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 type Dynamic =
   | 'reviewer' | 'architect' | 'cycle-reviewer' | 'cycle-architect'
   | 'relim-reviewer' | 'relim-architect' | 'relim-amend' | 'executor' | 'fixer'
-  | 'final'
+  | 'final' | 'full-check'
 export interface Rule {
   id: string
   // The role of the agent, from its system prompt.
@@ -400,8 +400,9 @@ function relimAmend (text: string, phase: string): Step {
 }
 const finalIds = (text: string): string[] =>
   [...new Set(text.match(/review-4-\d\d-[\w.-]+\.md:\d+/g) ?? [])]
-// A reviewer or an expert of the final review. Kind "approve" approves, a severity
-// gives one remark of it, "recheck" marks every listed remark ADDRESSED.
+// A reviewer or an expert of the final review. Kind "approve" approves, "repeat"
+// approves a later round, which writes no plan, a severity gives one remark of it,
+// "recheck" marks every listed remark ADDRESSED.
 function finalStep (text: string, kind: string): {
   cmd: string
   json: unknown
@@ -417,6 +418,13 @@ function finalStep (text: string, kind: string): {
     }
   }
   const review = match(text, `(${PATH}/review-4-\\d\\d-([\\w.-]+)\\.md)`)
+  if (kind === 'repeat') {
+    return {
+      cmd: `printf '${APPROVED}' > "${review[1]}"`,
+      json: { verdict: 'APPROVED', path: review[1] },
+      name: review[2]
+    }
+  }
   const plan = match(text, `(${PATH}/plan-[a-z]+-4-\\d\\d-[\\w.-]+\\.md)`)[1]
   const verdict = kind === 'approve' ? 'APPROVED' : 'REVISE'
   const body = kind === 'approve'
@@ -484,6 +492,16 @@ function fixerStep (text: string): { cmd: string, report: string } {
     `printf '# fixer report\\n' > "${report}"`
   return { cmd, report }
 }
+// The executor that only makes the full check: its log with the tree hash and a report.
+function fullCheckStep (text: string): { cmd: string, report: string } {
+  const report = match(text, `(${PATH}report-executor-\\d\\d\\.md)`)[1]
+  const logs = match(text, `(${PATH}logs-executor-\\d\\d)`)[1]
+  const wt = pathIn(text, /в worktree `([^`]+)`/)
+  const cmd = `mkdir -p "${logs}" && tree=$(cd "${wt}" && ${TREE}) && ` +
+    `printf 'stand host\\ntree=%s\\nrc=0\\n' "$tree" > "${logs}/01-full-check.log" && ` +
+    `printf '# check report\\n' > "${report}"`
+  return { cmd, report }
+}
 // The tool call of a dynamic rule at the start of a turn, its answer after the result.
 function dynamicStep (rule: Rule, user: string, phase: string): Step & { who?: string } {
   const kind = rule.kind ?? ''
@@ -519,6 +537,13 @@ function dynamicStep (rule: Rule, user: string, phase: string): Step & { who?: s
       if (phase === 'start') return bash(step.cmd)
       return {
         json: { status: 'DONE', summary: 'стенд: исправлено', report_path: step.report }
+      }
+    }
+    case 'full-check': {
+      const step = fullCheckStep(user)
+      if (phase === 'start') return bash(step.cmd)
+      return {
+        json: { status: 'DONE', summary: 'стенд: проверено', report_path: step.report }
       }
     }
     default: return {}

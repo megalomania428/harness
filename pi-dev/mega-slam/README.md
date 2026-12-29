@@ -230,9 +230,34 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - Full rounds, the academy and recheck batches count toward 33 rounds; consultations and runs of the executor do not.
 - An amendment `fix` joins a queue: its spec of fixes goes to the executor after the current step, and after its `accept` a full round follows.
   - While the executor runs a spec of fixes, the amendment waits for the accept of that work.
-  - An open question of the architect to the human and a refusal to go on at the limit do not hold the queue.
+  - An open question of the architect to the human, a form about its answer, an open question of the limit and a refusal to go on at it do not hold the queue; a form or a question of the limit closes without effect.
 - `spec` has no place in the final review and goes to the architect as an event; `stop` keeps the review from its end until the next amendment.
-- The review ends at the step `reviewed`: the ledger says «финальное ревью пройдено, ждёт коммита», and the stage data keeps the approved snapshot and diff for the commit of task 150.
+- The end of the review starts the way to the commit, `src/stages/execution/finish.ts`. A snapshot approved anew gets the line «финальное ревью пройдено» with its diff in the ledger; a return to the approved one, as after a failed full check, writes none.
+
+### Full check and commit
+
+- Before the check and the commit `HEAD` of the worktree has to be the branch of the run; a detached `HEAD` or another branch pauses the run.
+- Before each step the tree of the worktree is compared with the approved snapshot. A tree that differs is a new version: a new `diff-<NN>.patch`, a full round of the reviewers, no academy.
+- Without a full check on the approved snapshot in the logs of the last report the executor gets `executor-check.md`, in the session of the model that worked last, with its next report and logs. The assignment names where the project defines the check.
+  - A check that did not pass goes to the architect as an event: `fix` orders a spec of fixes, `none` repeats the check. The third one in a row on a tree waits for the human by a form, as does a report refused four times.
+  - No form opens while a spec of fixes is queued or an event waits for the architect: the failure goes to the architect.
+- The moderator proposes one line in the style of the last 15 commits. An empty message, several lines or a trailer `…-by:` goes back three times, then the human is asked.
+- The regulation commits only the files of the approved diff, with the hooks and the author of the project, and compares the commit with the approved snapshot. Before that it resets the index of the worktree.
+  - Git settings of the user do not change the list: `core.excludesFile` hides no file of the diff. Under filters or `core.autocrlf` a file is approved if the commit stores what git would, or checks it out as approved.
+  - Files changed before `T0` and left alone by the run stay out of the commit and are named in the outcome. Any other file in the commit, one changed before `T0` too, is a difference and pauses the run.
+  - A refusal of a hook or a commit that differs pauses the run and leaves the branch as it is; `continue` takes a commit that has become right or tries again.
+  - A commit found in the branch, such as one made before a crash, is recognized by its parent and tree, never repeated and taken only if its message passes the same rules.
+- An approved diff that changes nothing against the start of the run ends it without a commit.
+
+#### Amendments before the commit
+
+- `fix` waits for the end of a full check; at the message of the commit and at a form it goes to the executor at once.
+- `spec` goes to the architect after the check, `stop` ends the check and holds the commit until the next amendment, `none` changes nothing.
+- An amendment in the queue holds the commit, and a late message of the moderator is dropped.
+
+#### Outcome
+
+- The lines before the exit of the stage in the ledger, shown to the human too: the decisions of `autonomous-decisions.md` cut to 200 characters each, the changes of a dirty main work tree left out, then the worktree, the branch and the commit.
 
 ### Idle watch
 

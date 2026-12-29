@@ -36,5 +36,6 @@ export const answers: Readonly<Record<string, JsonSchema>> = {
   'reviewer-final-consult': file,
   'expert-final': verdict,
   'expert-recheck': file,
-  'moderator-commit': object({ message: { type: 'string', pattern: '^[^\\n]+$' } })
+  // Any string: the stage counts the bad messages and asks the human after them.
+  'moderator-commit': object({ message: { type: 'string' } })
 }

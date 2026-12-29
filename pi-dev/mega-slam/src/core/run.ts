@@ -466,7 +466,8 @@ export class RunController {
       status: async (agentKey) => await this.agentStatus(agentKey),
       steer: async (agentKey, text) => await this.steerAgent(agentKey, text),
       update: (patch) => { Object.assign(this.state, patch) },
-      markCommitted: () => { this.state.committed = true }
+      markCommitted: () => { this.state.committed = true },
+      notify: this.deps.notify
     }
   }
 

@@ -164,6 +164,8 @@ export interface ReviewConfig<D extends ReviewData> {
   // Before the next step of the cycle; a step here replaces it.
   before?: (ctx: StageContext, data: D, from: From) => Promise<StageStep | undefined>
   collected?: (data: D) => D
+  // A repeated limit question gets a tag of its own.
+  numberedLimits?: true
   // The names of the steps the limit stops, for its question after a quorum of the
   // reviewers; without them the question always says there is no quorum.
   ahead?: Readonly<Record<'full' | 'recheck', string>>
@@ -450,7 +452,8 @@ async function limitAnswer<D extends ReviewData> (
 export async function held<D extends ReviewData> (
   ctx: StageContext, data: D, from: From, config: ReviewConfig<D>, ahead?: string
 ): Promise<StageStep> {
-  const waiting = await askLimit(ctx, config.stageNo, data, from, ahead)
+  const waiting = await askLimit(
+    ctx, config.stageNo, data, from, ahead, config.numberedLimits)
   return { kind: 'continue', data: { ...waiting, step: 'limit' } }
 }
 // A note on an amendment for the architect: at once when the stage stands, otherwise

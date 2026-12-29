@@ -41,15 +41,22 @@ export function overLimit (host: CycleHost): boolean {
 }
 // The cycle stands until the human allows more rounds; the step it holds goes on then.
 // ahead names the step held: with a quorum of the reviewers the question says it comes.
+// numbered: a repeat at the same count of rounds gets a tag of its own, so the answer to
+// a question taken down applies to nothing.
 export async function askLimit<T extends CycleHost> (
-  ctx: StageContext, stageNo: string, host: T, from: From, ahead?: string
+  ctx: StageContext, stageNo: string, host: T, from: From, ahead?: string,
+  numbered?: boolean
 ): Promise<T> {
   const steps = String(host.cycle.steps)
   const { open, ok } = quorum(host)
   const ready = ahead !== undefined && ok
   const none = ready ? 'нет, кворум редакции есть' : 'нет, кворума нет'
   const left = open.length === 0 ? none : open.join(', ')
-  const tag = `limit-${stageNo}-${pad2(host.cycle.steps)}`
+  const before = host.cycle.limitAsk
+  const n = before?.steps === host.cycle.steps ? before.n + 1 : 1
+  const limitAsk = numbered === true ? { steps: host.cycle.steps, n } : undefined
+  const repeat = limitAsk === undefined || n === 1 ? '' : `-${pad2(n)}`
+  const tag = `limit-${stageNo}-${pad2(host.cycle.steps)}${repeat}`
   const passed = `Цикл ревью этапа ${stageNo} прошёл ${steps} раундов`
   const question: Question = {
     id: 'limit',
@@ -66,7 +73,8 @@ export async function askLimit<T extends CycleHost> (
   await ctx.ledger.event(`этап ${stageNo}: лимит ${String(host.cycle.limit)} раундов ` +
     `цикла – вопрос человеку, открытые замечания: ${left}`)
   await ctx.ask(`Лимит раундов цикла ревью, этап ${stageNo}`, [question], tag)
-  return { ...host, cycle: { ...host.cycle, held: from, ahead, asked: tag } }
+  const cycle = { ...host.cycle, held: from, ahead, asked: tag }
+  return { ...host, cycle: limitAsk === undefined ? cycle : { ...cycle, limitAsk } }
 }
 // The rounds the answer allows, zero for none. The Custom text counts only as a whole
 // number: digits among other words, as in a date, allow nothing.
