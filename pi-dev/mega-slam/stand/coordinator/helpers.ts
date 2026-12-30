@@ -119,6 +119,28 @@ export async function noteCard (s: Session, file: string, text: string): Promise
       .find((line) => line.includes('pi-subagents.peer-note') && line.includes(text)),
   60_000)
 }
+interface ToolResult {
+  isError: boolean
+  text: string
+}
+// The results of the tool mega_slam in the file of a session, once there are that many.
+export async function toolResults (
+  s: Session, file: string, count: number
+): Promise<ToolResult[]> {
+  return await s.until(`${String(count)} results of mega_slam`, () => {
+    // The last piece is empty or a line still being written.
+    const lines = (existsSync(file) ? readFileSync(file, 'utf8') : '').split('\n')
+      .slice(0, -1).filter((line) => line.includes('"toolName":"mega_slam"'))
+    if (lines.length < count) return undefined
+    return lines.map((line) => {
+      const { message } = JSON.parse(line) as {
+        message: { isError: boolean, content: Array<{ text?: string }> }
+      }
+      const text = message.content.map((part) => part.text ?? '').join('\n')
+      return { isError: message.isError, text }
+    })
+  }, 60_000)
+}
 interface Opened { sessionId: string }
 // The current session is the coordinator stub: peerOpen opens the regulation session,
 // which takes the dialogs from then on.

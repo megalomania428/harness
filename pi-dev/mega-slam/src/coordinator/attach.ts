@@ -1,12 +1,10 @@
 // cspell:ignore subagents
 import { stat } from 'node:fs/promises'
-import { resolve } from 'node:path'
 import type { PeerMessage, Subagents } from '../core/rpc.ts'
 import type { ChannelHost } from '../core/run.ts'
-import { loadState, type Coordinator, type RunState } from '../core/state.ts'
-import { envDefault } from '../paths.ts'
-import { DEFAULT_SPECS_REPO } from '../run-dir.ts'
+import type { Coordinator } from '../core/state.ts'
 import { changeCoordinator, headerOf, noteSession, type Change } from './change.ts'
+import { loadRun } from './runs.ts'
 
 // The type of the message a fork sends to the code of the regulation session.
 export const ATTACH_TYPE = 'mega-slam.attach'
@@ -22,14 +20,7 @@ export async function attachCommand (rpc: Subagents, argument: string): Promise<
     throw new Error('укажи прогон: /mega-slam attach <путь прогона от каталога спек ' +
       'или абсолютный>')
   }
-  const runDir = resolve(envDefault('SPECS_REPO', DEFAULT_SPECS_REPO), argument)
-  let state: RunState
-  try {
-    state = await loadState(runDir)
-  } catch (error) {
-    throw new Error(`прогон ${argument} не прочитан: ${message(error)}`, { cause: error })
-  }
-  const { runRel, sessionId } = state
+  const { runRel, runDir, sessionId } = await loadRun(argument)
   await rpc.peerMessage(sessionId, `Привязать сессию к прогону ${runRel}`,
     { type: ATTACH_TYPE, version: 1, runRel, runDir })
   return `mega-slam: запрос привязки к прогону ${runRel} отправлен, ответ придёт ` +

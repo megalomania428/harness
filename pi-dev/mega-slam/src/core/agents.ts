@@ -3,10 +3,12 @@ import type { EventBus } from '@earendil-works/pi-coding-agent'
 import { ROLES, type Role } from '../templates.ts'
 import { isRecord } from './schema.ts'
 export const REGISTER_EVENT = 'pi-subagents:runtime-agent-register:v1'
+// The tool of the coordinator of a run; an agent coordinates none and would be refused.
+export const COORDINATOR_TOOL = 'mega_slam'
 // Agents never ask the human themselves: every question of the run goes through the
 // regulation, where amendments and the coordinator see it. Tools that start or watch
 // other agents are removed by pi-subagents in its children already.
-export const EXCLUDED_TOOLS = ['ask_user']
+export const EXCLUDED_TOOLS = ['ask_user', COORDINATOR_TOOL]
 export function agentName (role: Role): string {
   return `mega-slam-${role}`
 }

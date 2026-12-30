@@ -362,6 +362,7 @@ export interface StateView {
   paused?: { since: string }
   committed?: boolean
   amends: unknown[]
+  prompts?: Array<{ peer?: { requestId?: string } }>
   watch?: { episodes?: Record<string, unknown>, escalations?: Record<string, unknown> }
   results: Record<string, unknown>
   stage?: { id: string, data: unknown }

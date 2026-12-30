@@ -132,6 +132,7 @@ void test('a bound session whose run fails to open stays on the null model', asy
     events: { on: () => () => undefined, emit: () => undefined },
     registerProvider: () => undefined,
     registerCommand: () => undefined,
+    registerTool: () => undefined,
     getAllTools: () => [{ name: 'ask_user' }],
     on: (name: string, handler: Handler) => { handlers.set(name, handler) },
     setModel: async (model: { provider: string }) => {
@@ -203,6 +204,7 @@ async function reopenedSession (): Promise<{
     events,
     registerProvider: () => undefined,
     registerCommand: () => undefined,
+    registerTool: () => undefined,
     getAllTools: () => [{ name: 'ask_user' }],
     on: (name: string, handler: Handler) => { handlers.set(name, handler) },
     setModel: async () => true,

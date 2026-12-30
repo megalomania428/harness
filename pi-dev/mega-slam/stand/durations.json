@@ -3,6 +3,8 @@
   "coordinator/10-attach.web.test.ts": 15,
   "coordinator/11-attach-foreign.web.test.ts": 12,
   "coordinator/12-attach-closed.web.test.ts": 19,
+  "coordinator/13-tool.web.test.ts": 18,
+  "coordinator/14-tool-refused.web.test.ts": 18,
   "coordinator/2-direct.web.test.ts": 14,
   "coordinator/3-outcome.web.test.ts": 22,
   "coordinator/4-terminal.rpc.test.ts": 15,

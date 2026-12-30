@@ -9,6 +9,7 @@ import { ATTACH_TYPE, attachCommand, attachRequested } from './coordinator/attac
 import { coordinatorCommand } from './coordinator/change.ts'
 import { readOpener, reportOutcome } from './coordinator/index.ts'
 import { coordinatorQuestions } from './coordinator/questions.ts'
+import { registerCoordinatorTool } from './coordinator/tool.ts'
 import { registerAgents, type Registration } from './core/agents.ts'
 import { registerAskTool } from './core/ask-tool.ts'
 import { writeFileAtomic } from './core/fs.ts'
@@ -157,6 +158,7 @@ export default function megaSlam (pi: ExtensionAPI): void {
   // A terminal child of pi-subagents loads the profile extensions too and stays quiet.
   if (process.env.PI_SUBAGENT_CHILD === '1') return
   registerNullProvider(pi)
+  registerCoordinatorTool(pi, describe)
   const rpc = subagentsClient(pi.events)
   let controller: RunController | undefined
   // A session that holds a run entry stays on the null model even when its run fails

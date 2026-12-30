@@ -67,6 +67,7 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - The form is the tabbed one in the TUI and select and input dialogs in pi-web and the RPC mode; without UI the questions and notices go to stderr and wait. A request of `contact_supervisor` gets its answer through the RPC `reply`.
 - A run with a coordinator asks it every question set too, see «Coordinator»: the first answer wins, and an answer of the coordinator closes the open form.
 - A session with UI and without `ask_user` gets the tool of the package with the same question form.
+- Agents do not get the tool `mega_slam` of the coordinator either.
 
 ### Commands and restarts
 
@@ -310,6 +311,15 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - Without a card within a minute in an open regulation session the command is worth a repeat, which changes nothing twice.
   - The request does not wake a closed regulation session: it waits for its opening, 7 days at most.
   - In a session without a run `attach` and one word is the command, a longer text is a task as before. A path with spaces is not supported. The regulation session refuses the command.
+- The model of the coordinator reads its run by the tool `mega_slam`; every session with the package has the tool, except the agents of a run. An agent started before a package update may still see the tool and is refused.
+  - `action: "status"` gives the text of `/mega-slam status`, the run directory and the id of the regulation session.
+  - `action: "questions"` gives every open question set in full and tells whether its request waits for this session; until the run saves the id of the request, the tool says that it may. A stage form is only named: the regulation session alone answers it.
+  - Sets that make the text too long are named with their `questions-<NN>.md` instead.
+  - `run` is the path of the run directory from the specs repository or its absolute path. Without it the tool looks through the specs repository for the only unfinished run of the session.
+  - Several unfinished runs are an error that names them; with none the error names the done runs of the session, which are read by `run`.
+  - The search follows no symbolic links and names the directories and states it could not read. Only the first five paths are named, with the number of the rest.
+  - Any session but the bound coordinator gets an error, a former coordinator and a fork too. The ledger does not tell it.
+  - The tool reads `state.json` itself, so it works with the regulation session closed and shows what that session saved last.
 - A change saves the new binding first, with the requests of the former coordinator to withdraw; a change that is not saved is undone.
   - Then those requests are cancelled by `peerCancel`, a late answer of the former coordinator is refused with a ledger line, and its session gets a card by `peerNote`, outside the context of its model.
   - The card is tried once, its failure goes to the ledger. A coordinator whose session file is gone gets none.
