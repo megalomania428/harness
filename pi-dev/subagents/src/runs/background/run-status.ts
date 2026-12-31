@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { safeTerminalText } from "../../shared/display-text.ts";
+import { existingRealPath } from "../../shared/durable-files.ts";
 import { getArtifactPaths, getArtifactsDir } from "../../shared/artifacts.ts";
 import { readFleetTranscript } from "../../tui/fleet-transcript.ts";
 import { formatAsyncRunList, formatAsyncRunOutputPath, formatAsyncRunProgressLabel, formatWorkflowStageLine, listAsyncRuns } from "./async-status.ts";
@@ -372,10 +373,10 @@ function asyncRunTurns(status: AsyncStatus, params: RunStatusParams, deps: RunSt
 		const resolved = path.resolve(sessionFile);
 		const outside = (): AgentToolResult<Details> => fail(`Refusing to read a session file outside trusted roots: ${sessionFile}`);
 		if (!roots.some((root) => within(path.resolve(root), resolved))) return outside();
-		if (fs.existsSync(resolved)) {
-			// A symlinked directory on the way must not lead the read out of the roots.
-			const real = fs.realpathSync(resolved);
-			const realRoots = roots.flatMap((root) => { try { return [fs.realpathSync(root)]; } catch { return []; } });
+		// A symlinked directory on the way must not lead the read out of the roots.
+		const real = existingRealPath(resolved);
+		if (real !== undefined) {
+			const realRoots = roots.map((root) => existingRealPath(root)).filter((root) => root !== undefined);
 			if (!realRoots.some((root) => within(root, real))) return outside();
 		}
 		const running = status.state === "running" && step.status === "running";

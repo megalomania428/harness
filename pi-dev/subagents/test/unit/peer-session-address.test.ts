@@ -89,7 +89,7 @@ describe("peer session address", () => {
 		assert.equal(readPeerSessionAddress(sessionId), undefined, "an address naming another session is not used");
 	});
 
-	it("logs an address it cannot read and has no address then, but not one that is not JSON", () => {
+	it("logs an address it cannot read or that is damaged and has no address then", () => {
 		const sessionId = `session-${randomUUID()}`;
 		const dir = addressDirOf(sessionId);
 		writePeerSessionAddress(address(sessionId));
@@ -103,8 +103,8 @@ describe("peer session address", () => {
 			try {
 				assert.equal(readPeerSessionAddress(sessionId), undefined, method);
 				assert.equal(logged.mock.callCount(), 1, `a failing ${method} is logged`);
-				assert.match(String(logged.mock.calls[0]!.arguments[0]), new RegExp(`address of session ${sessionId}`));
-				assert.match(String(logged.mock.calls[0]!.arguments[1]), /EIO/);
+				const line = String(logged.mock.calls[0]!.arguments[0]);
+				assert.ok(line.startsWith("[pi-subagents] Could not ") && line.includes(dir) && line.endsWith("(EIO)"), line);
 			} finally {
 				logged.mock.restore();
 				restore();
@@ -114,8 +114,9 @@ describe("peer session address", () => {
 		fs.writeFileSync(path.join(dir, addressFiles(dir)[0]!), "{");
 		const logged = mock.method(console, "error", () => {});
 		try {
-			assert.equal(readPeerSessionAddress(sessionId), undefined, "an address that is not JSON is no address");
-			assert.equal(logged.mock.callCount(), 0, "an address that is not JSON is not a failure");
+			assert.equal(readPeerSessionAddress(sessionId), undefined, "a damaged address is not used");
+			assert.equal(logged.mock.callCount(), 1, "a damaged address is logged");
+			assert.match(String(logged.mock.calls[0]!.arguments[0]), /address-\d+-\d+\.json \(damaged: not JSON\)$/);
 		} finally {
 			logged.mock.restore();
 		}

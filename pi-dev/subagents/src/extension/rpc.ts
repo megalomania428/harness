@@ -36,6 +36,7 @@ import {
 	type PeerOutboxEntry,
 	type PeerRequestInput,
 	type PeerSendInput,
+	type UnreadablePeerRequest,
 } from "../intercom/native-supervisor-channel.ts";
 import { ensureSessionFileWritten } from "../intercom/peer-sender.ts";
 import { isPeerNoteLevel } from "../intercom/supervisor-ui.ts";
@@ -348,8 +349,8 @@ interface RegisterSubagentRpcBridgeOptions {
 	 * and `peerAsk`); without it messages and notes are queued unfollowed and `peerAsk` is unavailable.
 	 */
 	peerAsk?: (input: PeerSendInput) => string;
-	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`). */
-	peerPending?: (senderId: string) => PeerOutboxEntry[];
+	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`); entries it cannot read go to `unreadable`. */
+	peerPending?: (senderId: string, unreadable: UnreadablePeerRequest[]) => PeerOutboxEntry[];
 	/** Cancels a pending request of the session `senderId` (RPC `peerCancel`). */
 	peerCancel?: (senderId: string, requestId: string) => PeerCancelResult;
 }
@@ -1024,7 +1025,9 @@ async function handleRequest(
 	if (request.method === "peerPending") {
 		assertRecordParams(request.params, request.method);
 		if (!options.peerPending) throw new SubagentRpcError("unsupported_method", "RPC peerPending is not available in this runtime.");
-		return { requests: options.peerPending(peerSenderId(ctx, request.method)) };
+		const unreadable: UnreadablePeerRequest[] = [];
+		const requests = options.peerPending(peerSenderId(ctx, request.method), unreadable);
+		return { requests, ...(unreadable.length > 0 ? { unreadable } : {}) };
 	}
 	if (request.method === "peerCancel") return cancelPeer(ctx, request.params, options);
 	if (request.method === "peerAsk") {

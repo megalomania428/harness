@@ -4,6 +4,7 @@
  */
 import * as fs from "node:fs";
 import { safeTerminalText } from "../../shared/display-text.ts";
+import { isMissingFile, reportDamagedFile, runFile } from "../../shared/durable-files.ts";
 import { WEB_CHILD_POLICY_TYPE } from "../../web/policy.ts";
 import {
   TRUNCATED_MARK,
@@ -59,6 +60,8 @@ export interface SessionTurn {
 export interface SessionTurns {
   total: number;
   items: SessionTurn[];
+  /** Lines of the session file that are not JSON, a last line still being written aside. */
+  damaged?: { file: string; lines: number };
 }
 
 export interface SessionTurnsOptions {
@@ -168,30 +171,35 @@ function stringifyArguments(value: unknown): string {
 function readActiveBranch(sessionFile: string): {
   header?: SessionEntry;
   branch: SessionEntry[];
+  damagedLines: number;
 } {
+  const what = "read the session file";
   let raw: string;
   try {
-    if (!fs.lstatSync(sessionFile).isFile())
+    if (!runFile(what, sessionFile, () => fs.lstatSync(sessionFile).isFile()))
       throw new Error(
         `Refusing to read a session file that is not a regular file: ${sessionFile}`,
       );
-    raw = fs.readFileSync(sessionFile, "utf8");
+    raw = runFile(what, sessionFile, () => fs.readFileSync(sessionFile, "utf8"));
   } catch (error) {
     // Pi writes the file with the first answer of the model: a child that has not
     // answered has no turns.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { branch: [] };
+    if (isMissingFile(error)) return { branch: [], damagedLines: 0 };
     throw error;
   }
   let header: SessionEntry | undefined;
   let leaf: SessionEntry | undefined;
   const byId = new Map<string, SessionEntry>();
-  for (const line of raw.split("\n")) {
+  const lines = raw.split("\n");
+  let damagedLines = 0;
+  for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue;
     let entry: SessionEntry;
     try {
       entry = JSON.parse(line) as SessionEntry;
     } catch {
       // The last line may be half written while the child works.
+      if (index < lines.length - 1) damagedLines += 1;
       continue;
     }
     if (!entry || typeof entry !== "object") continue;
@@ -203,6 +211,8 @@ function readActiveBranch(sessionFile: string): {
     byId.set(entry.id, entry);
     leaf = entry;
   }
+  const damage = damagedLines > 0 ? `${damagedLines} lines are not JSON` : undefined;
+  reportDamagedFile("read every line of the session file", sessionFile, damage);
   const branch: SessionEntry[] = [];
   const seen = new Set<string>();
   for (
@@ -213,7 +223,7 @@ function readActiveBranch(sessionFile: string): {
     seen.add(entry.id);
     branch.push(entry);
   }
-  return { ...(header ? { header } : {}), branch: branch.reverse() };
+  return { ...(header ? { header } : {}), branch: branch.reverse(), damagedLines };
 }
 
 function withinBatch(previous: number | undefined, next: number | undefined): boolean {
@@ -298,7 +308,7 @@ export function readSessionTurns(
   options: SessionTurnsOptions = {},
 ): SessionTurns {
   const limit = sessionTurnsLimit(options.limit);
-  const { header, branch } = readActiveBranch(sessionFile);
+  const { header, branch, damagedLines } = readActiveBranch(sessionFile);
   const headerTime = header ? entryTime(header) : undefined;
   const records: TurnRecord[] = [];
   const callOwner = new Map<string, TurnRecord>();
@@ -391,6 +401,7 @@ export function readSessionTurns(
   return {
     total: records.length,
     items: records.slice(-limit).map((record) => record.turn),
+    ...(damagedLines > 0 ? { damaged: { file: sessionFile, lines: damagedLines } } : {}),
   };
 }
 
@@ -399,8 +410,13 @@ export function readSessionTurns(
  * text is escaped for a terminal.
  */
 export function formatSessionTurns(turns: SessionTurns): string {
-  if (turns.total === 0) return "Turns: none yet.";
-  const lines = [`Turns: last ${turns.items.length} of ${turns.total}`];
+  const lines = [
+    turns.total === 0
+      ? "Turns: none yet."
+      : `Turns: last ${turns.items.length} of ${turns.total}`,
+  ];
+  if (turns.damaged)
+    lines.push(`${turns.damaged.lines} damaged lines in ${turns.damaged.file}`);
   for (const turn of turns.items) {
     lines.push(
       `Turn ${turn.number}${turn.runId ? ` (run ${turn.runId})` : ""}: ${turn.startedAt ?? "unknown"} – ${turn.endedAt ?? "not ended"}, stop ${turn.stopReason ?? "unknown"}, ${formatRunActivityTokens(turn.tokens)}`,

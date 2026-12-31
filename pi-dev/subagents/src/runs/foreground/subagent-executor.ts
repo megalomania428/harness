@@ -7,6 +7,7 @@ import { discoverAgents, findBlockingAgentDiagnostic, formatUnknownAgentError, r
 import { getArtifactsDir, getProjectArtifactPackagingWarning, getProjectSubagentsDir } from "../../shared/artifacts.ts";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
 import { createCapacityResilientJsonWriter } from "../../shared/capacity-resilient-json.ts";
+import { FileFailure, isMissingFile, runFileAsync } from "../../shared/durable-files.ts";
 import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
 import { resolveEffectiveThinking, toModelInfo, type ModelInfo } from "../../shared/model-info.ts";
 import {
@@ -599,12 +600,13 @@ function peerOpenRefusal(ctx: ExtensionContext): string | undefined {
 }
 
 /** What is wrong with the `peer.open` arguments, checked before the authority policy too. */
-function peerOpenInputRefusal(message: string | undefined, cwd: string): string | undefined {
+async function peerOpenInputRefusal(message: string | undefined, cwd: string): Promise<string | undefined> {
 	if (typeof message !== "string" || !message.trim()) return "peer.open requires message, the first prompt of the new session.";
 	try {
-		if (fs.statSync(cwd).isDirectory()) return undefined;
-	} catch {
-		// A missing or unreadable cwd is refused like a file.
+		if (await runFileAsync("check the cwd", cwd, () => fs.statSync(cwd).isDirectory())) return undefined;
+	} catch (error) {
+		if (error instanceof FileFailure) return `peer.open cannot check cwd ${cwd} (${error.code})`;
+		if (!isMissingFile(error)) throw error;
 	}
 	return `peer.open cwd is not a directory: ${cwd}`;
 }
@@ -612,7 +614,7 @@ function peerOpenInputRefusal(message: string | undefined, cwd: string): string 
 /** `peer.open`: an independent top-level PI WEB session in `cwd` with `message` as its first prompt. */
 async function openPeerSession(ctx: ExtensionContext, message: string | undefined, cwd: string): Promise<AgentToolResult<Details>> {
 	const failure = (text: string): AgentToolResult<Details> => ({ content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } });
-	const invalid = peerOpenInputRefusal(message, cwd);
+	const invalid = await peerOpenInputRefusal(message, cwd);
 	if (invalid !== undefined || message === undefined) return failure(invalid ?? "peer.open requires message.");
 	try {
 		const opened = await openWebPeerSessionFor(ctx, cwd, message);
@@ -6561,7 +6563,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}
 			}
 			if (action === "peer.open" && deps.allowMutatingManagementActions !== false) {
-				const refusal = peerOpenRefusal(ctx) ?? peerOpenInputRefusal(paramsWithResolvedCwd.message, requestCwd);
+				const refusal = peerOpenRefusal(ctx) ?? await peerOpenInputRefusal(paramsWithResolvedCwd.message, requestCwd);
 				if (refusal) return { content: [{ type: "text", text: refusal }], isError: true, details: { mode: "management", results: [] } };
 			}
 			const policyAction = action === "stop" ? "stopRun" : action === "steer" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : action === "peer.open" ? "peerOpen" : undefined;

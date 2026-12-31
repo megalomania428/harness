@@ -7,6 +7,24 @@ import { Type } from "typebox";
 import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
 import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
 import { writeAtomicJson } from "../shared/atomic-json.ts";
+import {
+	attemptFile,
+	createJsonDurably,
+	FileFailure,
+	fileFailure,
+	fileGone,
+	fileMtimeMs,
+	filePass,
+	isDamagedFile,
+	isLeftoverFile,
+	isMissingFile,
+	readJsonFile,
+	removeFile,
+	removeFileEventually,
+	runFile,
+	withDirectory,
+	writeJsonDurably,
+} from "../shared/durable-files.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
 import { ensureSessionFileWritten, peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
 import {
@@ -191,80 +209,47 @@ export interface PeerSessionAddress {
 
 /** The address files in `dir`, none when it is missing; throws when it cannot be read. */
 function peerAddressFiles(dir: string): string[] {
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(dir, { withFileTypes: true });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
-	}
-	return entries
+	return readDirectoryEntries(dir)
 		.filter((entry) => entry.isFile() && PEER_ADDRESS_FILE_PATTERN.test(entry.name))
 		.map((entry) => path.join(dir, entry.name));
 }
-
-const PEER_ADDRESS_WRITE_ATTEMPTS = 10;
 
 /** Record where this session runs under PI WEB; every start writes a new file and drops the older ones. */
 export function writePeerSessionAddress(address: PeerSessionAddress): void {
 	const dir = resolvePeerAddressDir(address.sessionId);
 	const file = path.join(dir, `address-${Date.now()}-${process.pid}.json`);
-	for (let attempt = 1; ; attempt++) {
-		try {
-			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-			writeAtomicJson(file, address);
-			break;
-		} catch (error) {
-			// Cleanup that judged the old empty directory stale may remove it at any step of the mkdir and the write;
-			// writing again recreates it, and a recreated directory is fresh for every later cleanup.
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= PEER_ADDRESS_WRITE_ATTEMPTS) throw error;
-		}
-	}
-	for (const older of peerAddressFiles(dir)) {
-		if (older !== file) fs.rmSync(older, { force: true });
+	writeJsonDurably("write the PI WEB address", file, address);
+	// The address is written by now: readers take the latest one, so an older one may stay.
+	for (const older of attemptFile(() => peerAddressFiles(dir)) ?? []) {
+		if (older !== file) removeFileEventually(older);
 	}
 }
 
 /**
  * The latest address the session `sessionId` recorded, or undefined when there is none, it names another session or it
- * expired; an address that cannot be read is logged, so that a question that opens nothing says why.
+ * expired; an address that cannot be read or is damaged is logged, so that a question that opens nothing says why.
  */
 export function readPeerSessionAddress(sessionId: string, nowMs = Date.now()): PeerSessionAddress | undefined {
-	try {
-		return readLatestPeerSessionAddress(sessionId, nowMs);
-	} catch (error) {
-		console.error(`[pi-subagents] Could not read the PI WEB address of session ${sessionId}:`, error);
-		return undefined;
-	}
+	return attemptFile(() => readLatestPeerSessionAddress(sessionId, nowMs));
 }
 
 function readLatestPeerSessionAddress(sessionId: string, nowMs: number): PeerSessionAddress | undefined {
 	let latest: { file: string; mtimeMs: number } | undefined;
 	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
-		try {
-			const { mtimeMs } = fs.statSync(file);
-			if (!latest || mtimeMs > latest.mtimeMs) latest = { file, mtimeMs };
-		} catch (error) {
-			// Its session or cleanup removes it meanwhile.
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
+		// Its session or cleanup may remove it meanwhile.
+		const mtimeMs = fileMtimeMs(file);
+		if (mtimeMs !== undefined && (!latest || mtimeMs > latest.mtimeMs)) latest = { file, mtimeMs };
 	}
 	// An address its session has not renewed for that long is not used, whether or not cleanup removed it yet.
 	if (!latest || nowMs - latest.mtimeMs > PEER_FILE_RETENTION_MS) return undefined;
-	let parsed: Partial<PeerSessionAddress> | null;
-	try {
-		parsed = JSON.parse(fs.readFileSync(latest.file, "utf-8")) as Partial<PeerSessionAddress> | null;
-	} catch (error) {
-		// A file removed meanwhile or not JSON is no address; one that cannot be read is a failure.
-		if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return undefined;
-		throw error;
-	}
+	const address = readJsonFile<PeerSessionAddress>("read the PI WEB address", latest.file, (value) => {
+		const { sessionId: recorded, cwd, sessionFile, dataDir } = value;
+		if (typeof recorded !== "string" || typeof cwd !== "string" || !cwd) return undefined;
+		if (typeof sessionFile !== "string" || !sessionFile || typeof dataDir !== "string" || !dataDir) return undefined;
+		return { sessionId: recorded, cwd, sessionFile, dataDir };
+	});
 	// The directory name holds a sanitized id, so the file must name exactly the session asked for.
-	if (!parsed || parsed.sessionId !== sessionId) return undefined;
-	if (typeof parsed.cwd !== "string" || !parsed.cwd) return undefined;
-	if (typeof parsed.sessionFile !== "string" || !parsed.sessionFile) return undefined;
-	if (typeof parsed.dataDir !== "string" || !parsed.dataDir) return undefined;
-	return { sessionId, cwd: parsed.cwd, sessionFile: parsed.sessionFile, dataDir: parsed.dataDir };
+	return address?.sessionId === sessionId ? address : undefined;
 }
 
 /**
@@ -274,15 +259,15 @@ function readLatestPeerSessionAddress(sessionId: string, nowMs: number): PeerSes
 export function removePeerSessionAddress(sessionId: string): void {
 	if (!sessionId) return;
 	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
-		let recorded: unknown;
+		let recorded: string | undefined;
 		try {
-			recorded = (JSON.parse(fs.readFileSync(file, "utf-8")) as { sessionId?: unknown } | null)?.sessionId;
+			recorded = readJsonFile("read the PI WEB address", file, (value) => (typeof value.sessionId === "string" ? value.sessionId : undefined));
 		} catch (error) {
-			// A file that is gone or is not JSON names no session; one that cannot be read may still name this one.
-			if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) continue;
+			// A damaged file, logged by now, names no session; one that cannot be read may still name this one.
+			if (isDamagedFile(error)) continue;
 			throw error;
 		}
-		if (recorded === sessionId) fs.rmSync(file, { force: true });
+		if (recorded === sessionId) removeFile(file);
 	}
 }
 
@@ -340,7 +325,7 @@ export function sendPeerRequest(input: PeerSendInput): string {
 		...("ask" in input && input.ask.interview !== undefined ? { interview: input.ask.interview } : {}),
 		...("delivery" in input ? { peerDelivery: input.delivery } : {}),
 	};
-	// Measured as `writeAtomicJson` writes the file.
+	// Measured as `writeJsonDurably` writes the file.
 	const serialized = JSON.stringify(request, null, 2);
 	if (Buffer.byteLength(serialized, "utf-8") > MAX_MESSAGE_BYTES) throw new Error("Peer request is too large.");
 	const outboxFile = input.senderId ? outboxPath(input.senderId, requestId) : undefined;
@@ -353,17 +338,16 @@ export function sendPeerRequest(input: PeerSendInput): string {
 			createdAt,
 			expiresAt,
 		};
-		fs.mkdirSync(path.dirname(outboxFile), { recursive: true, mode: 0o700 });
-		writeAtomicJson(outboxFile, entry);
+		writeJsonDurably("write the pending peer request", outboxFile, entry);
 	}
 	try {
 		const channelDir = resolvePeerChannelDir(input.to);
-		ensureSupervisorChannelDir(channelDir);
-		writeAtomicJson(requestPath(channelDir, requestId), request);
+		runFile("create the peer channel", channelDir, () => withDirectory(() => ensureSupervisorChannelDir(channelDir)));
+		writeJsonDurably("write the peer request", requestPath(channelDir, requestId), request);
 	} catch (error) {
 		// A request that was never written must not wait in the outbox.
 		if (outboxFile) removeRequestFile(outboxFile);
-		throw error;
+		throw fileFailure("write the peer request", resolvePeerChannelDir(input.to), error);
 	}
 	return requestId;
 }
@@ -398,10 +382,13 @@ function outboxPath(senderId: string, requestId: string): string {
 	return path.join(peerOutboxDir(senderId), `${safeSegment(requestId)}.json`);
 }
 
+/** The outbox entry in `file`, undefined when it is missing; throws when it cannot be read or is damaged. */
 function readPeerOutboxEntry(file: string): PeerOutboxEntry | undefined {
-	try {
-		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<PeerOutboxEntry>;
+	return readJsonFile<PeerOutboxEntry>("read the pending peer request", file, (value) => {
+		const parsed = value as Partial<PeerOutboxEntry>;
 		if (typeof parsed.requestId !== "string" || !parsed.requestId || typeof parsed.to !== "string" || !parsed.to) return undefined;
+		// Only a file named after its request counts: the request is found by that name.
+		if (`${safeSegment(parsed.requestId)}.json` !== path.basename(file)) return undefined;
 		if (parsed.kind !== "message" && parsed.kind !== "note" && parsed.kind !== "ask") return undefined;
 		if (typeof parsed.createdAt !== "number" || typeof parsed.expiresAt !== "number" || !Number.isFinite(parsed.expiresAt)) return undefined;
 		return {
@@ -412,70 +399,41 @@ function readPeerOutboxEntry(file: string): PeerOutboxEntry | undefined {
 			createdAt: parsed.createdAt,
 			expiresAt: parsed.expiresAt,
 		};
-	} catch {
-		return undefined;
-	}
+	});
 }
 
-/** The pending requests of the session `senderId` to its peers, oldest first. */
-export function listPeerOutbox(senderId: string): PeerOutboxEntry[] {
+/** An outbox entry that cannot be read or is damaged. */
+export interface UnreadablePeerRequest {
+	file: string;
+	error: string;
+}
+
+/**
+ * The pending requests of the session `senderId` to its peers, oldest first; an entry that cannot be read goes to
+ * `unreadable` and hides no other. Throws when the outbox itself cannot be read.
+ */
+export function listPeerOutbox(senderId: string, unreadable: UnreadablePeerRequest[] = []): PeerOutboxEntry[] {
 	const dir = peerOutboxDir(senderId);
 	const entries: PeerOutboxEntry[] = [];
-	for (const entry of readDirectoryEntries(dir) ?? []) {
-		if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-		const parsed = readPeerOutboxEntry(path.join(dir, entry.name));
-		// Only a file named after its request counts: the request is found by that name.
-		if (parsed && `${safeSegment(parsed.requestId)}.json` === entry.name) entries.push(parsed);
+	for (const entry of readDirectoryEntries(dir)) {
+		const file = path.join(dir, entry.name);
+		// A leftover belongs to a request that is done.
+		if (!entry.isFile() || !entry.name.endsWith(".json") || isLeftoverFile(file)) continue;
+		try {
+			const parsed = readPeerOutboxEntry(file);
+			if (parsed) entries.push(parsed);
+		} catch (error) {
+			if (!(error instanceof FileFailure)) throw error;
+			unreadable.push({ file, error: error.message });
+		}
 	}
 	return entries.sort((left, right) => left.createdAt - right.createdAt);
 }
 
 /** Whether `outbox/` of the session `senderId` surely holds no request: a failed read or an unreadable entry says no. */
 function peerOutboxEmpty(senderId: string): boolean {
-	const entries = readDirectoryEntries(peerOutboxDir(senderId));
+	const entries = attemptFile(() => readDirectoryEntries(peerOutboxDir(senderId)));
 	return entries !== undefined && !entries.some((entry) => entry.name.endsWith(".json"));
-}
-
-/** Create `file` holding `value` unless it exists; false when another writer came first. */
-function createJsonExclusive(file: string, value: object): boolean {
-	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-	const temp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
-	try {
-		writeJsonDurably(temp, value);
-		// A hard link never replaces an existing file, unlike the rename of `writeAtomicJson`.
-		fs.linkSync(temp, file);
-		return true;
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "EEXIST") return false;
-		// A file system without hard links (`PI_SUBAGENTS_TEMP_ROOT` may point anywhere): the written file is renamed
-		// unless the name is taken, so a reader never meets it half written; two writers within that check may both win,
-		// the later one replacing the earlier file.
-		// Windows reports one, such as FAT, as EISDIR (libuv maps ERROR_INVALID_FUNCTION so); a fresh file gets it from nothing else.
-		if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EISDIR") {
-			if (fs.existsSync(file)) return false;
-			fs.renameSync(temp, file);
-			return true;
-		}
-		throw error;
-	} finally {
-		fs.rmSync(temp, { force: true });
-	}
-}
-
-/** Create `file` exclusively with `value`, flushed to disk: once it has its name, its content must outlive a crash. */
-function writeJsonDurably(file: string, value: object): void {
-	const fd = fs.openSync(file, "wx", 0o600);
-	try {
-		fs.writeFileSync(fd, JSON.stringify(value, null, 2), "utf-8");
-		fs.fsyncSync(fd);
-	} catch (error) {
-		fs.closeSync(fd);
-		// A half written file of its own must not hold the name.
-		fs.rmSync(file, { force: true });
-		throw error;
-	}
-	fs.closeSync(fd);
 }
 
 /** End a peer question with a marker in place of its reply; nothing when a reply or another marker came first. */
@@ -487,7 +445,7 @@ function claimPeerReply(channelDir: string, requestId: string, end: "cancelled" 
 		message: end === "cancelled" ? "The sender cancelled the request." : "The request expired before a reply.",
 		...(end === "cancelled" ? { cancelled: true as const } : { expired: true as const }),
 	};
-	return createJsonExclusive(replyPath(channelDir, requestId), marker) ? marker : undefined;
+	return createJsonDurably("end the peer question", replyPath(channelDir, requestId), marker) ? marker : undefined;
 }
 
 function peerReplyEnd(reply: SupervisorReply | undefined): PeerRequestEnd {
@@ -510,9 +468,10 @@ function peerReplyRefusal(requestId: string, end: PeerRequestEnd): string {
  */
 export function cancelPeerRequest(senderId: string, requestId: string, now = Date.now()): PeerCancelResult {
 	const outboxFile = outboxPath(senderId, requestId);
+	// The entry of a request that is done, left to remove.
+	if (isLeftoverFile(outboxFile)) return "not-found";
+	// A read failing otherwise than with ENOENT throws and leaves the request where it is: the caller tries again.
 	const entry = readPeerOutboxEntry(outboxFile);
-	// A read failing otherwise than with ENOENT leaves the request where it is: the caller tries again.
-	if (!entry && !fileGone(outboxFile)) throw new Error(`Failed to read the pending peer request ${requestId}; try again.`);
 	if (!entry || entry.requestId !== requestId) return "not-found";
 	const channelDir = resolvePeerChannelDir(entry.to);
 	const requestFile = requestPath(channelDir, requestId);
@@ -527,9 +486,9 @@ export function cancelPeerRequest(senderId: string, requestId: string, now = Dat
 		// The receiver removes a message or note before it takes it: whoever removes the file first wins.
 		let removed = true;
 		try {
-			fs.unlinkSync(requestFile);
+			runFile("withdraw the peer request", requestFile, () => fs.unlinkSync(requestFile));
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			if (!isMissingFile(error)) throw error;
 			removed = false;
 		}
 		removeRequestFile(outboxFile);
@@ -544,17 +503,18 @@ export function cancelPeerRequest(senderId: string, requestId: string, now = Dat
 	return "cancelled";
 }
 
-/** The reply in `file` to the request `requestId`; nothing while there is no such reply. */
+/**
+ * The reply in `file` to the request `requestId`; nothing while there is no such reply. Throws when the file cannot be
+ * read or is damaged.
+ */
 function readPeerReply(file: string, requestId: string): SupervisorReply | undefined {
-	// A stat while the reply is not there yet; the file is read only once it exists.
-	if (!fs.existsSync(file)) return undefined;
-	try {
-		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<SupervisorReply>;
-		if (parsed.type !== "subagent.supervisor.reply" || parsed.requestId !== requestId || typeof parsed.message !== "string") return undefined;
+	const reply = readJsonFile<SupervisorReply>("read the peer reply", file, (value) => {
+		const parsed = value as Partial<SupervisorReply>;
+		if (parsed.type !== "subagent.supervisor.reply" || typeof parsed.message !== "string") return undefined;
+		if (typeof parsed.requestId !== "string" || `${safeSegment(parsed.requestId)}.json` !== path.basename(file)) return undefined;
 		return parsed as SupervisorReply;
-	} catch {
-		return undefined;
-	}
+	});
+	return reply?.requestId === requestId ? reply : undefined;
 }
 
 function reasonHeading(reason: SupervisorReason): string {
@@ -707,9 +667,10 @@ export function registerNativeSupervisorClient(pi: ExtensionAPI, metadata: Child
 	pi.registerTool(tool);
 }
 
+/** The request in `file`, undefined when it is missing; throws when it cannot be read or is damaged. */
 function parseRequestFile(file: string, channelDir: string): PendingSupervisorRequest | undefined {
-	try {
-		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<SupervisorRequest>;
+	return readJsonFile<PendingSupervisorRequest>("read the supervisor request", file, (value) => {
+		const parsed = value as Partial<SupervisorRequest>;
 		if (parsed.type !== "subagent.supervisor.request") return undefined;
 		if (typeof parsed.id !== "string" || !parsed.id) return undefined;
 		if (parsed.reason !== "need_decision" && parsed.reason !== "interview_request" && parsed.reason !== "progress_update") return undefined;
@@ -746,62 +707,54 @@ function parseRequestFile(file: string, channelDir: string): PendingSupervisorRe
 			channelDir,
 			requestFile: file,
 		};
-	} catch {
-		return undefined;
-	}
+	});
 }
 
 function listRequestFiles(channelDirs?: string[]): Array<{ channelDir: string; file: string }> {
 	if (!channelDirs) {
-		try {
-			channelDirs = fs.readdirSync(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true })
-				.filter(entry => entry.isDirectory()).map(entry => path.join(SUPERVISOR_CHANNEL_ROOT, entry.name));
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-			throw error;
-		}
+		channelDirs = readDirectoryEntries(SUPERVISOR_CHANNEL_ROOT)
+			.filter(entry => entry.isDirectory()).map(entry => path.join(SUPERVISOR_CHANNEL_ROOT, entry.name));
 	}
 	const files: Array<{ channelDir: string; file: string }> = [];
 	for (const channelDir of channelDirs) {
 		const requestsDir = path.join(channelDir, REQUESTS_DIR);
-		let requestEntries: fs.Dirent[];
-		try {
-			requestEntries = fs.readdirSync(requestsDir, { withFileTypes: true });
-		} catch {
-			continue;
-		}
-		for (const requestEntry of requestEntries) {
+		// A channel that cannot be read for now does not hide the others.
+		for (const requestEntry of attemptFile(() => readDirectoryEntries(requestsDir)) ?? []) {
 			if (requestEntry.isFile() && requestEntry.name.endsWith(".json")) files.push({ channelDir, file: path.join(requestsDir, requestEntry.name) });
 		}
 	}
 	return files;
 }
 
-function readDirectoryEntries(dir: string): fs.Dirent[] | undefined {
+/** The entries of `dir`, none when it is missing; throws when it cannot be read. */
+function readDirectoryEntries(dir: string): fs.Dirent[] {
 	try {
-		return fs.readdirSync(dir, { withFileTypes: true });
+		return runFile("read the directory", dir, () => fs.readdirSync(dir, { withFileTypes: true }));
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		return undefined;
+		if (isMissingFile(error)) return [];
+		throw error;
 	}
 }
 
 function directoryMtimeMs(dir: string): number {
-	try {
-		return fs.statSync(dir).mtimeMs;
-	} catch {
-		return 0;
-	}
+	return fileMtimeMs(dir) ?? 0;
 }
 
+/** Remove `dir`; false when something is in it. */
 function removeEmptyDirectory(dir: string): boolean {
 	try {
-		fs.rmdirSync(dir);
-		return true;
+		return runFile("remove the empty directory", dir, () => {
+			try {
+				fs.rmdirSync(dir);
+				return true;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code === "ENOTEMPTY" || code === "EEXIST") return false;
+				throw error;
+			}
+		});
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT") return true;
-		if (code === "ENOTEMPTY" || code === "EEXIST" || code === "EPERM" || code === "EBUSY") return false;
+		if (isMissingFile(error)) return true;
 		throw error;
 	}
 }
@@ -818,12 +771,9 @@ function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number): b
 	);
 	if (nowMs - newestKnownMtimeMs < STALE_EMPTY_CHANNEL_AGE_MS) return false;
 
-	const requestEntries = readDirectoryEntries(requestsDir);
-	if (!requestEntries || requestEntries.length > 0) return false;
-	const replyEntries = readDirectoryEntries(repliesDir);
-	if (!replyEntries || replyEntries.length > 0) return false;
-	const outboxEntries = readDirectoryEntries(outboxDir);
-	if (!outboxEntries || outboxEntries.length > 0) return false;
+	for (const dir of [requestsDir, repliesDir, outboxDir]) {
+		if (readDirectoryEntries(dir).length > 0) return false;
+	}
 
 	if (!removeEmptyDirectory(outboxDir)) return false;
 	if (!removeEmptyDirectory(requestsDir)) return false;
@@ -835,68 +785,55 @@ function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number): b
 /** Files of a peer channel older than any request may live: expired requests and replies of sessions that never open again. */
 function removeExpiredPeerFiles(channelDir: string, nowMs: number): void {
 	for (const dir of [REQUESTS_DIR, REPLIES_DIR, OUTBOX_DIR]) {
-		for (const entry of readDirectoryEntries(path.join(channelDir, dir)) ?? []) {
+		for (const entry of attemptFile(() => readDirectoryEntries(path.join(channelDir, dir))) ?? []) {
 			if (!entry.isFile()) continue;
 			const file = path.join(channelDir, dir, entry.name);
-			try {
-				if (nowMs - fs.statSync(file).mtimeMs <= PEER_FILE_RETENTION_MS) continue;
+			// A later pass tries a file that failed again; another runtime may take or remove one meanwhile.
+			attemptFile(() => {
+				if (nowMs - (fileMtimeMs(file) ?? nowMs) <= PEER_FILE_RETENTION_MS) return;
 				if (dir === REQUESTS_DIR && entry.name.endsWith(".json")) {
 					// A request written without `expiresAt` by other code waits however long it takes.
-					const expiresAt = (JSON.parse(fs.readFileSync(file, "utf-8")) as { expiresAt?: unknown }).expiresAt;
-					if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) continue;
+					const expiresAt = readJsonFile("read the supervisor request", file, (value) => value)?.expiresAt;
+					if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return;
 				}
-				fs.rmSync(file, { force: true });
-			} catch {
-				// Another runtime may take or remove the file meanwhile.
-			}
+				removeFile(file);
+			});
 		}
 	}
 }
 
 /** Addresses their sessions have not renewed for longer than any request lives, and the directories they leave empty. */
 export function cleanupExpiredPeerAddresses(nowMs = Date.now()): void {
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(PEER_ADDRESS_ROOT, { withFileTypes: true });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-		throw error;
-	}
-	for (const entry of entries) {
+	for (const entry of readDirectoryEntries(PEER_ADDRESS_ROOT)) {
 		if (!entry.isDirectory()) continue;
 		const dir = path.join(PEER_ADDRESS_ROOT, entry.name);
-		try {
-			// A session that has not started for that long is not opened by a question any more.
-			for (const file of peerAddressFiles(dir)) {
-				if (nowMs - fs.statSync(file).mtimeMs > PEER_FILE_RETENTION_MS) fs.rmSync(file, { force: true });
+		// A later pass looks again at a directory that failed.
+		attemptFile(() => {
+			for (const address of readDirectoryEntries(dir)) {
+				// A session that has not started for that long is not opened by a question any more; a temporary file that
+				// old was left by a start that died.
+				if (!address.isFile() || (!PEER_ADDRESS_FILE_PATTERN.test(address.name) && !address.name.endsWith(".tmp"))) continue;
+				const file = path.join(dir, address.name);
+				attemptFile(() => {
+					if (nowMs - (fileMtimeMs(file) ?? nowMs) > PEER_FILE_RETENTION_MS) removeFile(file);
+				});
 			}
 			// A start that finds the directory gone writes it again.
 			if (nowMs - directoryMtimeMs(dir) >= STALE_EMPTY_CHANNEL_AGE_MS) removeEmptyDirectory(dir);
-		} catch {
-			// Its session writes or drops its addresses meanwhile; a later pass looks again.
-		}
+		});
 	}
 }
 
 function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
-	let channelEntries: fs.Dirent[];
-	try {
-		channelEntries = fs.readdirSync(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
-		throw error;
-	}
-
 	let removed = 0;
-	for (const entry of channelEntries) {
+	for (const entry of readDirectoryEntries(SUPERVISOR_CHANNEL_ROOT)) {
 		if (!entry.isDirectory()) continue;
-		try {
+		// Cleanup is opportunistic; a channel that failed or has an active writer is picked up by a later pass.
+		attemptFile(() => {
 			const channelDir = path.join(SUPERVISOR_CHANNEL_ROOT, entry.name);
 			if (entry.name.startsWith("peer-")) removeExpiredPeerFiles(channelDir, nowMs);
 			if (removeStaleEmptySupervisorChannel(channelDir, nowMs)) removed++;
-		} catch {
-			// Cleanup is opportunistic; active writers can race with us and will be picked up by a later pass.
-		}
+		});
 	}
 	return removed;
 }
@@ -943,32 +880,9 @@ function clearForegroundSupervisorAttention(request: SupervisorRequest, pending:
 	remembered.child.updatedAt = updatedAt;
 }
 
+/** Remove a file of a request that is done: what the request came to stands, and later polls retry a failed removal. */
 function removeRequestFile(file: string): void {
-	try {
-		fs.rmSync(file, { force: true });
-	} catch {
-		// Request cleanup is best-effort; reply files and timeout errors remain authoritative.
-	}
-}
-
-/** Remove `file` if it is there; false when the removal failed. */
-function removeFileReported(file: string): boolean {
-	try {
-		fs.rmSync(file, { force: true });
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/** Whether `file` is surely gone: a stat failing otherwise than with ENOENT says no. */
-function fileGone(file: string): boolean {
-	try {
-		fs.statSync(file);
-		return false;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT";
-	}
+	removeFileEventually(file);
 }
 
 /** The name a receiver gives the file of a peer's message or note while it delivers it. */
@@ -984,12 +898,12 @@ function takePeerRequestFile(file: string): { file: string } | { gone: true } | 
 	if (path.basename(file).startsWith(TAKING_PREFIX)) return { file };
 	const taking = path.join(path.dirname(file), `${TAKING_PREFIX}${path.basename(file)}`);
 	try {
-		fs.renameSync(file, taking);
+		runFile("take the peer request", file, () => fs.renameSync(file, taking));
 		return { file: taking };
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { gone: true };
-		console.error(`Failed to take the peer request file ${file}; the next poll tries again:`, error);
-		return { retry: true };
+		if (isMissingFile(error)) return { gone: true };
+		if (error instanceof FileFailure) return { retry: true };
+		throw error;
 	}
 }
 
@@ -1018,9 +932,9 @@ function requestRunInactive(request: SupervisorRequest, state: SubagentState): b
 
 function requestLifecycle(request: PendingSupervisorRequest, state: SubagentState, now: number, runState: SubagentState): SupervisorRequestLifecycle {
 	if (!requestMatchesOwner(request, state)) return "wrong-session";
-	// A stat failing otherwise than with ENOENT keeps the request: a shown question stays, a taken message is delivered.
+	// A check failing otherwise than with ENOENT throws: the request stays as it is until a later poll can tell.
 	if (fileGone(request.requestFile)) return "missing";
-	if (request.expectsReply && fs.existsSync(replyPath(request.channelDir, request.id))) return "resolved";
+	if (request.expectsReply && !fileGone(replyPath(request.channelDir, request.id))) return "resolved";
 	// A peer's message or note expires too; a child's progress update never does.
 	// A message or note a receiver took before it died is delivered, however late.
 	const taken = path.basename(request.requestFile).startsWith(TAKING_PREFIX);
@@ -1036,8 +950,8 @@ function cleanupRequestLifecycle(request: PendingSupervisorRequest, lifecycle: S
 function refreshPendingRequests(pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, runState: (request: SupervisorRequest) => SubagentState): void {
 	const now = Date.now();
 	for (const request of pending.values()) {
-		const lifecycle = requestLifecycle(request, state, now, runState(request));
-		if (lifecycle === "pending") continue;
+		const lifecycle = attemptFile(() => requestLifecycle(request, state, now, runState(request)));
+		if (lifecycle === undefined || lifecycle === "pending") continue;
 		pending.delete(request.id);
 		onLifecycle(request, lifecycle);
 		cleanupRequestLifecycle(request, lifecycle);
@@ -1108,24 +1022,28 @@ function writeReply(request: PendingSupervisorRequest, message: string, refused 
 		// A reply after the expiry loses to it even before the sender notices, which then gets the expiry.
 		if (reply.createdAt > requestExpiresAt(request, reply.createdAt)) claimPeerReply(request.channelDir, request.id, "expired");
 		// A peer's question takes only the first reply: a cancellation or expiry written first turns this one away.
-		if (!createJsonExclusive(file, reply)) throw new Error(peerReplyRefusal(request.id, peerReplyEnd(readPeerReply(file, request.id))));
+		if (!createJsonDurably("write the peer reply", file, reply)) throw new Error(peerReplyRefusal(request.id, peerReplyEnd(readPeerReply(file, request.id))));
 	}
 	removeRequestFile(request.requestFile);
 	return reply;
 }
 
-/** A peer request whose sender is not verified reaches neither the model nor the code; a waiting sender gets the refusal. */
-function refusePeerRequest(request: PendingSupervisorRequest, reason: string): void {
-	if (!request.expectsReply) {
-		removeRequestFile(request.requestFile);
-		return;
+/**
+ * A peer request whose sender is not verified reaches neither the model nor the code; a waiting sender gets the refusal.
+ * False when the refusal could not be written: the request then stays for a later poll.
+ */
+function refusePeerRequest(request: PendingSupervisorRequest, reason: string): boolean {
+	if (request.expectsReply) {
+		try {
+			writeReply(request, `Request refused: the sender session could not be verified: ${reason}`, true);
+			return true;
+		} catch (error) {
+			if (error instanceof FileFailure) return false;
+			console.error(`Failed to refuse peer request ${request.id}:`, error);
+		}
 	}
-	try {
-		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`, true);
-	} catch (error) {
-		console.error(`Failed to refuse peer request ${request.id}:`, error);
-		removeRequestFile(request.requestFile);
-	}
+	removeRequestFile(request.requestFile);
+	return true;
 }
 
 function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
@@ -1291,8 +1209,11 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	 * question, or its expiry, goes to this session's code once as `subagent:peer-reply`, after a reload too.
 	 */
 	askPeer: (input: PeerSendInput) => string;
-	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`), after settling the finished ones. */
-	peerPending: (senderId: string) => PeerOutboxEntry[];
+	/**
+	 * The pending requests of the session `senderId` to its peers (RPC `peerPending`), after settling the finished ones;
+	 * entries that cannot be read go to `unreadable`.
+	 */
+	peerPending: (senderId: string, unreadable?: UnreadablePeerRequest[]) => PeerOutboxEntry[];
 	/** Cancel a pending request of the session `senderId` (RPC `peerCancel`). */
 	cancelPeer: (senderId: string, requestId: string) => PeerCancelResult;
 	/** Pi put a message into the history (`message_end`): a peer's question card there is shown. */
@@ -1351,8 +1272,6 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		}
 	};
 	let outboxPoller: ReturnType<typeof setInterval> | undefined;
-	/** Questions whose event this runtime emitted while their outbox file could not go yet: the event comes once. */
-	const emittedPeerReplies = new Set<string>();
 	/**
 	 * How requests of this session's code that left its outbox ended, so that a late `peerCancel` gets `invalid_state`;
 	 * kept while this runtime lives, a few dozen bytes each.
@@ -1364,8 +1283,6 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		settledPeerRequests.set(requestId, end);
 	};
 	const emitPeerReply = (entry: PeerOutboxEntry, reply: SupervisorReply): void => {
-		if (emittedPeerReplies.has(entry.requestId)) return;
-		emittedPeerReplies.add(entry.requestId);
 		const status = reply.expired ? "expired" : reply.refused ? "refused" : "replied";
 		const structured = entry.reason === "interview_request" && status === "replied" ? parseStructuredReply(reply.message) : undefined;
 		try {
@@ -1387,15 +1304,14 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		const requestFile = requestPath(channelDir, entry.requestId);
 		const outboxFile = outboxPath(senderId, entry.requestId);
 		if (cancelledPeerRequests.has(entry.requestId)) {
-			// Unlike `removeRequestFile`, a failure leaves the entry for the next round.
-			fs.rmSync(outboxFile, { force: true });
+			removeRequestFile(outboxFile);
 			cancelledPeerRequests.delete(entry.requestId);
 			removeRequestFile(requestFile);
 			return false;
 		}
 		if (entry.kind !== "ask") {
-			// The receiver takes a message or note by renaming its file; an expired one goes unread. A stat failing
-			// otherwise than with ENOENT leaves the request waiting.
+			// The receiver takes a message or note by renaming its file; an expired one goes unread. A check failing
+			// otherwise than with ENOENT throws and leaves the request waiting.
 			const waits = !fileGone(requestFile);
 			if (waits && now <= entry.expiresAt) return true;
 			removeRequestFile(requestFile);
@@ -1404,7 +1320,20 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			return false;
 		}
 		const replyFile = replyPath(channelDir, entry.requestId);
-		let reply = readPeerReply(replyFile, entry.requestId);
+		let reply: SupervisorReply | undefined;
+		try {
+			reply = readPeerReply(replyFile, entry.requestId);
+		} catch (error) {
+			// Nothing can replace a damaged reply: the question waits for its expiry, whose event then names the file.
+			if (!isDamagedFile(error) || now <= entry.expiresAt) throw error;
+			reply = {
+				type: "subagent.supervisor.reply",
+				requestId: entry.requestId,
+				createdAt: now,
+				message: `The request expired; its reply file is damaged: ${replyFile}`,
+				expired: true,
+			};
+		}
 		// A reply that came first wins over the expiry. A question whose request file is gone without a reply was never
 		// written, as when the sender died while sending it: nobody would ever answer it, so it expires now.
 		if (!reply && (now > entry.expiresAt || fileGone(requestFile))) {
@@ -1414,20 +1343,16 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		// The event comes before the question leaves the outbox, so that a runtime dying in between loses nothing;
 		// a cancellation cut short before its end gets no event, as `peerCancel` already answered.
 		if (!reply.cancelled) emitPeerReply(entry, reply);
-		// Unlike `removeRequestFile`, a failure leaves the question for the next round, without a second event.
-		fs.rmSync(outboxFile, { force: true });
-		emittedPeerReplies.delete(entry.requestId);
 		if (!reply.cancelled) rememberSettled(entry.requestId, reply.expired ? "expired" : "answered");
+		// An entry that could not go is hidden from now on, so the event comes once.
 		if (reply.cancelled || reply.expired) {
+			removeRequestFile(outboxFile);
 			// The receiver removes the marker; the request goes in case the receiver never takes it.
 			removeRequestFile(requestFile);
-			return false;
-		}
-		// Only the asking session reads a peer's reply, so its file goes once the code has it.
-		try {
-			fs.rmSync(replyFile, { force: true });
-		} catch (error) {
-			console.error(`Failed to remove the peer reply file ${replyFile}:`, error);
+		} else {
+			// Only the asking session reads a peer's reply, so its file goes once the code has it, but not while the
+			// entry stays: a restarted process then repeats the event as it was.
+			removeFileEventually(outboxFile, replyFile);
 		}
 		return false;
 	};
@@ -1437,16 +1362,19 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		let waiting = 0;
 		if (senderId) {
 			const now = Date.now();
-			for (const entry of listPeerOutbox(senderId)) {
+			// A failed read of the outbox keeps it followed for the next tick.
+			const entries = attemptFile(() => listPeerOutbox(senderId));
+			if (!entries) return;
+			for (const entry of entries) {
 				try {
 					if (settleOutboxEntry(senderId, entry, now)) waiting++;
 				} catch (error) {
 					waiting++;
-					console.error(`Failed to follow the peer request ${entry.requestId}:`, error);
+					if (!(error instanceof FileFailure)) console.error(`Failed to follow the peer request ${entry.requestId}:`, error);
 				}
 			}
 		}
-		// A failed read of the outbox, or an entry that could not be read, keeps it followed for the next tick.
+		// An entry that could not be read keeps the outbox followed for the next tick.
 		if (waiting === 0 && outboxPoller && (!senderId || peerOutboxEmpty(senderId))) {
 			timers.clearInterval(outboxPoller);
 			outboxPoller = undefined;
@@ -1465,7 +1393,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 	};
 	const startOutboxPoller = (): void => {
 		if (outboxPoller) return;
-		outboxPoller = timers.setInterval(followOutbox, PEER_REPLY_POLL_MS);
+		outboxPoller = timers.setInterval(() => filePass(followOutbox), PEER_REPLY_POLL_MS);
 		outboxPoller.unref?.();
 	};
 	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
@@ -1501,7 +1429,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		// A peer's question gone by its sender's cancellation or by expiry turns a later reply away with the reason.
 		if (lifecycle === "expired") rememberPeerEnd(request.id, "expired");
 		if (lifecycle !== "missing" && lifecycle !== "resolved") return;
-		const end = peerReplyEnd(readPeerReply(replyPath(request.channelDir, request.id), request.id));
+		const end = peerReplyEnd(attemptFile(() => readPeerReply(replyPath(request.channelDir, request.id), request.id)));
 		if (end !== "answered") rememberPeerEnd(request.id, end);
 	};
 	const getSupervisorRequestState = (event: ControlEvent): SupervisorRequestState => {
@@ -1556,19 +1484,12 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		const nowMs = Date.now();
 		if (nowMs - lastStaleCleanupAt < STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS) return;
 		lastStaleCleanupAt = nowMs;
-		try {
-			cleanupStaleEmptySupervisorChannels(nowMs);
-		} catch {
-			// Supervisor delivery must not fail because best-effort temp cleanup failed.
-		}
+		// Supervisor delivery must not fail because temp cleanup failed: the next pass tries again.
+		attemptFile(() => cleanupStaleEmptySupervisorChannels(nowMs));
 		// One pass per process: the runtimes of a daemon share the addresses.
 		if (nowMs - lastPeerAddressCleanupAt < PEER_ADDRESS_CLEANUP_INTERVAL_MS) return;
 		lastPeerAddressCleanupAt = nowMs;
-		try {
-			cleanupExpiredPeerAddresses(nowMs);
-		} catch {
-			// As above.
-		}
+		attemptFile(() => cleanupExpiredPeerAddresses(nowMs));
 	};
 
 	/** Markers of questions their senders cancelled or let expire in this session's channel: the question goes, a later reply is turned away. */
@@ -1576,11 +1497,11 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		const ownerId = state.supervisorOwnerSessionId;
 		if (!ownerId || deps.getChannelDirs) return;
 		const channelDir = resolvePeerChannelDir(ownerId);
-		for (const entry of readDirectoryEntries(path.join(channelDir, REPLIES_DIR)) ?? []) {
+		for (const entry of attemptFile(() => readDirectoryEntries(path.join(channelDir, REPLIES_DIR))) ?? []) {
 			if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
 			const file = path.join(channelDir, REPLIES_DIR, entry.name);
 			const requestId = entry.name.slice(0, -".json".length);
-			const marker = readPeerReply(file, requestId);
+			const marker = attemptFile(() => readPeerReply(file, requestId));
 			if (!marker || (!marker.cancelled && !marker.expired)) continue;
 			const request = pending.get(requestId);
 			if (request) {
@@ -1589,12 +1510,12 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			}
 			rememberPeerEnd(requestId, peerReplyEnd(marker));
 			// The marker stays while the request does, so that a runtime of this session to come still turns it away.
-			if (removeFileReported(requestPath(channelDir, requestId))) removeRequestFile(file);
+			removeFileEventually(requestPath(channelDir, requestId), file);
 		}
 	};
 
 	const poll = (): void => {
-		cleanupStaleChannelsIfDue();
+		filePass(cleanupStaleChannelsIfDue);
 		// Only display notifications require a live UI context, not request registration.
 		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
 		sweepPeerEndMarkers();
@@ -1607,7 +1528,10 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 				if (path.basename(file).startsWith(TAKING_PREFIX)) removeRequestFile(file);
 				continue;
 			}
-			const request = parseRequestFile(file, channelDir);
+			// A leftover is done with: a runtime to come must not take it again.
+			if (isLeftoverFile(file)) continue;
+			// A request that cannot be read or is damaged stays where it is and does not hide the others.
+			const request = attemptFile(() => parseRequestFile(file, channelDir));
 			// A question its sender ended stays out, also while its file could not go.
 			if (request && requestMatchesOwner(request, state) && !endedPeerRequests.has(request.id)) taken.push(request);
 		}
@@ -1616,7 +1540,8 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		taken.sort((left, right) => sentAt(left) - sentAt(right));
 		for (const request of taken) {
 			const file = request.requestFile;
-			const lifecycle = requestLifecycle(request, state, now, runState(request));
+			const lifecycle = attemptFile(() => requestLifecycle(request, state, now, runState(request)));
+			if (lifecycle === undefined) continue;
 			if (lifecycle !== "pending") {
 				seenFiles.add(file);
 				observeRequestLifecycle(request, lifecycle);
@@ -1632,7 +1557,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 						seenFiles.delete(file);
 						continue;
 					}
-					refusePeerRequest(request, verified.error);
+					if (!refusePeerRequest(request, verified.error)) seenFiles.delete(file);
 					continue;
 				}
 				request.peer = verified.sender;
@@ -1714,11 +1639,15 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		}
 		channels?.retire?.();
 	};
+	/** A poll no caller waits for: channels that cannot be read are logged, and the next poll tries again. */
+	const pollInBackground = (): void => {
+		attemptFile(() => filePass(poll));
+	};
 
 	const startPolling = (): void => {
 		if (poller) return;
 		poller = timers.setInterval(() => {
-			poll();
+			pollInBackground();
 			if (!useNativeWatcher() && (platform === "darwin" || deps.getChannelDirs) && !hasTransportDemand()) {
 				if (poller) timers.clearInterval(poller);
 				poller = undefined;
@@ -1730,14 +1659,14 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		if (safetyPoller) return;
 		safetyPoller = timers.setInterval(() => {
 			watchExistingRequestDirs();
-			poll();
+			pollInBackground();
 		}, CHANNEL_SAFETY_POLL_MS);
 		safetyPoller.unref?.();
 	};
 	const watchRequestDir = (requestsDir: string): void => {
 		if (requestWatchers.has(requestsDir)) return;
 		try {
-			const watcher = watch(requestsDir, () => poll());
+			const watcher = watch(requestsDir, () => pollInBackground());
 			watcher.on("error", () => {
 				try { watcher.close(); } catch {}
 				requestWatchers.delete(requestsDir);
@@ -1768,7 +1697,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			deferredWatcherRefresh = undefined;
 			if (!started) return;
 			watchExistingRequestDirs();
-			poll();
+			pollInBackground();
 		});
 		deferredWatcherRefresh.unref?.();
 	};
@@ -1780,11 +1709,14 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			if (input.senderId) startOutboxPoller();
 			return requestId;
 		},
-		peerPending: (senderId) => {
-			if (senderId === state.supervisorOwnerSessionId) followOutbox();
-			const entries = listPeerOutbox(senderId);
+		peerPending: (senderId, unreadable) => {
+			const own = senderId === state.supervisorOwnerSessionId;
+			if (own) followOutbox();
+			const list = () => listPeerOutbox(senderId, unreadable);
+			// The round above has read the outbox of this session: its failures get no second retries and line.
+			const entries = own ? filePass(list) : list();
 			// Requests another runtime of this session queued are followed from now on, an entry not readable for now included.
-			if (senderId === state.supervisorOwnerSessionId && !peerOutboxEmpty(senderId)) startOutboxPoller();
+			if (own && !filePass(() => peerOutboxEmpty(senderId))) startOutboxPoller();
 			return entries;
 		},
 		// No settling first: a reply already there must make the cancellation fail, not vanish into the event.
@@ -1840,7 +1772,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 		},
 		activateTransport: () => {
 			if (!started) return;
-			poll();
+			pollInBackground();
 			if (!useNativeWatcher() && hasTransportDemand()) startPolling();
 		},
 		findPendingAsks: (target) => {
@@ -1854,25 +1786,26 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			}
 			const now = Date.now();
 			return files.filter(file => file.endsWith(".json")).flatMap(file => {
-				const request = parseRequestFile(path.join(channelDir, REQUESTS_DIR, file), channelDir);
+				const request = attemptFile(() => parseRequestFile(path.join(channelDir, REQUESTS_DIR, file), channelDir));
+				// A request whose files cannot be checked for now still waits.
 				return request?.expectsReply && request.runId === target.runId
 					&& request.agent === target.agent && request.childIndex === target.childIndex
-					&& requestLifecycle(request, state, now, runState(request)) === "pending" ? [request.id] : [];
+					&& (attemptFile(() => requestLifecycle(request, state, now, runState(request))) ?? "pending") === "pending" ? [request.id] : [];
 			}).sort();
 		},
 		hasPendingRequests: () => {
 			if (!started) return false;
-			poll();
+			pollInBackground();
 			return pending.size > 0;
 		},
 		start: () => {
 			if (started) return;
 			started = true;
 			registerParentTools();
-			poll();
+			pollInBackground();
 			// Requests of this session's code that outlived its last runtime are followed again.
 			const ownerId = state.supervisorOwnerSessionId;
-			if (ownerId && !fileGone(peerOutboxDir(ownerId)) && !peerOutboxEmpty(ownerId)) startOutboxPoller();
+			if (ownerId && filePass(() => !attemptFile(() => fileGone(peerOutboxDir(ownerId))) && !peerOutboxEmpty(ownerId))) startOutboxPoller();
 			if (deps.getChannelDirs) return; // Child polling starts only after a descendant launch.
 			try {
 				fs.mkdirSync(SUPERVISOR_CHANNEL_ROOT, { recursive: true });
@@ -1883,7 +1816,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 				watchExistingRequestDirs();
 				rootWatcher = watch(SUPERVISOR_CHANNEL_ROOT, () => {
 					watchExistingRequestDirs();
-					poll();
+					pollInBackground();
 					scheduleWatcherRefresh();
 				});
 				rootWatcher.on("error", startPolling);
@@ -1913,7 +1846,6 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 			deferredWatcherRefresh = undefined;
 			if (outboxPoller) timers.clearInterval(outboxPoller);
 			outboxPoller = undefined;
-			emittedPeerReplies.clear();
 			settledPeerRequests.clear();
 			endedPeerRequests.clear();
 			peerCardsInQueue.clear();

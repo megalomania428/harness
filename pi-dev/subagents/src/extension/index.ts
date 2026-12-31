@@ -783,7 +783,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			}
 			return requestId;
 		},
-		peerPending: (senderId) => supervisorChannel.peerPending(senderId),
+		peerPending: (senderId, unreadable) => supervisorChannel.peerPending(senderId, unreadable),
 		peerCancel: (senderId, requestId) => supervisorChannel.cancelPeer(senderId, requestId),
 	});
 

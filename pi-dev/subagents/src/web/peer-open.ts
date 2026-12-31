@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DamagedFile, isDamagedFile, isMissingFile, runFileAsync } from "../shared/durable-files.ts";
 import { piWebErrorText, type PiWebDaemon, type PiWebResponse } from "./daemon.ts";
 import { allocateWebChildSessionFile, SESSION_VERSION } from "./policy.ts";
 
@@ -96,21 +97,36 @@ function preparePeerSessionFile(input: {
 
 /**
  * Whether the opener's file starts with its own header. A write that failed half way, as on
- * ENOSPC, leaves an empty or cut file that Pi never writes again.
+ * ENOSPC, leaves an empty or cut file that Pi never writes again. Throws when the file
+ * cannot be read, so that a whole file is never written over.
  */
-function startsWithOwnHeader(opener: PeerOpener): boolean {
-  let fd: number | undefined;
+async function startsWithOwnHeader(opener: PeerOpener): Promise<boolean> {
+  const file = opener.sessionFile;
   try {
-    fd = fs.openSync(opener.sessionFile, "r");
-    const head = Buffer.alloc(65536);
-    const size = fs.readSync(fd, head, 0, head.length, 0);
-    const line = head.subarray(0, size).toString("utf8").split("\n", 1)[0] ?? "";
+    return await runFileAsync("read the session file header", file, () => {
+      const fd = fs.openSync(file, "r");
+      try {
+        const head = Buffer.alloc(65536);
+        const size = fs.readSync(fd, head, 0, head.length, 0);
+        const line = head.subarray(0, size).toString("utf8").split("\n", 1)[0] ?? "";
+        if (!isHeaderOf(line, opener.sessionId)) throw new DamagedFile("no header of its session");
+        return true;
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+  } catch (error) {
+    if (isMissingFile(error) || isDamagedFile(error)) return false;
+    throw error;
+  }
+}
+
+function isHeaderOf(line: string, sessionId: string): boolean {
+  try {
     const header = JSON.parse(line) as { type?: unknown; id?: unknown } | null;
-    return header?.type === "session" && header.id === opener.sessionId;
+    return header?.type === "session" && header.id === sessionId;
   } catch {
     return false;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 
@@ -134,8 +150,8 @@ export async function openWebPeerSession(input: {
         + "lists sessions of such workspaces only; no peer session was opened.",
     );
   }
-  if (!startsWithOwnHeader(opener)) opener.persist();
-  if (!startsWithOwnHeader(opener)) {
+  if (!(await startsWithOwnHeader(opener))) opener.persist();
+  if (!(await startsWithOwnHeader(opener))) {
     throw new Error(
       `The session file of this session could not be written out (${opener.sessionFile});`
         + " no peer session was opened.",

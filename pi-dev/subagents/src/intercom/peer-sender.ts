@@ -1,5 +1,17 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+	attemptFile,
+	DamagedFile,
+	fileFailure,
+	FileFailure,
+	fileGone,
+	isDamagedFile,
+	isMissingFile,
+	removeFile,
+	reportDamagedFile,
+	runFile,
+} from "../shared/durable-files.ts";
 
 /** A session as its Pi session file header names it. */
 export interface PeerSessionLink {
@@ -25,6 +37,7 @@ export interface PeerSender extends PeerSessionLink {
 
 export const MAX_PEER_PARENT_LINKS = 32;
 const MAX_HEADER_BYTES = 64 * 1024;
+const HEADER_READ = "read the session file header";
 /** Keeps the model's text bounded however long the header fields are; Linux paths fit (PATH_MAX). */
 const MAX_SENDER_FIELD_CHARS = 4096;
 
@@ -37,52 +50,60 @@ interface SessionHeader {
 
 type HeaderRead = { header: SessionHeader } | { error: "missing" | "unreadable"; detail: string; transient?: true };
 
-/** Codes of a failure that passes: a request whose sender cannot be read for now waits instead of being refused. */
-const TRANSIENT_READ_CODES = new Set(["EIO", "EMFILE", "ENFILE", "EAGAIN", "EBUSY", "EINTR"]);
-
-function unreadable(detail: string, code: string): HeaderRead {
-	return { error: "unreadable", detail, ...(TRANSIENT_READ_CODES.has(code) ? { transient: true as const } : {}) };
-}
-
-function errorCode(error: unknown): string {
-	return (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
-}
-
-function readSessionHeader(file: string): HeaderRead {
-	let fd: number;
+/**
+ * A failure to read, unlike a missing file or a wrong header, is `transient`: the request waits instead of being refused.
+ * A wrong header is logged as damage, except in a `partial` file, which Pi may not have written whole yet.
+ */
+function readSessionHeader(file: string, partial = false): HeaderRead {
+	const what = partial ? "check the session file header" : HEADER_READ;
 	try {
-		// Non-blocking, so a FIFO named like a session file cannot hang the poll.
-		fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+		return runFile(what, file, (): HeaderRead => {
+			const read = readHeaderOnce(file);
+			if (typeof read !== "string") {
+				reportDamagedFile(HEADER_READ, file, undefined);
+				return { header: read };
+			}
+			if (!partial) throw new DamagedFile(read);
+			return { error: "unreadable", detail: read };
+		});
 	} catch (error) {
-		const code = errorCode(error);
-		if (code === "ENOENT" || code === "ENOTDIR") return { error: "missing", detail: "does not exist" };
-		return unreadable(`cannot be opened (${code})`, code);
+		if (isMissingFile(error)) return { error: "missing", detail: "does not exist" };
+		if (!(error instanceof FileFailure)) throw error;
+		if (isDamagedFile(error)) return { error: "unreadable", detail: (error.cause as DamagedFile).message };
+		return { error: "unreadable", detail: `cannot be read (${error.code})`, transient: true };
 	}
+}
+
+/** The header of `file`, or what is wrong with its content. */
+function readHeaderOnce(file: string): SessionHeader | string {
+	const noHeader = "does not start with a session header";
+	// Non-blocking, so a FIFO named like a session file cannot hang the poll.
+	const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
 	try {
-		if (!fs.fstatSync(fd).isFile()) return { error: "unreadable", detail: "is not a regular file" };
+		if (!fs.fstatSync(fd).isFile()) return "is not a regular file";
 		const buffer = Buffer.alloc(MAX_HEADER_BYTES);
 		const length = fs.readSync(fd, buffer, 0, MAX_HEADER_BYTES, 0);
 		const text = buffer.subarray(0, length).toString("utf-8");
 		const end = text.indexOf("\n");
-		if (end < 0 && length === MAX_HEADER_BYTES) return { error: "unreadable", detail: "does not start with a session header" };
+		if (end < 0 && length === MAX_HEADER_BYTES) return noHeader;
 		const parsed = JSON.parse((end < 0 ? text : text.slice(0, end)).replace(/\r$/, "")) as Record<string, unknown> | null;
 		if (!parsed || typeof parsed !== "object" || parsed.type !== "session" || typeof parsed.id !== "string" || !parsed.id || typeof parsed.cwd !== "string") {
-			return { error: "unreadable", detail: "does not start with a session header" };
+			return noHeader;
 		}
 		const parentSession = parsed.parentSession === undefined
 			? undefined
 			: typeof parsed.parentSession === "string" && parsed.parentSession ? parsed.parentSession : null;
-		return { header: { id: parsed.id, cwd: parsed.cwd, ...(parentSession !== undefined ? { parentSession } : {}) } };
+		return { id: parsed.id, cwd: parsed.cwd, ...(parentSession !== undefined ? { parentSession } : {}) };
 	} catch (error) {
-		if (error instanceof SyntaxError) return { error: "unreadable", detail: "does not start with a session header" };
-		return unreadable(`cannot be read (${errorCode(error)})`, errorCode(error));
+		if (error instanceof SyntaxError) return noHeader;
+		throw error;
 	} finally {
 		fs.closeSync(fd);
 	}
 }
 
 function startsWithHeader(sessionFile: string, sessionId: string): boolean {
-	const read = readSessionHeader(sessionFile);
+	const read = readSessionHeader(sessionFile, true);
 	return !("error" in read) && read.header.id === sessionId;
 }
 
@@ -90,9 +111,10 @@ function startsWithHeader(sessionFile: string, sessionId: string): boolean {
 function leftByWriteOut(sessionFile: string, sessionId: string, existed: boolean): boolean {
 	if (!existed) return true;
 	try {
-		if (fs.statSync(sessionFile).size === 0) return true;
-	} catch {
-		return false;
+		if (runFile("check the session file", sessionFile, () => fs.statSync(sessionFile).size) === 0) return true;
+	} catch (error) {
+		if (isMissingFile(error)) return false;
+		throw error;
 	}
 	return startsWithHeader(sessionFile, sessionId);
 }
@@ -104,17 +126,24 @@ function leftByWriteOut(sessionFile: string, sessionId: string, existed: boolean
 export function ensureSessionFileWritten(sessionManager: object, sessionFile: string, sessionId: string): boolean {
 	const manager = sessionManager as { _rewriteFile?: () => void; flushed?: boolean };
 	if (manager.flushed !== true && typeof manager._rewriteFile === "function") {
-		fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
-		const existed = fs.existsSync(sessionFile);
+		const sessionDir = path.dirname(sessionFile);
+		runFile("create the session directory", sessionDir, () => fs.mkdirSync(sessionDir, { recursive: true }));
+		const what = "write out the session file";
 		try {
-			manager._rewriteFile();
+			runFile(what, sessionFile, () => {
+				const existed = !fileGone(sessionFile);
+				try {
+					manager._rewriteFile?.();
+				} catch (error) {
+					// The write error matters more than a failed cleanup, which is logged.
+					attemptFile(() => {
+						if (leftByWriteOut(sessionFile, sessionId, existed)) removeFile(sessionFile);
+					});
+					throw error;
+				}
+			});
 		} catch (error) {
-			try {
-				if (leftByWriteOut(sessionFile, sessionId, existed)) fs.rmSync(sessionFile, { force: true });
-			} catch {
-				// The write error below matters more than the cleanup.
-			}
-			throw error;
+			throw fileFailure(what, sessionFile, error);
 		}
 		manager.flushed = true;
 	}

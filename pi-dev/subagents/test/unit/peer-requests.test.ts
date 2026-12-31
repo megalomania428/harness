@@ -8,6 +8,7 @@ import { afterEach, describe, it } from "node:test";
 import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir, sendPeerRequest } from "../../src/intercom/native-supervisor-channel.ts";
 import { ensureSessionFileWritten, MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
 import { PEER_NOTE_ENTRY_TYPE, PEER_REQUEST_MESSAGE_TYPE, SUPERVISOR_REPLY_ENTRY_TYPE } from "../../src/intercom/supervisor-ui.ts";
+import { removeFileEventually, removeLeftoverFiles, reportDamagedFile } from "../../src/shared/durable-files.ts";
 import { SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
 
 const cleanup: string[] = [];
@@ -115,13 +116,24 @@ function manualTimers() {
 	const timers = {
 		setInterval: (callback: () => void) => {
 			ticks.push(callback);
-			return { unref: () => {} };
+			return { callback, unref: () => {} };
 		},
-		clearInterval: () => {},
+		clearInterval: (handle?: { callback: () => void }) => {
+			const index = handle ? ticks.indexOf(handle.callback) : -1;
+			if (index >= 0) ticks.splice(index, 1);
+		},
 		setImmediate,
 		clearImmediate,
 	};
-	return { ticks, timers: timers as never, tick: () => { for (const callback of ticks) callback(); } };
+	return { ticks, timers: timers as never, tick: () => { for (const callback of [...ticks]) callback(); } };
+}
+
+/** As in a process that has just started: the memory of the file operations is gone, its timer with it. */
+function forgetFileMemory(): void {
+	const slot = globalThis as unknown as Record<symbol, { leftoverTimer?: ReturnType<typeof setInterval> } | undefined>;
+	const key = Symbol.for("pi-subagents.durable-files.v1");
+	clearInterval(slot[key]?.leftoverTimer);
+	delete slot[key];
 }
 
 function writePeerRequest(input: { to: string; channelOf?: string; sender?: unknown; reason?: "need_decision" | "interview_request" | "progress_update"; extra?: Record<string, unknown> }): { id: string; requestFile: string; replyFile: string } {
@@ -679,7 +691,7 @@ describe("pending peer requests", () => {
 		events.filter((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT);
 	const replyTool = (tools: Tool[]) => tools.find((tool) => tool.name === "subagent_supervisor")!;
 	/** Make `fs[name]` throw `code` for the paths `fails` picks, in every module, until the returned restore runs. */
-	const failFs = (name: "rmSync" | "linkSync" | "readFileSync" | "openSync", code: string, fails: (file: string) => boolean) => {
+	const failFs = (name: "rmSync" | "linkSync" | "mkdirSync" | "readFileSync" | "openSync" | "readdirSync", code: string, fails: (file: string) => boolean) => {
 		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
 		const original = object[name];
 		object[name] = (...args: unknown[]) => {
@@ -1182,7 +1194,10 @@ describe("pending peer requests", () => {
 
 			const secondId = ask("Two");
 			const showSecond = hide(secondId);
-			assert.deepEqual(asker.channel.peerPending(sessionId), []);
+			const unreadable: Array<{ file: string; error: string }> = [];
+			assert.deepEqual(asker.channel.peerPending(sessionId, unreadable), []);
+			const hidden = path.join(outboxDir, `${secondId}.json`);
+			assert.deepEqual(unreadable, [{ file: hidden, error: `Could not read the pending peer request: ${hidden} (damaged: not JSON)` }]);
 			showSecond();
 			await answer(secondId, "B");
 			clock.tick();
@@ -1253,6 +1268,7 @@ describe("pending peer requests", () => {
 			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`)), false, "the receiver removed the marker");
 			clock.tick();
 			assert.equal(peerReplies(asker.events).length, 0, "a cancelled question has no event");
+			removeLeftoverFiles();
 			assert.equal(fs.existsSync(entryFile), false);
 			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
 		} finally {
@@ -1262,7 +1278,7 @@ describe("pending peer requests", () => {
 		}
 	});
 
-	it("ends questions by rename where hard links fail with EISDIR, as on Windows without NTFS", async () => {
+	it("fails to end a question where the file system has no hard links, naming the path, and keeps it pending", async () => {
 		const dir = tempDir();
 		const sender = writeSession(dir);
 		const clock = manualTimers();
@@ -1275,6 +1291,14 @@ describe("pending peer requests", () => {
 			const answeredId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "One", ask: { reason: "need_decision" } });
 			const cancelledId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Two", ask: { reason: "need_decision" } });
 			target.channel.start();
+			const unsupported = /hard links are not supported by the file system of .*replies.* \(EISDIR\)/;
+			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: answeredId, message: "Done" }), unsupported);
+			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, cancelledId), unsupported);
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events), []);
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [answeredId, cancelledId]);
+			assert.deepEqual(fs.readdirSync(path.join(channelDir, "replies")), [], "no temporary file stays");
+			restore();
 			await replyTool(target.tools).execute("call", { action: "reply", replyTo: answeredId, message: "Done" });
 			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "cancelled");
 			clock.tick();
@@ -1376,7 +1400,7 @@ describe("pending peer requests", () => {
 		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
 		let restore = failFs("readFileSync", "EIO", (file) => file === entryFile);
 		try {
-			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), /Failed to read the pending peer request/);
+			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), (error: Error) => error.message === `Could not read the pending peer request: ${entryFile} (EIO)`);
 			restore();
 			restore = () => {};
 			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled", "the request was still there to cancel");
@@ -1384,6 +1408,114 @@ describe("pending peer requests", () => {
 			restore();
 			asker.channel.dispose();
 			target.channel.dispose();
+		}
+	});
+
+	it("keeps a question with a damaged reply until its expiry, whose event names the file", (t) => {
+		const errors = t.mock.method(console, "error", () => {});
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const to = `session-${randomUUID()}`;
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
+		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const replyFile = path.join(resolvePeerChannelDir(to), "replies", `${requestId}.json`);
+		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
+		fs.writeFileSync(replyFile, "{");
+		try {
+			clock.tick();
+			clock.tick();
+			assert.deepEqual(peerReplies(asker.events), []);
+			const damaged = `[pi-subagents] Could not read the peer reply: ${replyFile} (damaged: not JSON)`;
+			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [damaged], "the rounds log it once");
+			const restore = failFs("readFileSync", "EIO", (file) => file === replyFile);
+			try {
+				clock.tick();
+			} finally {
+				restore();
+			}
+			clock.tick();
+			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [damaged, `[pi-subagents] Could not read the peer reply: ${replyFile} (EIO)`], "a failure between does not log the damage again");
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [requestId]);
+			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), /\(damaged: not JSON\)/);
+			const entry = JSON.parse(fs.readFileSync(entryFile, "utf-8")) as Record<string, unknown>;
+			fs.writeFileSync(entryFile, JSON.stringify({ ...entry, expiresAt: Date.now() - 1 }));
+			clock.tick();
+			const [event] = peerReplies(asker.events);
+			assert.deepEqual([event?.data.requestId, event?.data.status, event?.data.message], [requestId, "expired", `The request expired; its reply file is damaged: ${replyFile}`]);
+			assert.deepEqual([fs.existsSync(entryFile), fs.existsSync(replyFile)], [false, true], "only the damaged file stays");
+		} finally {
+			asker.channel.dispose();
+		}
+	});
+
+	it("does not repeat at start the retries and the line of an outbox that keeps failing to be read", async (t) => {
+		const errors = t.mock.method(console, "error", () => {});
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const sessionId = `session-${randomUUID()}`;
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(sessionId), resolvePeerChannelDir(target.sessionId));
+		const outboxDir = path.join(resolvePeerChannelDir(sessionId), "outbox");
+		const asker = receiver({ sessionId, timers: manualTimers().timers });
+		const clock = manualTimers();
+		const reloaded = receiver({ sessionId, timers: clock.timers });
+		let restore = () => {};
+		try {
+			const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: sessionId, message: "Decide", ask: { reason: "need_decision" } });
+			let attempts = 0;
+			restore = failFs("readdirSync", "EIO", (file) => file === outboxDir && ++attempts > 0);
+			asker.channel.dispose();
+			reloaded.channel.start();
+			clock.tick();
+			clock.tick();
+			assert.equal(attempts, 7, "the cleanup of the first pass retries, then the start and each tick try once");
+			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [`[pi-subagents] Could not read the directory: ${outboxDir} (EIO)`]);
+			restore();
+			restore = () => {};
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
+			clock.tick();
+			assert.deepEqual(peerReplies(reloaded.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "replied"]]);
+		} finally {
+			restore();
+			asker.channel.dispose();
+			reloaded.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("tries a removal that keeps failing once a round and logs it once, then removes the file", (t) => {
+		const errors = t.mock.method(console, "error", () => {});
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const asker = receiver({ timers: manualTimers().timers });
+		const to = `session-${randomUUID()}`;
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
+		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const requestFile = path.join(resolvePeerChannelDir(to), "requests", `${requestId}.json`);
+		let attempts = 0;
+		const fails = (file: string) => file === requestFile && ++attempts > 0;
+		let restore = failFs("rmSync", "EBUSY", fails);
+		try {
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled", "the cancellation stands");
+			assert.equal(attempts, 4, "the cancellation itself retries");
+			removeLeftoverFiles();
+			removeLeftoverFiles();
+			assert.equal(attempts, 6, "a later round tries once");
+			restore();
+			restore = failFs("rmSync", "EACCES", fails);
+			removeLeftoverFiles();
+			assert.equal(attempts, 10, "another code is a new failure with its own retries");
+			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), ["EBUSY", "EACCES"].map((code) => `[pi-subagents] Could not remove the file: ${requestFile} (${code})`));
+			restore();
+			restore = () => {};
+			removeLeftoverFiles();
+			assert.equal(fs.existsSync(requestFile), false);
+		} finally {
+			restore();
+			asker.channel.dispose();
 		}
 	});
 
@@ -1465,4 +1597,217 @@ describe("pending peer requests", () => {
 			}
 		});
 	}
+
+	it("shares failures, damage, leftovers and their timer with a second copy of the module", async (t) => {
+		forgetFileMemory();
+		const specifier = new URL("../../src/shared/durable-files.ts?copy", import.meta.url).href;
+		const copy = await import(specifier) as typeof import("../../src/shared/durable-files.ts");
+		const errors = t.mock.method(console, "error", () => {});
+		const intervals = t.mock.method(globalThis, "setInterval");
+		const dir = tempDir();
+		const [left, other, broken] = ["left.json", "other.json", "broken.json"].map((name) => path.join(dir, name)) as [string, string, string];
+		fs.writeFileSync(left, "{}");
+		fs.writeFileSync(other, "{}");
+		let restore = failFs("rmSync", "EBUSY", (file) => file === left || file === other);
+		try {
+			removeFileEventually(left);
+			reportDamagedFile("read the file", broken, "not JSON");
+			assert.equal(copy.isLeftoverFile(left), true);
+			copy.removeLeftoverFiles();
+			copy.reportDamagedFile("read the file", broken, "not JSON");
+			copy.removeFileEventually(other);
+			assert.equal(intervals.mock.callCount(), 1, "one timer for the process");
+			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [
+				`[pi-subagents] Could not remove the file: ${left} (EBUSY)`,
+				`[pi-subagents] Could not read the file: ${broken} (damaged: not JSON)`,
+				`[pi-subagents] Could not remove the file: ${other} (EBUSY)`,
+			]);
+			restore();
+			restore = () => {};
+			copy.removeLeftoverFiles();
+			assert.deepEqual(fs.readdirSync(dir), []);
+		} finally {
+			restore();
+		}
+	});
+
+	it("does not take again an answered question or a delivered message whose file cannot go", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "once", delivery: { kind: "message" } });
+		const restore = failFs("rmSync", "EBUSY", (file) => file.startsWith(`${requestsDir}${path.sep}`));
+		let next: ReturnType<typeof receiver> | undefined;
+		try {
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
+			clock.tick();
+			assert.equal(peerReplies(asker.events).length, 1, "the sender took the reply and removed its file");
+			target.channel.dispose();
+			next = receiver({ sessionId: target.sessionId });
+			next.channel.start();
+			assert.deepEqual([next.sent.length, next.events.length, next.channel.pending.size], [0, 0, 0]);
+		} finally {
+			restore();
+			removeLeftoverFiles();
+			asker.channel.dispose();
+			(next ?? target).channel.dispose();
+		}
+	});
+
+	it("keeps the reply while the outbox entry stays, so a restarted process repeats the same event", async () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const clock = manualTimers();
+		const asker = receiver({ timers: clock.timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
+		const replyFile = path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`);
+		const restore = failFs("rmSync", "EBUSY", (file) => file === entryFile);
+		const again = manualTimers();
+		let restarted: ReturnType<typeof receiver> | undefined;
+		try {
+			target.channel.start();
+			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
+			clock.tick();
+			assert.equal(fs.existsSync(replyFile), true, "the reply stays while the entry does");
+			asker.channel.dispose();
+			forgetFileMemory();
+			restore();
+			restarted = receiver({ sessionId: asker.sessionId, timers: again.timers });
+			restarted.channel.start();
+			again.tick();
+			const outcome = (events: typeof asker.events) => peerReplies(events).map((event) => [event.data.status, event.data.message]);
+			assert.deepEqual(outcome(restarted.events), outcome(asker.events));
+			assert.deepEqual(outcome(restarted.events), [["replied", "Done"]]);
+			assert.deepEqual([fs.existsSync(entryFile), fs.existsSync(replyFile)], [false, false]);
+		} finally {
+			restore();
+			target.channel.dispose();
+			(restarted ?? asker).channel.dispose();
+		}
+	});
+
+	it("removes a request under a marker and then the marker without polls", () => {
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const asker = receiver({ timers: manualTimers().timers });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
+		const channelDir = resolvePeerChannelDir(target.sessionId);
+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const requestFile = path.join(channelDir, "requests", `${requestId}.json`);
+		const markerFile = path.join(channelDir, "replies", `${requestId}.json`);
+		let restore = failFs("rmSync", "EACCES", (file) => file === requestFile);
+		try {
+			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
+			// The receiver is another process.
+			forgetFileMemory();
+			target.channel.start();
+			target.channel.dispose();
+			removeLeftoverFiles();
+			assert.deepEqual([fs.existsSync(requestFile), fs.existsSync(markerFile)], [true, true]);
+			restore();
+			restore = () => {};
+			removeLeftoverFiles();
+			assert.deepEqual([fs.existsSync(requestFile), fs.existsSync(markerFile)], [false, false]);
+		} finally {
+			restore();
+			asker.channel.dispose();
+			target.channel.dispose();
+		}
+	});
+
+	it("creates the channel of a peer again when cleanup removes it meanwhile", (t) => {
+		const errors = t.mock.method(console, "error", () => {});
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const to = `session-${randomUUID()}`;
+		const channelDir = resolvePeerChannelDir(to);
+		cleanup.push(channelDir);
+		let failed = false;
+		const restore = failFs("mkdirSync", "ENOENT", (file) => file === path.join(channelDir, "replies") && !failed && (failed = true));
+		try {
+			const requestId = sendPeerRequest({ to, senderFile: sender.file, message: "Hello", delivery: { kind: "message" } });
+			assert.equal(failed, true);
+			assert.deepEqual(fs.readdirSync(path.join(channelDir, "requests")), [`${requestId}.json`]);
+			assert.equal(fs.existsSync(path.join(channelDir, "replies")), true);
+			assert.equal(errors.mock.callCount(), 0);
+		} finally {
+			restore();
+		}
+	});
+
+	it("retries and logs once in one peerPending an outbox or an entry that cannot be read", (t) => {
+		const errors = t.mock.method(console, "error", () => {});
+		const dir = tempDir();
+		const sender = writeSession(dir);
+		const asker = receiver({ timers: manualTimers().timers });
+		const to = `session-${randomUUID()}`;
+		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
+		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
+		const outboxDir = path.join(resolvePeerChannelDir(asker.sessionId), "outbox");
+		const entryFile = path.join(outboxDir, `${requestId}.json`);
+		const lines = () => errors.mock.calls.map((call) => call.arguments[0]);
+		let attempts = 0;
+		let restore = failFs("readdirSync", "EIO", (file) => file === outboxDir && ++attempts > 0);
+		try {
+			assert.throws(() => asker.channel.peerPending(asker.sessionId), /Could not read the directory/);
+			assert.equal(attempts, 5, "one round of retries, then one attempt");
+			assert.deepEqual(lines(), [`[pi-subagents] Could not read the directory: ${outboxDir} (EIO)`]);
+			restore();
+			errors.mock.resetCalls();
+			attempts = 0;
+			restore = failFs("readFileSync", "EIO", (file) => file === entryFile && ++attempts > 0);
+			const unreadable: Array<{ file: string; error: string }> = [];
+			assert.deepEqual(asker.channel.peerPending(asker.sessionId, unreadable), []);
+			assert.deepEqual(unreadable.map((item) => item.file), [entryFile]);
+			assert.equal(attempts, 5);
+			assert.deepEqual(lines(), [`[pi-subagents] Could not read the pending peer request: ${entryFile} (EIO)`]);
+		} finally {
+			restore();
+			asker.channel.dispose();
+		}
+	});
+
+	it("names once the file of a sender with a wrong header, whose messages it drops", (t) => {
+		const errors = t.mock.method(console, "error", () => {});
+		const dir = tempDir();
+		const sender = writeSession(dir, { header: "not json" });
+		const target = receiver();
+		cleanup.push(resolvePeerChannelDir(target.sessionId));
+		const send = () => sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "Hello", delivery: { kind: "message" } });
+		try {
+			send();
+			target.channel.start();
+			send();
+			target.channel.hasPendingRequests();
+			assert.equal(target.events.length, 0);
+			assert.deepEqual(fs.readdirSync(path.join(resolvePeerChannelDir(target.sessionId), "requests")), []);
+			const lines = () => errors.mock.calls.map((call) => call.arguments[0]);
+			const line = `[pi-subagents] Could not read the session file header: ${sender.file} (damaged: does not start with a session header)`;
+			assert.deepEqual(lines(), [line]);
+			const broken = fs.readFileSync(sender.file);
+			fs.copyFileSync(writeSession(dir).file, sender.file);
+			send();
+			target.channel.hasPendingRequests();
+			assert.equal(target.events.length, 1);
+			assert.deepEqual(lines(), [line]);
+			fs.writeFileSync(sender.file, broken);
+			send();
+			target.channel.hasPendingRequests();
+			assert.equal(target.events.length, 1);
+			assert.deepEqual(fs.readdirSync(path.join(resolvePeerChannelDir(target.sessionId), "requests")), []);
+			assert.deepEqual(lines(), [line, line]);
+		} finally {
+			target.channel.dispose();
+		}
+	});
 });
