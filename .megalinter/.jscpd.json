@@ -3,6 +3,7 @@
   "reporters": ["html", "markdown"],
   "ignore": [
     "**/*.test.ts",
+    "**/*_test.go",
     ".megalinter/**",
     "AGENTS.md",
     "pi-dev/mega-slam/package-lock.json",
