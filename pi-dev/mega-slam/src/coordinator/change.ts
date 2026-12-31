@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import type { ChannelHost, RunController } from '../core/run.ts'
 import { isRecord } from '../core/schema.ts'
-import type { Coordinator } from '../core/state.ts'
+import { peerItems, type Coordinator } from '../core/state.ts'
 import { isFile } from '../paths.ts'
 import { boundCoordinator, coordinatorText, unbind } from './index.ts'
 import { coordinatorQuestions, supersede, withdrawSaved } from './questions.ts'
@@ -111,9 +111,9 @@ export type Change = 'changed' | 'same' | 'refused' | 'failed'
 // Binds the run to another session or, without next, to none. The new binding is saved
 // first, with the requests of the former coordinator to withdraw. The same work of the
 // queue then starts beside it their cancel, the card of the former coordinator with the
-// reason and a send of every open question set to the new one, with its corrections
-// counted anew. Called outside the queue of the controller. allowed judges the bound
-// coordinator in the work that changes it, so no other change comes between.
+// reason and a send of every open question set, form and pause to the new one, with the
+// corrections counted anew. Called outside the queue of the controller. allowed judges
+// the bound coordinator in the work that changes it, so no other change comes between.
 export async function changeCoordinator (
   host: ChannelHost, next: Coordinator | undefined, reason: string,
   allowed: (former: Coordinator | undefined) => boolean | Promise<boolean> = () => true
@@ -137,9 +137,10 @@ export async function changeCoordinator (
       return
     }
     const { withdrawals } = state
-    const peers = state.prompts.map((prompt) => prompt.peer)
+    const items = peerItems(state)
+    const peers = items.map((item) => item.peer)
     unbind(state)
-    for (const prompt of state.prompts) delete prompt.peer
+    for (const item of items) delete item.peer
     if (next !== undefined) state.coordinator = next
     const restore = supersede(state)
     try {
@@ -147,13 +148,12 @@ export async function changeCoordinator (
     } catch (error) {
       state.coordinator = former
       state.withdrawals = withdrawals
-      for (const [index, prompt] of state.prompts.entries()) prompt.peer = peers[index]
+      for (const [index, item] of items.entries()) item.peer = peers[index]
       restore()
       throw error
     }
     result = 'changed'
-    const open = state.prompts
-      .filter((prompt) => prompt.questions !== undefined && prompt.reply === undefined)
+    const open = items.filter((item) => item.reply === undefined)
     try {
       await host.ledger.event(`координатор: ${former?.sessionId ?? 'нет'} → ` +
         `${next === undefined ? 'нет' : `${next.sessionId} (${next.sessionFile})`}; ` +

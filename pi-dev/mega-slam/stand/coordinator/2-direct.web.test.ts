@@ -1,13 +1,14 @@
 // cspell:ignore регламента
 // The stand scenario coordinator 2 in pi-web.
 import assert from 'node:assert/strict'
+import { committed } from '../execution/helpers.ts'
 import { type Web, web } from '../lib/harness.ts'
 import { COORDINATOR, toDone } from './helpers.ts'
 // coordinator 2: a session made directly has no coordinator.
 async function direct (s: Web): Promise<void> {
   s.play(toDone)
   await s.startRun()
-  await s.phase('done')
+  await committed(s)
   assert.equal(s.now().coordinator, undefined)
   const none = 'координатора нет: сессию регламента открыли не через peer.open'
   assert.ok(s.ledger().includes(none), s.ledger())

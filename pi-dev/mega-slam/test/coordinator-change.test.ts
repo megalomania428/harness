@@ -265,12 +265,19 @@ void test('a question waiting for its send goes on once a change is undone', asy
     await rm(written)
     slow.open()
     await refused
+    // The refused save paused the run, so the coordinator hears of the stall too.
+    await until(() => callsOf(built, 'peerAsk').length === 2)
     await logged(built, 'вопрос координатору old:')
-    assert.deepEqual(callsOf(built, 'peerAsk').map((call) => call.id), ['old'])
+    const asks = callsOf(built, 'peerAsk')
+    assert.deepEqual(asks.map((call) => call.id), ['old', 'old'])
+    assert.equal(
+      asks.filter((call) => call.text.startsWith('mega-slam: вопросы ')).length, 1)
+    assert.equal(asks.filter((call) => call.text.includes(' стоит\n')).length, 1)
     assert.equal(await command('old'),
       `mega-slam: сессия old уже привязана к прогону ${built.state.runRel}`)
     await controller.idle()
-    assert.equal(cancels, 1, 'the same coordinator starts no cancel')
+    // One cancel before each of the two sends, none for the same coordinator.
+    assert.equal(cancels, 2, 'no cancel but the one before each send')
   } finally {
     release()
     slow?.open()

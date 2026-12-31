@@ -5,10 +5,11 @@ import type { Answers, Question } from '../core/questions.ts'
 import { RpcError, type PeerReply } from '../core/rpc.ts'
 import { MAX_CORRECTIONS, type ChannelHost, type QuestionChannel } from '../core/run.ts'
 import { isRecord } from '../core/schema.ts'
-import type { PendingPrompt, RunState } from '../core/state.ts'
+import { peerItems, type PeerItem, type RunState } from '../core/state.ts'
 import {
   boundCoordinator, cancelWithdrawals, claimWithdrawals, withdrawPending
 } from './index.ts'
+import { isSetupForm, stallInterview, stallText } from './stall.ts'
 // The interview type of a question set: the code of the coordinator tells it apart from
 // the outcome.
 export const QUESTIONS_TYPE = 'mega-slam.questions'
@@ -72,10 +73,10 @@ export function checkAnswers (
   }
   return problems.length > 0 ? { ok: false, problems } : { ok: true, answers }
 }
-function nameOf (prompt: PendingPrompt): string {
-  return prompt.file === undefined
-    ? `«${prompt.title}»`
-    : `«${prompt.title}» (${basename(prompt.file)})`
+// The reason of a pause may take many lines, a ledger event is one.
+function nameOf (prompt: PeerItem): string {
+  const title = prompt.title.split('\n')[0]
+  return `«${title}»` + (prompt.file === undefined ? '' : ` (${basename(prompt.file)})`)
 }
 function problemsText (problems: readonly string[]): string {
   return problems.length === 0
@@ -84,7 +85,7 @@ function problemsText (problems: readonly string[]): string {
       `${problems.map((item) => `- ${item}`).join('\n')}\n\n`
 }
 function askText (
-  state: Readonly<RunState>, prompt: PendingPrompt, problems: readonly string[]
+  state: Readonly<RunState>, prompt: PeerItem, problems: readonly string[]
 ): string {
   return `${problemsText(problems)}mega-slam: вопросы прогона ${state.runRel}\n` +
     `файл: ${prompt.file ?? ''}\n\n` +
@@ -97,7 +98,7 @@ function askText (
 // For a set whose text beside its interview is over the limit of pi-subagents: the
 // questions are in the interview and in the file.
 function shortText (
-  state: Readonly<RunState>, prompt: PendingPrompt, problems: readonly string[]
+  state: Readonly<RunState>, prompt: PeerItem, problems: readonly string[]
 ): string {
   const head = problemsText(problems)
   return `${head}mega-slam: вопросы прогона ${state.runRel}: «${prompt.title}»\n` +
@@ -110,24 +111,28 @@ function tooLarge (error: unknown): boolean {
   return error instanceof RpcError && error.code === 'invalid_params' &&
     /too large/i.test(error.message)
 }
-function isOpen (host: ChannelHost, prompt: PendingPrompt): boolean {
-  return host.state.prompts
+function isOpen (host: ChannelHost, prompt: PeerItem): boolean {
+  return peerItems(host.state)
     .some((item) => item.id === prompt.id && item.reply === undefined)
 }
 // A request whose peerAsk has no applied result yet. requestId: what peerAsk returned;
 // taken: the id of the reply handled as the answer to this request before that.
 interface Send {
-  prompt: PendingPrompt
+  prompt: PeerItem
   to: string
   requestId?: string
   taken?: string
   // The coordinator changed after the send: its request is only to withdraw.
   stale?: boolean
+  // The problems remembered when the send left: its request id settles only those.
+  noted?: readonly string[]
 }
 // The codes pi-subagents refuses a peerAsk with before it writes the request.
 const UNSENT = new Set(['invalid_params', 'no_active_session', 'unsupported_method'])
-// What peerAsk gave; undefined when nothing went out.
-type Outcome = { requestId: string } | { error: unknown } | undefined
+// What peerAsk gave; undefined when nothing went out. oversize: no text of the set is
+// within the limit.
+type Outcome =
+  { requestId: string } | { error: unknown, oversize?: boolean } | undefined
 
 // A send whose outcome is not applied yet; open tells whether the controller that
 // follows it still owns the run.
@@ -149,7 +154,15 @@ interface Sending {
   held: PeerReply[]
   // The questions on their way to a send, by prompt id, with the problems to name.
   unsent: Map<string, readonly string[]>
+  // The problems of the last answer by prompt id, until a send of the question gets its
+  // id: a failed repeat is sent again with them.
+  problems: Map<string, readonly string[]>
+  // What no save has stored yet, so a reload would lose it: the last peer of a question
+  // by prompt id and the request ids to withdraw.
+  peers: Map<string, Peer>
+  revoke: Set<string>
 }
+type Peer = NonNullable<PeerItem['peer']>
 
 // A reload makes a new instance of this module: the memory is kept in the process, by
 // the run directory, for the controller that takes the run over.
@@ -164,7 +177,10 @@ function sendingOf (state: Readonly<RunState>): Sending {
     known: new Set<string>(),
     deferred: [],
     held: [],
-    unsent: new Map<string, readonly string[]>()
+    unsent: new Map<string, readonly string[]>(),
+    problems: new Map<string, readonly string[]>(),
+    peers: new Map<string, Peer>(),
+    revoke: new Set<string>()
   }
   holder[key].set(state.runDir, sending)
   return sending
@@ -173,9 +189,39 @@ function sendingOf (state: Readonly<RunState>): Sending {
 // The ids being withdrawn leave the state once cancelled; a late reply to one of them
 // must still not pass for the answer to a send on its way.
 function claim (state: Readonly<RunState>): string[] {
-  const { known } = sendingOf(state)
+  const { known, peers, revoke } = sendingOf(state)
   for (const requestId of state.withdrawals ?? []) known.add(requestId)
-  return claimWithdrawals(state)
+  const mine = claimWithdrawals(state)
+  for (const requestId of mine) {
+    revoke.delete(requestId)
+    for (const [id, peer] of peers) if (peer.requestId === requestId) peers.delete(id)
+  }
+  return mine
+}
+// Puts what a refused save left in memory only back into a state read from the disk. A
+// question closed or bound elsewhere takes no peer back, only its open request is to
+// withdraw.
+function adopt (state: RunState): void {
+  const { peers, revoke } = sendingOf(state)
+  const ids = new Set([...state.withdrawals ?? [], ...revoke])
+  for (const [id, peer] of peers) {
+    const item = state.coordinator?.sessionId !== peer.to
+      ? undefined
+      : peerItems(state).find((item) => item.id === id && item.reply === undefined)
+    if (item !== undefined) item.peer = { ...peer }
+    else if (peer.requestId !== undefined) ids.add(peer.requestId)
+  }
+  if (ids.size > 0) state.withdrawals = [...ids]
+}
+// A save writes the whole state, so nothing is left to remember after it.
+async function store (host: ChannelHost): Promise<void> {
+  await host.save()
+  const { peers, revoke } = sendingOf(host.state)
+  peers.clear()
+  revoke.clear()
+}
+function remember (state: Readonly<RunState>, id: string, peer: Peer): void {
+  sendingOf(state).peers.set(id, { ...peer })
 }
 export async function withdraw (host: ChannelHost): Promise<void> {
   await withdrawPending(host, () => claim(host.state))
@@ -192,11 +238,18 @@ export function supersede (state: Readonly<RunState>): () => void {
   const sending = sendingOf(state)
   const unsent = [...sending.unsent]
   const sends = [...sending.sends].filter((send) => send.stale !== true)
+  // The change takes the requests of the former coordinator from the state itself.
+  const peers = [...sending.peers]
+  const problems = [...sending.problems]
+  sending.problems.clear()
   sending.unsent.clear()
+  sending.peers.clear()
   for (const send of sends) send.stale = true
   return () => {
-    for (const [id, problems] of unsent) sending.unsent.set(id, problems)
+    for (const [id, list] of unsent) sending.unsent.set(id, list)
+    for (const [id, list] of problems) sending.problems.set(id, list)
     for (const send of sends) send.stale = false
+    for (const [id, peer] of peers) sending.peers.set(id, peer)
   }
 }
 // Waits out a change of the coordinator on its way to the disk: a failed save puts back
@@ -225,8 +278,8 @@ function sendOf (state: Readonly<RunState>, reply: PeerReply): Send | undefined 
 // result of peerAsk would; a closed one leaves the reply to wait for the result.
 function takeEarly (
   host: ChannelHost, send: Send | undefined, reply: PeerReply
-): PendingPrompt | undefined {
-  const prompt = host.state.prompts.find((item) => item.id === send?.prompt.id)
+): PeerItem | undefined {
+  const prompt = peerItems(host.state).find((item) => item.id === send?.prompt.id)
   if (send === undefined || prompt === undefined || !isOpen(host, prompt)) {
     return undefined
   }
@@ -241,21 +294,26 @@ async function ask (
 ): Promise<Outcome> {
   const { prompt, to } = send
   const { runRel, runDir } = host.state
-  const interview = {
-    type: QUESTIONS_TYPE,
-    version: 1,
-    runRel,
-    runDir,
-    file: prompt.file,
-    title: prompt.title,
-    questions: prompt.questions
-  }
+  const stall = prompt.questions === undefined
+  const interview = stall
+    ? stallInterview(host.state, prompt)
+    : {
+        type: QUESTIONS_TYPE,
+        version: 1,
+        runRel,
+        runDir,
+        file: prompt.file,
+        title: prompt.title,
+        questions: prompt.questions
+      }
   try {
     try {
-      const text = askText(host.state, prompt, problems)
+      const text = stall
+        ? stallText(host.state, prompt, host.ledger.path)
+        : askText(host.state, prompt, problems)
       return { requestId: await host.rpc.peerAsk(to, text, interview) }
     } catch (error) {
-      if (!tooLarge(error) || !host.open() || !isOpen(host, prompt)) throw error
+      if (stall || !tooLarge(error) || !host.open() || !isOpen(host, prompt)) throw error
       // The retry is a request of its own: the binding is checked again before it.
       let bound = await boundCoordinator(host)
       if (bound?.sessionId !== to || send.stale === true) {
@@ -268,43 +326,55 @@ async function ask (
       }
       if (!host.open() || !isOpen(host, prompt)) throw error
       const text = shortText(host.state, prompt, problems)
-      return { requestId: await host.rpc.peerAsk(to, text, interview) }
+      try {
+        return { requestId: await host.rpc.peerAsk(to, text, interview) }
+      } catch (refusal) {
+        return { error: refusal, oversize: tooLarge(refusal) }
+      }
     }
   } catch (error) {
     return { error }
   }
 }
-// A failed send leaves the question to the form; the ledger tells why. True when the
-// request is one to withdraw: its question closed meanwhile, saved with the others.
+// A failed send leaves the question to the form; the ledger tells why. A request whose
+// question closed meanwhile is saved with the ones to withdraw.
 async function apply (
   host: ChannelHost, send: Send, outcome: Outcome
-): Promise<boolean> {
+): Promise<void> {
   const { prompt, to } = send
-  if (outcome === undefined) return false
+  if (outcome === undefined) return
+  const current = peerItems(host.state).find((item) => item.id === prompt.id)
+  const wanted = current !== undefined && current.reply === undefined &&
+    current.peer?.requestId === undefined &&
+    host.state.coordinator?.sessionId === to && send.stale !== true
   if ('error' in outcome) {
+    // No reopening sends what cannot fit.
+    if (outcome.oversize === true && wanted) {
+      current.peer = { to, corrections: current.peer?.corrections ?? 0, over: true }
+      remember(host.state, prompt.id, current.peer)
+      await store(host)
+    }
     await host.ledger.event(
       `вопрос координатору не отправлен: ${nameOf(prompt)}: ${message(outcome.error)}`)
-    return false
+    return
   }
   const { requestId } = outcome
   const line = `вопрос координатору ${to}: ${nameOf(prompt)} (${requestId})`
-  const current = host.state.prompts.find((item) => item.id === prompt.id)
   // The reply may have been taken while this work waited for the queue, and a
   // controller closed after its save may have stored the request.
   if (send.taken !== requestId && current?.peer?.requestId !== requestId) {
-    if (current === undefined || current.reply !== undefined ||
-      current.peer?.requestId !== undefined ||
-      host.state.coordinator?.sessionId !== to || send.stale === true) {
+    if (!wanted) {
       host.state.withdrawals = [...(host.state.withdrawals ?? []), requestId]
-      await host.save()
+      sendingOf(host.state).revoke.add(requestId)
+      await store(host)
       await host.ledger.event(`${line} закрыт до отправки; отменяется`)
-      return true
+      return
     }
     current.peer = { requestId, to, corrections: current.peer?.corrections ?? 0 }
-    await host.save()
+    remember(host.state, prompt.id, current.peer)
+    await store(host)
   }
   await host.ledger.event(line)
-  return false
 }
 
 // Applies the outcome of a flight in one work of the queue, so a close leaves it applied
@@ -318,6 +388,10 @@ async function follow (host: ChannelHost, flight: Flight): Promise<void> {
   // Before the queue: a reply waiting in it must already meet what the send came to.
   if (outcome !== undefined && 'requestId' in outcome) {
     send.requestId = outcome.requestId
+    // An early wrong answer to this very request has remembered newer ones.
+    if (sending.problems.get(send.prompt.id) === send.noted) {
+      sending.problems.delete(send.prompt.id)
+    }
   } else if (outcome !== undefined &&
     !(outcome.error instanceof RpcError && UNSENT.has(outcome.error.code))) {
     const lost = sending.lost.get(send.to) ?? new Set<string>()
@@ -325,9 +399,19 @@ async function follow (host: ChannelHost, flight: Flight): Promise<void> {
   }
   let closed = false
   await host.queued(async () => {
+    let refused = true
     try {
-      closed = await apply(host, send, outcome)
+      await apply(host, send, outcome)
+      refused = false
     } finally {
+      // Read from the state: a refused ledger line must not keep the request open.
+      closed = send.requestId !== undefined &&
+        host.state.withdrawals?.includes(send.requestId) === true
+      // The handling of a refusal interrupts the agents: the claim must not wait for it.
+      if (closed && refused) {
+        closed = false
+        withdrawSaved(host)
+      }
       sending.flights.delete(flight)
       sending.sends.delete(send)
       if (send.requestId !== undefined) sending.known.add(send.requestId)
@@ -338,11 +422,11 @@ async function follow (host: ChannelHost, flight: Flight): Promise<void> {
 }
 
 async function send (
-  host: ChannelHost, prompt: PendingPrompt, to: string, problems: readonly string[]
+  host: ChannelHost, prompt: PeerItem, to: string, problems: readonly string[]
 ): Promise<void> {
   if (!host.open() || !isOpen(host, prompt)) return
   const sending = sendingOf(host.state)
-  const current: Send = { prompt, to }
+  const current: Send = { prompt, to, noted: sending.problems.get(prompt.id) }
   sending.unsent.delete(prompt.id)
   sending.sends.add(current)
   const flight = {
@@ -353,6 +437,8 @@ async function send (
 }
 
 function takeOver (host: ChannelHost): void {
+  // Before any send or reply meets the state.
+  adopt(host.state)
   for (const flight of sendingOf(host.state).flights) {
     if (flight.open()) continue
     flight.open = host.open
@@ -360,7 +446,7 @@ function takeOver (host: ChannelHost): void {
   }
   // A closed controller ends the work of its queue, which may ask what it cannot send.
   for (const [id, problems] of sendingOf(host.state).unsent) {
-    const prompt = host.state.prompts.find((item) => item.id === id)
+    const prompt = peerItems(host.state).find((item) => item.id === id)
     if (prompt === undefined) continue
     host.detached(async () => { await sendBound(host, prompt, problems) })
   }
@@ -373,7 +459,7 @@ function mayAnswerLost (state: Readonly<RunState>, reply: PeerReply): boolean {
   if (sending.known.has(reply.requestId) ||
     state.withdrawals?.includes(reply.requestId) === true) return false
   const lost = sending.lost.get(reply.to)
-  return state.prompts.some((item) => item.reply === undefined && lost?.has(item.id))
+  return peerItems(state).some((item) => item.reply === undefined && lost?.has(item.id))
 }
 
 function refused (reply: PeerReply): string {
@@ -390,18 +476,31 @@ async function settleHeld (host: ChannelHost): Promise<void> {
   }
 }
 
-async function asked (host: ChannelHost, prompt: PendingPrompt): Promise<void> {
-  if (prompt.questions === undefined) return
-  await sendBound(host, prompt, [])
+async function asked (host: ChannelHost, prompt: PeerItem): Promise<void> {
+  // A save that stores a question already sent tells of it too.
+  if (isSetupForm(prompt) || prompt.peer?.requestId !== undefined ||
+    prompt.peer?.over === true) return
+  // A copy: sendChecked tells by identity that another send took the question over.
+  const problems = sendingOf(host.state).problems.get(prompt.id) ?? []
+  await sendBound(host, prompt, [...problems])
+}
+// A failed cancel of the old questions does not hold the new one back: it is raised once
+// that one is sent.
+async function sendBound (
+  host: ChannelHost, prompt: PeerItem, problems: readonly string[]
+): Promise<void> {
+  sendingOf(host.state).unsent.set(prompt.id, problems)
+  const cancels = withdraw(host)
+  await cancels.catch(() => undefined)
+  await sendChecked(host, prompt, problems)
+  await cancels
 }
 // The session file of the coordinator is checked right before the request, after the
 // wait for the old cancels: a file gone meanwhile drops the binding and sends nothing.
-async function sendBound (
-  host: ChannelHost, prompt: PendingPrompt, problems: readonly string[]
+async function sendChecked (
+  host: ChannelHost, prompt: PeerItem, problems: readonly string[]
 ): Promise<void> {
   const { unsent } = sendingOf(host.state)
-  unsent.set(prompt.id, problems)
-  await withdraw(host)
   let coordinator = await boundCoordinator(host)
   while (unsent.get(prompt.id) !== problems || coordinator !== host.state.coordinator) {
     await changeSettled(host)
@@ -420,6 +519,11 @@ async function sendBound (
 // answer; an answer the coordinator already gave comes all the same and finds the
 // question closed.
 async function answered (host: ChannelHost): Promise<void> {
+  const { problems } = sendingOf(host.state)
+  const open = peerItems(host.state).filter((item) => item.reply === undefined)
+  for (const id of problems.keys()) {
+    if (!open.some((item) => item.id === id)) problems.delete(id)
+  }
   await settleHeld(host)
   await withdraw(host)
 }
@@ -428,7 +532,7 @@ async function answered (host: ChannelHost): Promise<void> {
 // by the send on its way.
 async function replied (host: ChannelHost, reply: PeerReply): Promise<void> {
   const coordinator = host.state.coordinator
-  let prompt = host.state.prompts
+  let prompt = peerItems(host.state)
     .find((item) => item.peer?.requestId === reply.requestId)
   let early: Send | undefined
   if (prompt === undefined && reply.requestId !== coordinator?.reported &&
@@ -445,7 +549,7 @@ async function replied (host: ChannelHost, reply: PeerReply): Promise<void> {
   }
 }
 async function handleReply (
-  host: ChannelHost, reply: PeerReply, prompt: PendingPrompt | undefined
+  host: ChannelHost, reply: PeerReply, prompt: PeerItem | undefined
 ): Promise<void> {
   const coordinator = host.state.coordinator
   const peer = prompt?.peer
@@ -472,16 +576,29 @@ async function handleReply (
     }
     return
   }
+  const { known, peers, problems: noted } = sendingOf(host.state)
+  const stored = async (): Promise<void> => {
+    remember(host.state, prompt.id, peer)
+    await store(host)
+  }
   peer.requestId = undefined
-  sendingOf(host.state).known.add(reply.requestId)
+  known.add(reply.requestId)
   if (reply.to !== peer.to || reply.to !== coordinator?.sessionId) {
-    await host.save()
+    peer.over = true
+    await stored()
     await host.ledger.event(
       `ответ на ${nameOf(prompt)} не принят: ${reply.to} – не привязанный координатор`)
     return
   }
+  if (prompt.questions === undefined) {
+    peer.over = true
+    await stored()
+    await host.ledger.event(`ответ координатора на ${nameOf(prompt)}: ${reply.status}`)
+    return
+  }
   if (reply.status !== 'replied') {
-    await host.save()
+    peer.over = true
+    await stored()
     const outcome = reply.status === 'expired' ? 'истёк' : `закрыт: ${reply.status}`
     await host.ledger.event(`вопрос координатору ${nameOf(prompt)} ${outcome}; ` +
       'ответ – формой')
@@ -491,32 +608,65 @@ async function handleReply (
     ? { ok: false, problems: [`the reply is no JSON: ${reply.parseError}`] }
     : checkAnswers(prompt.questions ?? [], reply.structured)
   if (check.ok) {
-    if (!await host.accept(prompt.id, check.answers)) await host.save()
+    // A refused save of the answer leaves the set to the form.
+    remember(host.state, prompt.id, { ...peer, over: true })
+    if (!await host.accept(prompt.id, check.answers)) await store(host)
+    peers.delete(prompt.id)
     return
   }
   peer.corrections++
-  await host.save()
+  const over = peer.corrections > MAX_CORRECTIONS
+  if (over) {
+    peer.over = true
+    noted.delete(prompt.id)
+  } else noted.set(prompt.id, check.problems)
   const problems = check.problems.join('; ')
-  if (peer.corrections > MAX_CORRECTIONS) {
-    await host.ledger.event(`ответ координатора на ${nameOf(prompt)} снова не по ` +
-      `форме: ${problems}; ответ – только формой`)
-    return
+  try {
+    await stored()
+    await host.ledger.event(over
+      ? `ответ координатора на ${nameOf(prompt)} снова не по форме: ${problems}; ` +
+        'ответ – только формой'
+      : `ответ координатора на ${nameOf(prompt)} не по форме ` +
+        `(${String(peer.corrections)} из ${String(MAX_CORRECTIONS)}): ${problems}`)
+  } finally {
+    // The reply is spent even when the save is refused, so the repeat still goes out. The
+    // coordinator may be gone since the first question: no request to a lost one. The
+    // retry waits for pi-subagents outside the queue, so it holds no answer of the form.
+    if (!over) {
+      host.detached(async () => {
+        await sendBound(host, prompt, check.problems)
+      })
+    }
   }
-  await host.ledger.event(`ответ координатора на ${nameOf(prompt)} не по форме ` +
-    `(${String(peer.corrections)} из ${String(MAX_CORRECTIONS)}): ${problems}`)
-  // The coordinator may be gone since the first question: no request to a lost one. The
-  // retry waits for pi-subagents outside the queue, so it holds no answer of the form.
-  host.detached(async () => {
-    await sendBound(host, prompt, check.problems)
+}
+// Asks again what has no request: its send failed or was lost with the process. Only the
+// memory of the process knows a send on its way, so a death between the send and its save
+// asks twice.
+async function askUnsent (host: ChannelHost): Promise<void> {
+  if (host.state.coordinator === undefined) return
+  await host.queued(async () => {
+    const { sends, unsent } = sendingOf(host.state)
+    const busy = new Set([...unsent.keys(), ...[...sends].map((item) => item.prompt.id)])
+    for (const item of peerItems(host.state)) {
+      if (item.reply !== undefined || item.peer?.requestId !== undefined ||
+        item.peer?.over === true || busy.has(item.id)) continue
+      host.detached(async () => { await asked(host, item) })
+    }
   })
 }
 async function reopened (host: ChannelHost): Promise<void> {
   await boundCoordinator(host)
+  await host.queued(async () => {
+    const { peers, revoke } = sendingOf(host.state)
+    if (peers.size > 0 || revoke.size > 0) await store(host)
+  })
   await settleHeld(host)
   await withdraw(host)
+  await askUnsent(host)
 }
 // Every question set of the run goes to the coordinator the run is bound to, while its
-// form stays open in the regulation session: the first answer wins.
+// form stays open in the regulation session: the first answer wins. A stage form and a
+// pause go as a message to confirm, once each: only their end closes them.
 export const coordinatorQuestions: QuestionChannel = {
   asked, answered, replied, reopened, takeOver
 }

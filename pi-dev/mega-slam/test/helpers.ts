@@ -52,28 +52,43 @@ export async function withEnv (
     }
   }
 }
-// Holds the first call of a function of node:fs/promises that matches until open, as a
-// slow disk; the modules of the run see the replacement through their named imports.
-export function holdFs (
-  name: 'rename' | 'appendFile', match: (args: string[]) => boolean
-): { held: () => boolean, open: () => void, restore: () => void } {
-  const original = fsp[name] as (...args: unknown[]) => Promise<void>
-  let open = (): void => undefined
-  const gate = new Promise<void>((resolve) => { open = () => { resolve() } })
-  let held = false
-  const restore = (): void => {
+type Call = (...args: unknown[]) => Promise<void>
+// The modules of the run see the replacement through their named imports; the result
+// puts the original back.
+function patchFs (
+  name: 'rename' | 'appendFile', wrap: (original: Call) => Call
+): () => void {
+  const original = fsp[name] as Call
+  Object.assign(fsp, { [name]: wrap(original) })
+  syncBuiltinESMExports()
+  return () => {
     Object.assign(fsp, { [name]: original })
     syncBuiltinESMExports()
   }
-  Object.assign(fsp, {
-    [name]: async (...args: unknown[]) => {
-      if (!held && match(args.map((arg) => String(arg)))) {
-        held = true
-        await gate
-      }
-      await original(...args)
+}
+// Holds the first call of a function of node:fs/promises that matches until open, as a
+// slow disk.
+export function holdFs (
+  name: 'rename' | 'appendFile', match: (args: string[]) => boolean
+): { held: () => boolean, open: () => void, restore: () => void } {
+  let open = (): void => undefined
+  const gate = new Promise<void>((resolve) => { open = () => { resolve() } })
+  let held = false
+  const restore = patchFs(name, (original) => async (...args) => {
+    if (!held && match(args.map((arg) => String(arg)))) {
+      held = true
+      await gate
     }
+    await original(...args)
   })
-  syncBuiltinESMExports()
   return { held: () => held, open, restore }
+}
+// Refuses the calls that match, as a full disk, until the result is called.
+export function failFs (
+  name: 'rename' | 'appendFile', match: (args: string[]) => boolean
+): () => void {
+  return patchFs(name, (original) => async (...args) => {
+    if (match(args.map((arg) => String(arg)))) throw new Error('диск отказал')
+    await original(...args)
+  })
 }

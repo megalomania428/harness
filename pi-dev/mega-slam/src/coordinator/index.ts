@@ -2,7 +2,8 @@
 import { readFile, stat } from 'node:fs/promises'
 import { RpcError, type Subagents } from '../core/rpc.ts'
 import type { FinishHost } from '../core/run.ts'
-import type { Coordinator, RunState } from '../core/state.ts'
+import { isRecord } from '../core/schema.ts'
+import { peerItems, type Coordinator, type RunState } from '../core/state.ts'
 // The interview type of the outcome question: the code of the coordinator tells it apart.
 export const OUTCOME_TYPE = 'mega-slam.outcome'
 // pi-subagents refuses a peer request over 64 KiB with its JSON escapes and the data
@@ -130,7 +131,7 @@ export function unbind (state: RunState): void {
   if (coordinator?.reported !== undefined && coordinator.settled !== true) {
     open.push(coordinator.reported)
   }
-  for (const prompt of state.prompts) {
+  for (const prompt of peerItems(state)) {
     if (prompt.peer?.requestId === undefined) continue
     open.push(prompt.peer.requestId)
     prompt.peer = { ...prompt.peer, requestId: undefined }
@@ -173,9 +174,31 @@ function lastStageLines (ledger: string): string {
   const text = lines.slice(entry).join('\n')
   return text.length <= OUTCOME_CHARS ? text : `…${text.slice(-OUTCOME_CHARS)}`
 }
-async function outcomeText (runRel: string, ledgerPath: string): Promise<string> {
+interface RunResult {
+  wtDir: string
+  branch: string
+  // None when the run changed nothing.
+  commit?: string
+}
+// What the stage of the commit gave; the ledger names it only in its last lines.
+function resultOf (state: Readonly<RunState>): RunResult | undefined {
+  const result = state.results.execution
+  if (!isRecord(result)) return undefined
+  const { wtDir, branch, commit } = result
+  if (typeof wtDir !== 'string' || typeof branch !== 'string') return undefined
+  return { wtDir, branch, ...(typeof commit === 'string' ? { commit } : {}) }
+}
+async function outcomeText (
+  runRel: string, ledgerPath: string, result: RunResult | undefined
+): Promise<string> {
   const ledger = await readFile(ledgerPath, 'utf8')
-  return `mega-slam: прогон ${runRel} завершён\nжурнал: ${ledgerPath}\n\n` +
+  const head = result === undefined
+    ? ''
+    : `worktree: ${result.wtDir}\nветка: ${result.branch}\n` +
+      (result.commit === undefined
+        ? 'коммита нет: изменений не было\n'
+        : `коммит: ${result.commit}\n`)
+  return `mega-slam: прогон ${runRel} завершён\n${head}журнал: ${ledgerPath}\n\n` +
     `${lastStageLines(ledger)}\n\nПодтверди получение ответом {"ack": true}: регламент ` +
     'запишет его в журнал.'
 }
@@ -190,10 +213,11 @@ export async function reportOutcome (host: FinishHost): Promise<void> {
   const bound = host.state.coordinator
   if (bound === undefined || bound.reported !== undefined) return
   const { runRel, runDir } = host.state
+  const result = resultOf(host.state)
   let coordinator: Coordinator | undefined
   let requestId: string
   try {
-    const text = await outcomeText(runRel, host.ledger.path)
+    const text = await outcomeText(runRel, host.ledger.path, result)
     // Checked right before the request: the file may go during the cancels.
     coordinator = await boundCoordinator(host)
     if (coordinator === undefined) {
@@ -203,7 +227,7 @@ export async function reportOutcome (host: FinishHost): Promise<void> {
     // A controller closed meanwhile leaves the outcome to the reopened run.
     if (!host.open()) return
     requestId = await host.rpc.peerAsk(coordinator.sessionId, text,
-      { type: OUTCOME_TYPE, version: 1, runRel, runDir })
+      { type: OUTCOME_TYPE, version: 1, runRel, runDir, ...result })
   } catch (error) {
     await host.ledger.event('итог не отправлен координатору ' +
       `${bound.sessionId}: ${message(error)}`)

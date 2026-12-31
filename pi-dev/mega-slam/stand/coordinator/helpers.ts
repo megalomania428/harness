@@ -2,32 +2,18 @@
 // The shared parts of the scenarios of the coordinator, from the stands of
 // 20261225-05-coordinator-attach and 20261227-02-coordinator-questions: a coordinator
 // stub opens the regulation session by peerOpen of pi-subagents, the run asks it its
-// questions and, once done, its outcome. The run goes through the real setup, inspection
-// and spec-review stages to the fixture of the end of execution,
-// stand/fixtures/execution.ts. The scenario files hold the scenario bodies.
+// questions and, once done, its outcome. The scenario files hold the scenario bodies.
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
-import {
-  ARCH_HEAD, REVIEW_HEAD, cut, type Options, type Session, type Web
-} from '../lib/harness.ts'
+import { finalRules } from '../execution/helpers.ts'
+import { ARCH_HEAD, cut, type Options, type Session, type Web } from '../lib/harness.ts'
 import type { Rule } from '../lib/provider.ts'
 export const COORDINATOR: Options = {
-  registry: 'coordinator',
   planInWork: true,
   extensions: ['rpc-driver.ts', 'peer-event-log.ts']
 }
-const reviewer = {
-  role: 'reviewer',
-  has: REVIEW_HEAD,
-  dynamic: 'cycle-reviewer',
-  kind: 'approve',
-  first: 'worker'
-} as const
-export const toDone: Rule[] = [
-  { id: 'arch-spec', role: 'architect', has: ARCH_HEAD, kind: 'spec' },
-  { id: 'rev-go', phase: 'start', ...reviewer },
-  { id: 'rev-done', phase: 'after', ...reviewer }
-]
+// The shortest way to the commit: every review approves.
+export const toDone: Rule[] = finalRules('approve')
 const ANSWERED = 'Пришли ответы пользователя на вопросы'
 // The architect asks the two questions of the stand and gives the spec on the answers;
 // the reviewers of stage 2 are held.
@@ -40,13 +26,14 @@ const STAND_ANSWERS = {
   answers: { q1: { values: ['b'] }, q2: { values: [], custom: 'учесть всё' } }
 }
 // The coordinator stub answers a question set as answerQuestions does by the form:
-// «Путь Б» and the free answer «учесть всё»; hold keeps its turn until released.
-export function coordinatorAnswers (hold?: string): Rule[] {
+// «Путь Б» and the free answer «учесть всё»; hold keeps its turn until released, sets is
+// how many sets it answers.
+export function coordinatorAnswers (hold?: string, sets = 1): Rule[] {
   return [
     {
       id: 'coord-answer',
       has: 'mega-slam.questions',
-      max: 1,
+      max: sets,
       reply: STAND_ANSWERS,
       ...(hold === undefined ? {} : { hold })
     },
@@ -66,7 +53,13 @@ export interface PeerEvent {
   data: {
     requestId: string
     message: string
-    interview?: { type?: string, runRel?: string }
+    interview?: {
+      type?: string
+      runRel?: string
+      wtDir?: string
+      branch?: string
+      commit?: string
+    }
     sender?: { sessionId: string }
     status?: string
     // The session a reply came from.
@@ -75,6 +68,33 @@ export interface PeerEvent {
 }
 export function peerEvents (s: Session, channel: string): PeerEvent[] {
   return s.peerLog().filter((line) => line.channel === channel) as unknown as PeerEvent[]
+}
+// The questions of the run to a coordinator with the interview type.
+export function askedOf (s: Session, type: string): PeerEvent[] {
+  return peerEvents(s, 'subagent:peer-request')
+    .filter((line) => line.data.interview?.type === type)
+}
+// The outcome of the real commit reached the coordinator once and was confirmed.
+export async function takenOutcome (s: Session, top: string): Promise<PeerEvent> {
+  const event = await s.until('the outcome question', () =>
+    askedOf(s, 'mega-slam.outcome').at(0), 60_000)
+  // The core saves reported after it sends the question and writes the ledger.
+  const state = await s.settled('the reported outcome', (now) =>
+    now.coordinator?.reported === undefined ? undefined : now, 30_000)
+  const { requestId, message, interview } = event.data
+  assert.equal(event.sessionId, top, 'taken by the coordinator')
+  assert.equal(state.coordinator?.reported, requestId)
+  const { wtDir, branch, commit } =
+    state.results.execution as Record<'wtDir' | 'branch' | 'commit', string>
+  assert.equal(interview?.runRel, state.runRel)
+  assert.deepEqual([interview?.wtDir, interview?.branch, interview?.commit],
+    [wtDir, branch, commit], 'the fields of the commit')
+  assert.ok(message.startsWith(`mega-slam: прогон ${state.runRel} завершён\n` +
+    `worktree: ${wtDir}\nветка: ${branch}\nкоммит: ${commit}\n`), cut(message, 400))
+  assert.ok(s.ledger().includes(`итог отправлен координатору ${top} (${requestId})`))
+  await s.line('ответ координатора на итог: replied', 60_000)
+  assert.equal(askedOf(s, 'mega-slam.outcome').length, 1, 'one outcome')
+  return event
 }
 // The exit of stage 1 once the answers came.
 export async function inspected (s: Session): Promise<void> {

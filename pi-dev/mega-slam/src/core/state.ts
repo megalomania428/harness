@@ -109,22 +109,34 @@ export type PromptTarget =
 export type PromptReply =
   | { kind: 'answers', answers: Answers, by?: 'coordinator' }
   | { kind: 'form', value: unknown }
-// A question set or a stage form the human has not answered; /mega-slam answer shows it
-// again, a reopened regulation session shows it at once.
-export interface PendingPrompt {
+// What a request to the coordinator is about: a question set, a stage form or a pause.
+export interface PeerItem {
   id: string
   title: string
-  // The questions file; a stage form without questions has none.
+  // The questions file; a stage form and a pause have none.
   file?: string
   questions?: Question[]
-  target: PromptTarget
+  // A pause has none.
+  target?: PromptTarget
   reply?: PromptReply
+  // The request to the coordinator: its id while it waits for an answer, the session it
+  // went to and the answers out of shape it gave so far. over: the coordinator is done
+  // with it, so a reopened run does not ask again.
+  peer?: { requestId?: string, to: string, corrections: number, over?: boolean }
+}
+// A question set or a stage form the human has not answered; /mega-slam answer shows it
+// again, a reopened regulation session shows it at once.
+export interface PendingPrompt extends PeerItem {
+  target: PromptTarget
   // The answers are in decisions.md; written after the reply itself, so a restart in
   // between writes them again rather than never.
   recorded?: boolean
-  // The question to the coordinator: the request id while it waits for an answer, the
-  // session it went to and the answers out of shape it gave so far.
-  peer?: { requestId?: string, to: string, corrections: number }
+}
+// ask: what the coordinator hears of the pause; a pause by a command has none.
+export interface Pause {
+  since: string
+  reason: string
+  ask?: PeerItem
 }
 // An open idle episode of an agent; the closed ones live in the ledger only.
 export interface IdleEpisode {
@@ -199,7 +211,7 @@ export interface RunState extends RunIdentity {
   setup?: SetupConfig
   worktree?: WorktreeInfo
   coordinator?: Coordinator
-  paused?: { since: string, reason: string }
+  paused?: Pause
   // The open idle episodes of the watch by agent key.
   // pausedAt: when the watch last saw a pause, so a run its interrupt missed is not
   // idle for the time of the pause.
@@ -250,6 +262,11 @@ export function newRunState (identity: RunIdentity): RunState {
 export function answeredQuestions (state: Readonly<RunState>): string[] {
   return state.answered.flatMap((set) => set.questions
     .map((question) => `${basename(set.file)}: ${question.question}`))
+}
+// Everything a request to the coordinator may be about, with the saved objects.
+export function peerItems (state: Readonly<RunState>): PeerItem[] {
+  const ask = state.paused?.ask
+  return ask === undefined ? [...state.prompts] : [...state.prompts, ask]
 }
 export function statePath (runDir: string): string {
   return join(runDir, STATE_FILE)

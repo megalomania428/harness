@@ -1600,6 +1600,40 @@ void test('a failed ledger write still closes the form the coordinator answered'
       controller.close()
     }
   })
+for (const [name, peer, asks] of [
+  ['a question lost with the process goes out on the reopening', undefined, 1],
+  ['a correction lost with the process goes out on the reopening',
+    { to: 'coordinator', corrections: 1 }, 1],
+  ['an expired question stays with the form after the reopening',
+    { to: 'coordinator', corrections: 0, over: true }, 0]
+] as const) {
+  void test(name, async () => {
+    const built = await boundRun()
+    manualForm(built)
+    built.state.phase = 'stage'
+    built.state.stage = { id: 'inspection', data: {} }
+    built.state.prompts = [{
+      id: 'p01',
+      title: TITLE,
+      file: join(built.runDir, 'questions-01.md'),
+      questions: QUESTIONS,
+      target: { kind: 'stage', stage: 'inspection', tag: 'tag' },
+      ...(peer === undefined ? {} : { peer: { ...peer } })
+    }]
+    const controller = built.controller({ inspection: asking },
+      { questions: coordinatorQuestions })
+    controller.start()
+    try {
+      await controller.reconcile()
+      if (asks > 0) await logged(built, SENT)
+      await pause()
+      await controller.idle()
+      assert.equal(callsOf(built, 'peerAsk').length, asks)
+    } finally {
+      controller.close()
+    }
+  })
+}
 // Cyrillic details: one copy of the set fits the 64 KiB of pi-subagents, two do not.
 const LARGE: Question[] = Array.from({ length: 10 }, (_, index) => ({
   id: `q${String(index + 1)}`,

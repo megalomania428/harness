@@ -182,9 +182,8 @@ export function standSetup (
 // What a scenario sets up besides the defaults.
 export interface Options {
   // The stage registry of a copy of the package: the fixture stage of the core and
-  // the watch scenarios under the id of inspection, or the real stages with the
-  // fixture of the missing end of execution.
-  registry?: 'core' | 'coordinator'
+  // the watch scenarios under the id of inspection.
+  registry?: 'core'
   // The fixture watcher: interrupts an agent by a mark file.
   watch?: boolean
   setup?: Record<string, unknown>
@@ -205,11 +204,6 @@ import { setupStage } from './setup/index.ts'
 import { standStage } from './stand-stage.ts'
 export const STAGES: StageRegistry = { setup: setupStage, inspection: standStage }
 `
-const COORDINATOR_REGISTRY = `import type { StageRegistry } from '../core/stage.ts'
-import { STAGES as PRODUCT } from './product-registry.ts'
-import { standExecution } from './stand-execution.ts'
-export const STAGES: StageRegistry = { ...PRODUCT, execution: standExecution }
-`
 // A copy of the package with the fixtures of the scenario; the rest of the scenarios
 // load the package itself.
 function packageCopy (root: string, options: Options): string {
@@ -222,11 +216,6 @@ function packageCopy (root: string, options: Options): string {
   if (options.registry === 'core') {
     cpSync(join(FIXTURES, 'stage.ts'), join(stages, 'stand-stage.ts'))
     writeFileSync(join(stages, 'registry.ts'), CORE_REGISTRY)
-  }
-  if (options.registry === 'coordinator') {
-    cpSync(join(stages, 'registry.ts'), join(stages, 'product-registry.ts'))
-    cpSync(join(FIXTURES, 'execution.ts'), join(stages, 'stand-execution.ts'))
-    writeFileSync(join(stages, 'registry.ts'), COORDINATOR_REGISTRY)
   }
   if (options.watch === true) {
     cpSync(join(FIXTURES, 'watch.ts'), join(copy, 'src', 'watch', 'stand-watch.ts'))
@@ -568,7 +557,7 @@ abstract class Base {
   // took no turn. A coordinator stub answering a question of the run is no such call.
   assertClean (): void {
     const outside = this.calls().filter((call) =>
-      !call.agent && !/mega-slam\.(questions|outcome)/.test(call.lastUser))
+      !call.agent && !/mega-slam\.(questions|outcome|stall)/.test(call.lastUser))
     assert.equal(outside.length, this.ownTurns,
       'no call of the provider by a regulation session')
   }

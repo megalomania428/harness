@@ -3,7 +3,7 @@
 <!-- cspell:ignore wtr4sdd FFFD comsplit subagents -->
 <!-- cspell:ignore subsessions -->
 
-`@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill and the role templates of the skill variants `03`–`06`, and the Pi extension that leads a run through its setup; the later stages come with their tasks.
+`@raven428/mega-slam` is a Pi package with the run regulation of the refinement pipeline: code instead of an orchestrator model leads the roles through `pi-subagents`. This version holds the run library that replaces the scripts of the `spawn-spec-comsplit2-06` skill and the role templates of the skill variants `03`–`06`, and the Pi extension that leads a run from its setup to the commit.
 
 ## Library
 
@@ -345,18 +345,25 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - A change saves the new binding first, with the requests of the former coordinator to withdraw; a change that is not saved is undone.
   - Then those requests are cancelled by `peerCancel`, a late answer of the former coordinator is refused with a ledger line, and its session gets a card by `peerNote`, outside the context of its model.
   - The card is tried once, its failure goes to the ledger. A coordinator whose session file is gone gets none.
-  - Every open question set goes to the new coordinator, with its corrections counted anew; the forms stay open.
+  - Every open question set goes to the new coordinator, with its corrections counted anew; the forms stay open. So does every open stall.
   - A done run sends its outcome to the new coordinator, even if the former one confirmed it.
   - Naming the bound session again changes nothing.
-  - The death of the process right after the save may lose the card and the questions to the new coordinator: they stay in the form.
+  - The death of the process right after the save may lose the card; the questions go to the new coordinator when the session reopens.
   - A close of the regulation session right after the save may lose the card.
 - Every question set of the run goes to the coordinator by `peerAsk` of pi-subagents while its form stays open in the regulation session.
   - `reason` is `interview_request`, `interview` is `{ type: "mega-slam.questions", version: 1, runRel, runDir, file, title, questions }`.
   - The question waits for the end of the current turn of the coordinator, 7 days at most.
   - A set over the size limit of pi-subagents with its text is tried again with a short message, which keeps the problems of a correction; the questions stay in `interview`.
-  - A set that is over the limit even so does not reach the coordinator: the ledger tells it, the form alone asks.
+  - A set over the limit even so does not reach the coordinator, also after a reopening: the ledger tells it, the form alone asks.
 - The coordinator answers JSON by the question ids, `{ "answers": { "<id>": { "values": [...], "custom": "…" } } }`, checked as the form would give it.
   - An answer out of shape goes back with its problems three times, then the form alone answers.
+- A run that stalls tells the coordinator by `peerAsk`: a pause with its reason, or a stage form that waits for the human.
+  - `interview` is `{ type: "mega-slam.stall", version: 1, runRel, runDir, stall, title }`, `stall` is `pause` or `form`. The answer is `{"ack": true}` and goes to the ledger only.
+  - A pause by a command or by the tool and the form that confirms the setup tell nothing.
+  - One stall is one question: a reopened session does not repeat it, a new pause asks anew.
+  - A stall that ends first, by `continue` or by the answer of the form, withdraws its question by `peerCancel`.
+  - The coordinator lifts a pause by `continue` of the tool; the form is answered in the regulation session alone.
+  - A pause whose save fails is told after the first save that stores it.
 - The calls `peerAsk` and `peerCancel` of the questions wait for pi-subagents beside the queue of the run: the form, the answer of the human and its stage effects never wait for them.
   - These are the calls of the opening, the answer of the form, a dropped question, the reopening and the retry with corrections; the stage effects and the outcome with its cancels still call pi-subagents in the queue.
   - A question closed while its `peerAsk` was on its way is withdrawn with the result of the call.
@@ -375,10 +382,13 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - A question or a correction that this work asks and can no longer send goes to the coordinator from the reopened session.
   - After 65 s the run stays closed even over a hung storage, the ledger tells why if it can, and reopening the session tries again.
 - An expired or refused question, a failed send and a late answer only go to the ledger; the question stays open for the form and `/mega-slam answer`.
+  - A question or a stall whose send failed or was lost with the process goes out again when the regulation session reopens; an expired or refused one does not.
+  - The death of the process between a send and its save asks twice.
 - A coordinator whose session file is gone loses its binding before a question, the outcome and a reopening: the ledger tells it, its open questions are withdrawn, the questions go to the form alone.
   - Only a missing file counts: another error of its check goes to the ledger and keeps the binding.
 - Once the run is done and settled – no effect queued, no pause, no agent stopping or dropping its request – the outcome goes to the coordinator by `peerAsk` too; its answer goes to the ledger only.
-  - The text is the path of `ledger.md` and its lines from the entry of the last stage, cut to their tail when long; `interview` is `{ type: "mega-slam.outcome", version: 1, runRel, runDir }`.
+  - The text is the worktree, the branch and the commit, the path of `ledger.md` and its lines from the entry of the last stage, cut to their tail when long.
+  - `interview` is `{ type: "mega-slam.outcome", version: 1, runRel, runDir, wtDir, branch, commit }`, without `commit` when the run changed nothing; the text then says «коммита нет».
 - The ledger tells the request id of the sent outcome or why it failed. A reopened done run sends the outcome it has not sent; a crash or a close of the session right after the send may send it twice.
 
 ## Stand
@@ -394,7 +404,7 @@ The stand runs whole regulation runs on Pi, `pi-subagents` and pi-web of the rel
 
 The directory of the stand, `MS_STAND_DIR` or the temporary one, takes at most 67 characters of letters, digits and `._/+-`: the socket of pi-web lies up to 40 bytes deeper within the 107 of a Unix socket path. A run of more than 100 scenarios takes one character less for each digit of its last index past two and stops with code 2 after the prepare step otherwise. `MS_STAND_JOBS` takes a positive integer. Otherwise the stand stops with code 2.
 
-The areas: `core/` – the core on the fixture stage `stand/fixtures/stage.ts`; `watch/` – the watchers on it; `inspection/`, `spec-review/`, `execution/` – the stages; `end-to-end/` – whole runs from the plan to the commit; `coordinator/` – the coordinator with the fixture of the missing end of execution `stand/fixtures/execution.ts`.
+The areas: `core/` – the core on the fixture stage `stand/fixtures/stage.ts`; `watch/` – the watchers on it; `inspection/`, `spec-review/`, `execution/` – the stages; `end-to-end/` – whole runs from the plan to the commit, in the terminal and by a coordinator; `coordinator/` – the coordinator on the real stages.
 
 A scenario file holds its body or calls a body several scenarios share in `helpers.ts` of its area, the file of its other driver imports it, and `helpers.ts` holds the other shared parts.
 

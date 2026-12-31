@@ -22,8 +22,8 @@ import {
   type PeerReply, type Subagents, type SupervisorRequest
 } from './rpc.ts'
 import {
-  saveState, type AgentRecord, type ContractWrite, type PendingPrompt, type PromptReply,
-  type PromptTarget, type RunAction, type RunState
+  peerItems, saveState, type AgentRecord, type ContractWrite, type Pause, type PeerItem,
+  type PendingPrompt, type PromptReply, type PromptTarget, type RunAction, type RunState
 } from './state.ts'
 import {
   STAGE_ORDER, type AgentAnswer, type AmendAction, type FormContext, type RequestSpec,
@@ -164,11 +164,12 @@ type Asked = ActionRequest & { saved: boolean, moved?: boolean }
 // ids are read in it; the stage effects and the outcome of the run still call
 // pi-subagents in the queue.
 export interface QuestionChannel {
-  // A question set was saved and its form is on its way.
-  readonly asked: (host: ChannelHost, prompt: PendingPrompt) => Promise<void>
-  // The core closed the question without an answer of the coordinator, such as by an
-  // answer of the form; its request is saved in state.withdrawals.
-  readonly answered: (host: ChannelHost, prompt: PendingPrompt) => Promise<void>
+  // A question set, a stage form or a pause was saved; the channel sends on what the
+  // coordinator has to hear of.
+  readonly asked: (host: ChannelHost, item: PeerItem) => Promise<void>
+  // The core closed the item without an answer of the coordinator, such as by an answer
+  // of the form or by continue; its request is saved in state.withdrawals.
+  readonly answered: (host: ChannelHost, item: PeerItem) => Promise<void>
   readonly replied: (host: ChannelHost, reply: PeerReply) => Promise<void>
   // The regulation session opened again.
   readonly reopened: (host: ChannelHost) => Promise<void>
@@ -190,6 +191,12 @@ function modelPart (model: string): string {
 }
 function message (error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+// told: the one who paused the run by a command needs no message about it.
+function pauseOf (reason: string, told = false): Pause {
+  const since = new Date().toISOString()
+  if (told) return { since, reason }
+  return { since, reason, ask: { id: randomUUID(), title: `пауза: ${reason}` } }
 }
 // Longer than the timeout of an RPC, so a hung call ends by itself first.
 export const HANDOVER_MS = 65_000
@@ -321,6 +328,8 @@ export class RunController {
   private effects: StageEffect[] | undefined
   // Counts the saves, so a drain can tell whether a failed effect reached state.json.
   private saves = 0
+  // Question sets, forms and pauses the channel has not heard of: no save has them yet.
+  private readonly untold = new Set<string>()
   constructor (state: RunState, deps: ControllerDeps) {
     this.state = state
     this.deps = deps
@@ -497,9 +506,14 @@ export class RunController {
   }
 
   private async save (): Promise<void> {
+    // Only what this write holds: an item added while it runs waits for the next one.
+    const telling = [...this.untold]
     await saveState(this.state)
     if (this.replying !== undefined) this.unhandled.delete(this.replying)
     this.saves++
+    for (const id of telling) {
+      if (this.untold.delete(id)) this.tell(id)
+    }
     const dropped = this.toWithdraw
     if (dropped === undefined) return
     this.toWithdraw = undefined
@@ -653,12 +667,17 @@ export class RunController {
       const effect = outbox[index]
       outbox.splice(index, 1)
       const saves = this.saves
+      const prompts = new Set(this.state.prompts)
       try {
         await this.doEffect(effect)
       } catch (error) {
         // An effect that reached state.json is done for a restart too; only one that
         // failed before its first save goes back.
-        if (this.saves === saves) outbox.splice(index, 0, effect)
+        if (this.saves === saves) {
+          outbox.splice(index, 0, effect)
+          // What it added would stay beside the effect that adds it again.
+          this.state.prompts = this.state.prompts.filter((item) => prompts.has(item))
+        }
         throw error
       }
     }
@@ -1280,9 +1299,7 @@ export class RunController {
     // The pause goes into the save of the stop: a crash between two saves would leave
     // a hidden launch with neither its request nor a pause for the human.
     const paused = this.state.paused === undefined ? pause : undefined
-    if (paused !== undefined) {
-      this.state.paused = { since: new Date().toISOString(), reason: paused }
-    }
+    if (paused !== undefined) this.setPause(paused)
     // The stop waits in the state for the stage that asked the agent, as an accepted
     // answer does: the save of the stop keeps it, and a failed hook leaves it there.
     if (stage !== undefined && this.hears(stage)) {
@@ -1553,11 +1570,15 @@ export class RunController {
     const file = questionsPath(this.state.runDir, this.state.counters.questions)
     await writeQuestions(file, title, questions)
     mark?.()
-    const added = await this.addPrompt({ title, file, questions, target })
-    // Its own work of the queue: the form opens without waiting for pi-subagents.
+    await this.addPrompt({ title, file, questions, target })
+  }
+
+  // Tells the coordinator of a saved question set, form or pause unless it has ended
+  // meanwhile. Beside the queue: neither the form nor the pause waits for pi-subagents.
+  private tell (id: string | undefined): void {
     this.detached(async () => {
-      const open = this.state.prompts
-        .find((item) => item.id === added.id && item.reply === undefined)
+      const open = peerItems(this.state)
+        .find((item) => item.id === id && item.reply === undefined)
       if (open !== undefined) await this.deps.questions?.asked(this.channelHost(), open)
     })
   }
@@ -1572,15 +1593,16 @@ export class RunController {
     })
   }
 
-  private async addPrompt (prompt: Omit<PendingPrompt, 'id'>): Promise<PendingPrompt> {
+  private async addPrompt (prompt: Omit<PendingPrompt, 'id'>): Promise<void> {
     this.state.counters.prompts++
     const added = { id: `p${pad2(this.state.counters.prompts)}`, ...prompt }
     this.state.prompts.push(added)
+    this.untold.add(added.id)
+    // Before the ledger: a disk that refuses the line must not hide the prompt.
     await this.save()
     await this.ledger.event(`вопрос человеку: ${prompt.title}` +
       (prompt.file === undefined ? '' : ` (${basename(prompt.file)})`))
     this.inQueue.exit(() => { void this.showPrompts() })
-    return added
   }
 
   // Shows the open prompts one by one; a form the human puts off stays open until
@@ -1820,7 +1842,7 @@ export class RunController {
 
   async pause (reason: string, asked?: Asked): Promise<void> {
     await this.serial(this.carried(asked, async () => {
-      await this.pauseRun(reason, true, asked)
+      await this.pauseRun(reason, true, asked, true)
     }))
   }
 
@@ -1912,18 +1934,25 @@ export class RunController {
     await this.saveAsked(asked, text)
   }
 
+  private setPause (reason: string, told = false): void {
+    const pause = pauseOf(reason, told)
+    this.state.paused = pause
+    if (pause.ask !== undefined) this.untold.add(pause.ask.id)
+  }
+
   // Interrupts the working agents; their paused completions are no Stop of the human.
   // A pause found on a restart interrupts no one: what the agents finish meanwhile waits
   // for continue like any answer in a pause.
   private async pauseRun (
-    reason: string, interrupt = true, asked?: Asked
+    reason: string, interrupt = true, asked?: Asked, told = false
   ): Promise<void> {
     if (this.state.paused !== undefined) {
       if (asked === undefined) return
       await this.leaveAsIs(asked, `прогон уже на паузе: ${this.state.paused.reason}`)
       return
     }
-    this.state.paused = { since: new Date().toISOString(), reason }
+    this.setPause(reason, told)
+    // The save tells of the pause, before the ledger: a refused line must not hide it.
     await this.saveAsked(asked, 'прогон поставлен на паузу', () => {
       this.state.paused = undefined
     })
@@ -1973,8 +2002,22 @@ export class RunController {
     // continue ends them at the start of the pause before lifting it, or fails.
     if (paused) await this.watchPaused(true)
     const former = this.state.paused
+    const ask = former?.ask
+    const withdrawals = this.state.withdrawals
     this.state.paused = undefined
-    await this.saveAsked(asked, 'прогон продолжен', () => { this.state.paused = former })
+    // Saved with the end of the pause: a restart before the withdrawal still withdraws.
+    if (ask?.peer?.requestId !== undefined) {
+      this.state.withdrawals = [...(withdrawals ?? []), ask.peer.requestId]
+    }
+    await this.saveAsked(asked, 'прогон продолжен', () => {
+      this.state.paused = former
+      this.state.withdrawals = withdrawals
+    })
+    if (ask !== undefined) {
+      this.detached(async () => {
+        await this.deps.questions?.answered(this.channelHost(), ask)
+      })
+    }
     if (asked !== undefined) asked.moved = paused
     await this.ledger.event('продолжение прогона' +
       (asked === undefined ? '' : ` координатором ${asked.sessionId}`))

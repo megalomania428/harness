@@ -1,5 +1,6 @@
 // The stand scenario coordinator 1 in pi-web.
 import assert from 'node:assert/strict'
+import { committed } from '../execution/helpers.ts'
 import { type Web, web } from '../lib/harness.ts'
 import { COORDINATOR, openPeer, toDone } from './helpers.ts'
 // coordinator 1: the opener is the coordinator, the command shows it.
@@ -8,7 +9,7 @@ async function peerOpen (s: Web): Promise<void> {
   const top = { id: s.id, file: s.sessionPath }
   const peer = await openPeer(s)
   await s.confirmSetup()
-  await s.phase('done')
+  await committed(s)
   const state = s.now()
   assert.equal(state.coordinator?.sessionId, top.id)
   assert.equal(state.coordinator?.sessionFile, top.file)
