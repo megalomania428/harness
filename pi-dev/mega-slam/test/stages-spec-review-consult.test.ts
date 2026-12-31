@@ -6,7 +6,6 @@ import type { AgentAnswer, RequestSpec, StageContext } from '../src/core/stage.t
 import {
   consultAnswer, consultFailure, startConsult, type ConsultConfig, type Consulted
 } from '../src/stages/spec-review/consult.ts'
-import { DECLINED } from '../src/stages/spec-review/run.ts'
 import { tempDir, write } from './helpers.ts'
 const CONFIG: ConsultConfig = {
   stageNo: '2',
@@ -109,11 +108,16 @@ void test('without reviewers the architect decides alone at once', async () => {
 void test('a failed model leaves, a declined launch pauses the run', async () => {
   const run = await fake()
   const step = working(await started(run))
-  const failure = (reason: string): Parameters<typeof consultFailure>[2] =>
-    ({ agentKey: 'reviewer/fake/worker:medium', purpose: run.sent[0].purpose, reason })
-  assert.equal(await consultFailure(run.ctx, step.consultation, failure(DECLINED)),
+  type Failure = Parameters<typeof consultFailure>[2]
+  const failure = (kind: Failure['kind']): Failure => ({
+    agentKey: 'reviewer/fake/worker:medium',
+    purpose: run.sent[0].purpose,
+    reason: 'отказ',
+    kind
+  })
+  assert.equal(await consultFailure(run.ctx, step.consultation, failure('launch')),
     undefined)
-  const left = await consultFailure(run.ctx, step.consultation, failure('модель упала'))
+  const left = await consultFailure(run.ctx, step.consultation, failure('model'))
   assert.equal(left?.kind, 'working')
   assert.equal(left?.kind === 'working' && left.consultation.voices[0].state, 'failed')
 })

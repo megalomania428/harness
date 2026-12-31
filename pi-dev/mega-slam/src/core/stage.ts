@@ -54,6 +54,9 @@ export interface AgentFailure {
   agentKey: string
   purpose: string
   reason: string
+  // launch: the human declined the launch or pi-subagents failed, which is no failure of
+  // the model and would meet every other model too.
+  kind: 'model' | 'launch'
 }
 export interface AmendContext {
   architect: { model: string, slot?: string }

@@ -67,6 +67,12 @@ export function checkQuestions (value: unknown): QuestionsCheck {
   if (repeated.length > 0) {
     return { ok: false, problems: [`$.questions: repeated ids ${repeated.join(', ')}`] }
   }
+  // The answers are plain objects by id: a name that every object inherits would read as
+  // an answer nobody gave.
+  const inherited = ids.filter((id) => id in {})
+  if (inherited.length > 0) {
+    return { ok: false, problems: [`$.questions: reserved ids ${inherited.join(', ')}`] }
+  }
   return { ok: true, questions }
 }
 export function questionsPath (runDir: string, number: number): string {

@@ -14,7 +14,6 @@ import {
   deferFixes, emptyRemarkDb, recordDecisions, type Mark, type Remark,
   type RemarkDecision, type RemarkStatus, type Severity
 } from '../src/stages/spec-review/remarks.ts'
-import { DECLINED, SUBAGENTS } from '../src/stages/spec-review/run.ts'
 const SPEC = '/run/spec-v02.md'
 const WORKER = 'review-2-01-worker.md:1'
 // A remark of worker's round 1 file with one decision of the architect, if any.
@@ -726,7 +725,8 @@ void test('one expert rechecks the CRIT of one criteria line two experts found',
 async function fails (ctx: StageContext, of: CycleHost, n: number): Promise<CycleHost> {
   const member = of.cycle.batch?.members[n]
   assert.ok(member !== undefined)
-  const failure = { agentKey: member.model, purpose: member.purpose, reason: 'нет' }
+  const failure: AgentFailure =
+    { agentKey: member.model, purpose: member.purpose, reason: 'нет', kind: 'model' }
   const result = await batchFailure(ctx, of, failure, EXPERTS)
   assert.ok(result !== undefined)
   return result.host
@@ -800,10 +800,9 @@ void test('a declined recheck or a pi-subagents error records no version', async
     '/run/diff-02-from-01.patch', EXPERTS)
   const member = started.host.cycle.batch?.members[0]
   assert.ok(member !== undefined)
-  for (const reason of [DECLINED, `${SUBAGENTS}нет ответа`]) {
-    const failure: AgentFailure =
-      { agentKey: member.model, purpose: member.purpose, reason }
-    assert.equal(await batchFailure(ctx, started.host, failure, EXPERTS), undefined)
+  const failure: AgentFailure = {
+    agentKey: member.model, purpose: member.purpose, reason: 'нет ответа', kind: 'launch'
   }
+  assert.equal(await batchFailure(ctx, started.host, failure, EXPERTS), undefined)
   assert.equal(started.host.cycle.since, undefined)
 })

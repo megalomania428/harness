@@ -144,6 +144,9 @@ void test('a relative SPECS_REPO finds and reads the run as saved', async (t) =>
       assert.doesNotMatch(text, /поиск не прочитал/)
     }
   }
+  // The absolute path names the same run.
+  const text = await callTool({ action: 'status', run: join(root, state.runDir) })
+  assert.ok(text.startsWith(head), text)
 })
 
 void test('a run with a space is not offered to attach', async () => {

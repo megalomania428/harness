@@ -34,11 +34,11 @@ export function registerAskTool (pi: Pick<ExtensionAPI, 'registerTool'>): void {
       'detail, and multiple to allow several options; the form always offers a custom ' +
       'answer, and the user may leave any question unanswered.',
     parameters,
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
       const check = checkQuestions(params)
       if (!check.ok) return result(`Invalid questions: ${check.problems.join('; ')}`)
       if (!ctx.hasUI) return result('The form needs a UI of Pi.')
-      const answers = await askHuman(ctx, check.questions)
+      const answers = await askHuman(ctx, check.questions, signal)
       if (answers === undefined) return result('The user put the form off unanswered.')
       return result(answersForAgent(check.questions, answers))
     }

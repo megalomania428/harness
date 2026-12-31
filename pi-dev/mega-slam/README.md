@@ -76,7 +76,23 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - `/mega-slam amend` adds a new answer to `decisions.md` or a new task edition to `task.md` and asks the architect of the stage for an action; before a stage with an architect it waits.
 - Notes and amendments are refused after the commit of the run. `/mega-slam answer` shows a form the human put off, `/mega-slam status` prints the state of the run.
 - `state.json` is rewritten atomically after every change. A reopened session waits for a working agent, asks an idle one to repeat its last answer and pauses when it cannot tell whether a launch happened.
+- A request saved before a restart but never handed to `pi-subagents` pauses the run too, and `/mega-slam continue` sends it without a question about a second launch. A crash at the very moment of the call leaves a launch of unknown outcome.
+- A write the disk refuses or another error of the regulation pauses the run. `/mega-slam continue` takes up what it cut short: a message not sent, the result of an ended turn, the decision of the stage on a failed agent, the entry of the next stage.
+  - An answer its stage has handled does not go to the stage again.
+  - A ledger line may appear twice or be missing after such an error, and the answers of one question set may appear twice in `decisions.md` after a crash.
+- The end of a turn that a stop, the exit of a stage, a pause or the idle watch interrupted is also looked up in the status of the agent, so a lost completion does not hold the run.
+- A question dropped by a stop or by the exit of its stage closes its open form, and the next form comes up.
 - The terminal controls an agent by its latest run, pi-web by its child session. A turn stopped while the regulation was closed pauses the run; a terminal resume of unknown outcome goes to the human.
+
+### Known limits
+
+- One regulation session must not be open in two processes at once, such as pi-web and a terminal: both would write one `state.json` and launch the same agents.
+  - The core hands a run over only within one process; a lock for the whole life of a session would add refusals of its own for a case nobody has met.
+  - Close the session in one of them before opening it in the other.
+- A pause that a version without stall messages saved is not told to the coordinator after an update: the saved state does not tell it from a pause by a command. `status` of the tool shows it.
+- An answer of the coordinator out of shape is sent back for a correction. When the disk refuses both that mark and the request id of the correction, and the process dies before the disk is back, the reopened run does not know the correction.
+  - The corrected answer is refused then, and the form of the regulation session answers the question.
+  - Without the correction a living process would not ask the coordinator again at all.
 
 ### Inspection
 
@@ -99,6 +115,10 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - Without candidates or after a failed search no scout starts, and the architect gets the reason.
 - A scout that answers `DONE` without its report gets the request back up to three times in a row and then counts as failed.
   - Failed and `BLOCKED` scouts are named to the architect; their reports on disk count as reports whenever the round ends.
+- A launch the human declined and an error of `pi-subagents` are no failure of the scout: the run pauses without dropping it.
+  - A busy session needs no `/mega-slam continue`: the request waits until it is free.
+  - Any other error but a timeout or an unreadable reply counts as a launch that did not start: `/mega-slam continue` sends the scout its assignment again.
+  - A timeout or an unreadable reply leaves a launch of unknown outcome, also after the human declined to repeat it. A first launch and any launch in the terminal are asked about once more. A later launch in pi-web checks the session of the scout instead and sends the same message without a question once that session is neither running nor in an unknown state.
 - A round where every scout failed waits for the human, even with reports on disk.
   - After a technical last failure the run pauses, and `/mega-slam continue` sends that scout its request again.
   - After a last answer without its report a form offers to repeat the round, to go on without the missing reports or to put it off; going on hands over the reports on disk.
@@ -170,7 +190,8 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - The stage expects the flat layout of the spec set and checks only a directory `spec-v<NN>-replace/` of the labelled layout of the skill, which stops it the same way.
 - The stage records the snapshot `T0` and gives the spec set to the first executor model of the setup with `executor-spec.md` of the architect type.
 - When the core gives up on a model after its retries, the stage takes a snapshot and the next model takes over without a new check of the base, but only while the SHA256 of the spec is the approved one.
-- After the last model, with a changed spec or a snapshot git cannot take, the run pauses.
+- After the last model or with a changed spec the run pauses.
+- A snapshot git cannot take pauses the run too, and `/mega-slam continue` takes it again. Then the next model takes over; without one the run pauses once more, and the next continue repeats the assignment.
 - A launch the human declined and an error of pi-subagents are no failure of the model: the run pauses without a new model, and `/mega-slam continue` asks about or repeats the same launch.
 - The snapshot before the pause goes to the ledger only: the paused stage keeps its data from before the failed launch, so after `/mega-slam continue` the bundles of the repeated launch also cover the failed attempt.
 - After the answer the stage takes a snapshot and writes `diff-<N>.patch` from `T0`, and `diff-<N>-round.patch` only when an earlier failed launch moved the tree.
@@ -375,7 +396,7 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - With no send on its way it is held while a question whose send failed is open, and refused once the form closes the last one.
   - Cancelled and failed requests are remembered until a restart: a late answer to one from before it may pass for the answer to a send on its way.
 - A question closed by the exit of its stage, a stop of its agent or a drop of its request is withdrawn too.
-- A reply that comes while the regulation session opens waits for the run; a reply a closed session left unhandled goes to the reopened one in the same process.
+- A reply that comes while the regulation session opens waits for the run; a reply a closed session left unhandled goes to the reopened one in the same process. So does a `contact_supervisor` request of an agent.
 - An attach request waits the same way, whatever other sessions the process opens. A restart of the process loses one already taken from `pi-subagents`: the command is worth a repeat.
 - A closing session starts no new work and closes its open forms; the work already in its queue ends with its writes, and work beside the queue writes nothing more.
 - The session reopened in the same process reads `state.json` only after that work has ended.

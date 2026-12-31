@@ -14,7 +14,6 @@ import { parseRemarks, type Verdict } from './remarks-parse.ts'
 import {
   addRemarks, allowedMarks, type Mark, type Remark, type RemarkDb, type RemarkDecision
 } from './remarks.ts'
-import { DECLINED, SUBAGENTS } from './run.ts'
 // Refused recheck files go back to the same reviewer this many times in a row before
 // the human decides.
 const MAX_RETURNS = 3
@@ -715,7 +714,7 @@ export async function batchFailure<T extends CycleHost> (
     item.purpose === failure.purpose && item.state === 'working')
   if (batch === undefined || member === undefined) return undefined
   const why = `${member.title}: ${member.name} отказал – ${failure.reason}`
-  if (failure.reason === DECLINED || failure.reason.startsWith(SUBAGENTS)) {
+  if (failure.kind === 'launch') {
     await ctx.ledger.event(`${why}; это не отказ ${noun(member).of} – пауза прогона`)
     return undefined
   }

@@ -444,34 +444,21 @@ export async function finishExecutor (
   const turn = { ...run, diff: bundles.diff, round: bundles.round }
   return { ...data, step: 'report', diffs, run: turn }
 }
-// The texts of the core for failures that are no fault of the model: a launch the human
-// declined and an error of pi-subagents itself. AgentFailure has no kind for them, and
-// the tests of the stage run the real core, so a changed text there fails them.
-const DECLINED = 'запуск отменён человеком'
-const SUBAGENTS = 'pi-subagents: '
 // The snapshot after a failed launch of the executor or the fixer, taken to see that the
 // tree is readable. A launch that may still live or pi-subagents failing for every model
 // gets no next model: undefined pauses the run with the request kept, and continue
-// launches it again.
+// launches it again. An error of git pauses the run too, and continue brings the same
+// failure here again.
 export async function failedSnapshot (
-  ctx: StageContext, data: ExecutionData, failed: string, reason: string
+  ctx: StageContext, data: ExecutionData, failed: string, failure: AgentFailure
 ): Promise<string | undefined> {
   const wtDir = ctx.state.worktree?.wtDir
   if (wtDir === undefined) throw new Error('the run has no worktree')
-  if (reason === DECLINED || reason.startsWith(SUBAGENTS)) {
+  if (failure.kind === 'launch') {
     await ctx.ledger.event(`${failed}; это не отказ модели, замены нет`)
     return undefined
   }
-  // Thrown here, an error of git would pause the run with a request that continue never
-  // sends again, so it pauses the run as a failure instead.
-  let snapshot: string
-  try {
-    snapshot = await snapshotTree(wtDir)
-  } catch (error) {
-    const text = error instanceof Error ? error.message : String(error)
-    await ctx.ledger.event(`${failed}; снимок после отказа не сделан: ${text}`)
-    return undefined
-  }
+  const snapshot = await snapshotTree(wtDir)
   await ctx.ledger.event(`снимок после отказа ${whose(data.run)} ${data.run.n}: ` +
     snapshot)
   return snapshot
@@ -491,7 +478,7 @@ export async function replaceExecutor (
   ctx: StageContext, data: ExecutionData, failure: AgentFailure
 ): Promise<StageStep | undefined> {
   const failed = `исполнитель ${data.run.model} отказал: ${failure.reason}`
-  const snapshot = await failedSnapshot(ctx, data, failed, failure.reason)
+  const snapshot = await failedSnapshot(ctx, data, failed, failure)
   if (snapshot === undefined) return undefined
   const next = await reserveModel(ctx, data, failed)
   if (next === undefined) return undefined

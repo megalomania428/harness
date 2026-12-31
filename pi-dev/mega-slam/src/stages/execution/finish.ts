@@ -27,6 +27,9 @@ import { MAX_REPORT_RETURNS, checkReport } from './report.ts'
 export const CHECK_PURPOSE = 'execution:full-check:'
 export const COMMIT_PURPOSE = 'execution:commit:'
 export const CHECK_FORM = 'finish:check:'
+// A form that answers itself. The package up to commit 22c142b asked it because its core
+// did not repeat a failed onFailure; nothing asks it now. It goes away with branchAnswer
+// and FinishState.lost once no open run of those versions is left.
 export const BRANCH_FORM = 'finish:branch:'
 export const MESSAGE_QUESTION = 'commit-4-'
 const STAGE_NO = '4'
@@ -57,7 +60,8 @@ export interface FinishState {
   check?: ExecutorRun
   // Why the form of step check-refused waits for the human.
   reason?: string
-  // The failure of the model of the check whose replacement waits for the branch.
+  // Only of a run saved with the form of BRANCH_FORM: the failure of the model of the
+  // check whose replacement waits for the branch.
   lost?: string
 }
 export function finishState (asks = 0): FinishState {
@@ -384,20 +388,11 @@ export async function checkFailed (
     return await skipped(ctx, data, `отказ полной проверки ${failure.agentKey}`)
   }
   const failed = `исполнитель ${run.model} отказал на полной проверке: ${failure.reason}`
-  const snapshot = await failedSnapshot(ctx, { ...data, run }, failed, failure.reason)
+  const snapshot = await failedSnapshot(ctx, { ...data, run }, failed, failure)
   if (snapshot === undefined) return undefined
   const next = await reserveModel(ctx, data, failed)
-  try {
-    await requireStart(worktreeOf(ctx))
-  } catch (error) {
-    if (!(error instanceof StepFailedError)) throw error
-    // The core never calls a failed onFailure again, but it repeats the answer of a
-    // form until its handler passes: this one answers itself and pauses the run there.
-    await ctx.ledger.event(`${failed}; проверка ждёт: ${error.message}`)
-    await ctx.prompt('Полная проверка после отказа модели ждёт ветку прогона',
-      `${BRANCH_FORM}${run.n}`)
-    return go(withFinish(data, { lost: failed }))
-  }
+  // Off the branch of the run this pauses it, and continue brings the failure here again.
+  await requireStart(worktreeOf(ctx))
   // Without a reserve and with the approved tree the core pauses and repeats the request.
   if (next === undefined && snapshot === approvedOf(data)) return undefined
   return await replaceCheck(ctx, data, failed, snapshot, next)

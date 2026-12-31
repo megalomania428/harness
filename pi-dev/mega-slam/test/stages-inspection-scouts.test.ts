@@ -5,6 +5,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { ModelChoice } from '../src/core/models.ts'
+import { RpcError } from '../src/core/rpc.ts'
 import type { RunController } from '../src/core/run.ts'
 import type { StageRegistry } from '../src/core/stage.ts'
 import { inspectionStage, type InspectionResult } from '../src/stages/inspection/index.ts'
@@ -430,6 +431,25 @@ void test('a repeat of a stalled round does not compact the scouts again', async
   assert.equal(retried.length, 2)
   assert.ok(retried.every((call) => call.text.includes('# Скаут:')))
   assert.ok(retried.every((call) => !call.text.includes('compact_context')))
+})
+void test('an error of pi-subagents pauses the run and keeps the scout', async () => {
+  const run = await started()
+  run.built.subagents.failNext = new RpcError('error', 'boom')
+  await architect(run, {
+    action: 'inspect', mode: 'all', inquiry_path: await inquiry(run, 1)
+  })
+  assert.ok((run.controller.snapshot.paused?.reason ?? '').includes('boom'))
+  await run.controller.resume()
+  await settle(run.controller)
+  assert.equal(run.controller.snapshot.paused, undefined)
+  assert.equal(scoutCalls(run).length, 2)
+  for (const name of ['worker', 'lead']) {
+    const report = file(run, `facts-01-${name}.md`)
+    await writeFile(report, '# Факты\n')
+    await scout(run, report, DONE)
+  }
+  assert.equal(turns(run).length, 2)
+  assert.ok(!lastTurn(run).includes('boom'))
 })
 void test('a round where every scout fails pauses the run', async () => {
   const run = await started()

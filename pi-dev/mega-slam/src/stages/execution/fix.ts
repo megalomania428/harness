@@ -299,7 +299,7 @@ export async function replaceFixer (
   const fix = data.run.fix
   if (fix === undefined || !isFixer(data.run)) return undefined
   const failed = `доработчик ${data.run.model} отказал: ${failure.reason}`
-  const snapshot = await failedSnapshot(ctx, data, failed, failure.reason)
+  const snapshot = await failedSnapshot(ctx, data, failed, failure)
   if (snapshot === undefined) return undefined
   const models = fixerModels(ctx, fix.complexity)
   const next = checkOf(data).model + 1

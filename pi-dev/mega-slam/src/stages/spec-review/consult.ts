@@ -6,7 +6,6 @@ import type { AgentAnswer, AgentFailure, StageContext } from '../../core/stage.t
 import { isFile } from '../../paths.ts'
 import type { Role } from '../../templates.ts'
 import type { Reviewer } from './assignments.ts'
-import { DECLINED, SUBAGENTS } from './run.ts'
 // A refused file goes back this many times in a row before its reviewer leaves the
 // consultation, as a scout leaves its round.
 const MAX_RETURNS = 3
@@ -176,7 +175,7 @@ export async function consultFailure (
     item.purpose === failure.purpose && item.state === 'working')
   if (voice === undefined) return undefined
   const why = `${consultation.title}, ревьюер ${voice.name} отказал – ${failure.reason}`
-  if (failure.reason === DECLINED || failure.reason.startsWith(SUBAGENTS)) {
+  if (failure.kind === 'launch') {
     await ctx.ledger.event(`${why}; это не отказ ревьюера – пауза прогона`)
     return undefined
   }

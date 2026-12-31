@@ -8,10 +8,6 @@ import type { Reviewer } from './assignments.ts'
 // Refused result files go back this many times in a row before the reviewer drops out
 // of the run, as refused reports of the scouts do.
 const MAX_RETURNS = 3
-// The reasons of the core for a launch the human declined and for an error of
-// pi-subagents, as execution tells them apart; neither is a failure of the reviewer.
-export const DECLINED = 'запуск отменён человеком'
-export const SUBAGENTS = 'pi-subagents: '
 interface RunReviewer {
   model: string
   name: string
@@ -160,7 +156,7 @@ export async function runFailure (
     item.purpose === failure.purpose && item.state === 'working')
   if (reviewer === undefined) return undefined
   const label = `${round.label}, ревьюер ${reviewer.name} отказал – ${failure.reason}`
-  if (failure.reason === DECLINED || failure.reason.startsWith(SUBAGENTS)) {
+  if (failure.kind === 'launch') {
     await ctx.ledger.event(`${label}; это не отказ ревьюера – пауза прогона`)
     return undefined
   }

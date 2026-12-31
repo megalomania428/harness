@@ -2,17 +2,19 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join, relative } from 'node:path'
 import { mock, test } from 'node:test'
 import { SessionManager, type ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { ATTACH_TYPE } from '../src/coordinator/attach.ts'
 import { REGISTER_EVENT } from '../src/core/agents.ts'
 import { NULL_MODEL, NULL_PROVIDER } from '../src/core/models.ts'
-import { PEER_MESSAGE_EVENT, RPC_REPLY, RPC_REQUEST } from '../src/core/rpc.ts'
+import {
+  PEER_MESSAGE_EVENT, RPC_REPLY, RPC_REQUEST, SUPERVISOR_EVENT
+} from '../src/core/rpc.ts'
 import megaSlam, {
   bindSession, boundRunDir, parseCommand, restoreNullModel, RUN_ENTRY, taskText, tell
 } from '../src/extension.ts'
-import { holdFs, tempDir } from './helpers.ts'
+import { failFs, holdFs, tempDir, withEnv } from './helpers.ts'
 import { loadState, saveState } from '../src/core/state.ts'
 import { buildRun, fakeBus, type BuiltRun } from './run-builder.ts'
 void test('task.md keeps the argument and an intact copy of the plan', async () => {
@@ -170,6 +172,9 @@ async function reopenedSession (): Promise<{
   stop: () => void
   reply: () => void
   attach: () => void
+  request: (replyTo?: string) => void
+  turn: () => void
+  select: () => Promise<void>
   foreign: () => Promise<void>
   sibling: () => Promise<void>
   unbound: () => Promise<void>
@@ -261,6 +266,21 @@ async function reopenedSession (): Promise<{
         }
       })
     },
+    // The model of the regulation session starts a turn.
+    turn: () => { handlers.get('agent_start')?.({}, { ...ctx, abort: () => undefined }) },
+    // The human picks a real model in the regulation session.
+    select: async () => {
+      await handlers.get('model_select')?.({ model: { provider: 'real', id: 'm' } }, ctx)
+    },
+    request: (replyTo = 't2') => {
+      events.emit(SUPERVISOR_EVENT, {
+        runId: 'r2',
+        replyTo,
+        agent: 'scout',
+        reason: 'need_decision',
+        message: 'какой путь?'
+      })
+    },
     // A fork of the regulation session opens: it has the run entry and a runtime of its
     // own.
     foreign: async () => {
@@ -327,6 +347,199 @@ void test('a reply between a shutdown and the next start goes to the reopened ru
       session.stop()
     }
   })
+void test('a run started under a relative SPECS_REPO is bound by its full path',
+  async () => {
+    type Handler = (event: unknown, ctx: unknown) => unknown
+    type Run = (args: string, ctx: unknown) => Promise<void>
+    const built = await buildRun()
+    const handlers = new Map<string, Handler>()
+    const commands = new Map<string, Run>()
+    let runDir = ''
+    const events = fakeBus()
+    events.on(REGISTER_EVENT, (request) => {
+      const registration = { dispose: () => undefined }
+      ;(request as { result?: unknown }).result = { ok: true, registration }
+    })
+    const capabilities = await built.subagents.ping()
+    events.on(RPC_REQUEST, (raw) => {
+      const { requestId } = raw as { requestId: string }
+      events.emit(`${RPC_REPLY}${requestId}`, { success: true, data: capabilities })
+    })
+    megaSlam({
+      events,
+      registerProvider: () => undefined,
+      registerCommand: (name: string, options: { handler: Run }) => {
+        commands.set(name, options.handler)
+      },
+      registerTool: () => undefined,
+      getAllTools: () => [{ name: 'ask_user' }],
+      getThinkingLevel: () => 'low',
+      on: (name: string, handler: Handler) => { handlers.set(name, handler) },
+      setModel: async () => true,
+      appendEntry: (_type: string, data: { runDir: string }) => { runDir = data.runDir }
+    } as unknown as ExtensionAPI)
+    const names = ['relative', '']
+    const never = async (): Promise<undefined> => await new Promise(() => undefined)
+    const told: string[] = []
+    const ctx = {
+      cwd: built.mainDir,
+      hasUI: true,
+      ui: {
+        notify: (text: string) => { told.push(text) },
+        select: never,
+        input: async () => names.shift() ?? await never()
+      },
+      model: { provider: 'fake', id: 'worker' },
+      modelRegistry: { find: () => NULL, hasConfiguredAuth: () => true },
+      sessionManager: {
+        getEntries: () => [],
+        getSessionId: () => 'session-start',
+        appendMessage: () => undefined
+      }
+    }
+    try {
+      const specsRepo = relative(process.cwd(), built.state.specsRepo)
+      await withEnv({ SPECS_REPO: specsRepo }, async () => {
+        await commands.get('mega-slam')?.('задача без плана', ctx)
+      })
+      assert.ok(isAbsolute(runDir), told.join('; '))
+      assert.equal((await loadState(runDir)).specsRepo, built.state.specsRepo)
+    } finally {
+      await handlers.get('session_shutdown')?.({}, ctx)
+    }
+  })
+void test('a refused ledger line of a stray turn is told to the human', async () => {
+  const session = await reopenedSession()
+  try {
+    await session.start()
+    const restore = failFs('appendFile', (args) => args[1].includes('ход модели'))
+    try {
+      // An unhandled rejection fails the test as well.
+      session.turn()
+      const end = Date.now() + 15_000
+      while (!session.told.some((text) => text.includes('строка журнала не записана'))) {
+        assert.ok(Date.now() < end, 'the refusal was not told')
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+    } finally {
+      restore()
+    }
+  } finally {
+    session.stop()
+  }
+})
+void test('a refused ledger line of a picked model does not hide the warning',
+  async () => {
+    const session = await reopenedSession()
+    try {
+      await session.start()
+      const restore = failFs('appendFile', (args) => args[1].includes('модель сессии'))
+      try {
+        await session.select()
+      } finally {
+        restore()
+      }
+      assert.ok(session.told.some((text) => text.includes('строка журнала не записана')))
+      assert.ok(session.told.some((text) => text.includes('только на mega-slam/none')))
+    } finally {
+      session.stop()
+    }
+  })
+void test('a supervisor request around a close is asked by the reopened run',
+  async () => {
+    // Before the close it waits in the queue, after it no controller listens.
+    for (const queued of [true, false]) {
+      const session = await reopenedSession()
+      try {
+        await session.start()
+        if (queued) session.request()
+        session.stop()
+        if (!queued) session.request()
+        await session.start()
+        const end = Date.now() + 15_000
+        const asked = async (): Promise<number> =>
+          (await loadState(session.built.runDir)).prompts.filter(({ target }) =>
+            target.kind === 'supervisor' && target.replyTo === 't2').length
+        while (await asked() === 0) {
+          assert.ok(Date.now() < end, 'the request was not asked')
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        assert.equal(await asked(), 1)
+      } finally {
+        session.stop()
+      }
+    }
+  })
+// pi-subagents emits an unanswered request again to the instance that reopens the run;
+// the closed one may have saved its question or only left the request.
+void test('a supervisor request emitted again after a reopening is asked once',
+  async () => {
+    for (const saved of [true, false]) {
+      const session = await reopenedSession()
+      const asked = async (): Promise<string[]> =>
+        (await loadState(session.built.runDir)).prompts.flatMap(({ target }) =>
+          target.kind === 'supervisor' && target.replyTo !== 't' ? [target.replyTo] : [])
+      const wait = async (replyTo: string): Promise<void> => {
+        const end = Date.now() + 15_000
+        while (!(await asked()).includes(replyTo)) {
+          assert.ok(Date.now() < end, 'the request was not asked')
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+      }
+      try {
+        await session.start()
+        session.request()
+        if (saved) await wait('t2')
+        session.stop()
+        await session.start()
+        session.request()
+        // Asked after the repeat, so the queue has passed it once this one is saved.
+        session.request('marker')
+        await wait('marker')
+        assert.deepEqual(await asked(), ['t2', 'marker'])
+      } finally {
+        session.stop()
+      }
+    }
+  })
+
+void test('a refused ledger line does not keep the opened run unreconciled', async () => {
+  const session = await reopenedSession()
+  const { built } = session
+  // Only the reconciliation tells an unanswered request of an older process.
+  built.state.agents['scout/x'] = {
+    key: 'scout/x',
+    role: 'scout',
+    model: 'x',
+    runIds: [],
+    notes: [],
+    pending: {
+      operationId: 'op',
+      stage: 'inspection',
+      purpose: 'stub',
+      answer: { stage: 'watch', name: 'moderator-idle' },
+      assignmentPath: join(built.runDir, 'assignment.md'),
+      sentAt: new Date().toISOString(),
+      corrections: 0,
+      failures: 0
+    }
+  }
+  await saveState(built.state)
+  const restore = failFs('appendFile', (args) =>
+    args[1].includes('сессия регламента открыта'))
+  try {
+    await session.start()
+    assert.ok(session.told.some((text) => text.includes('строка журнала не записана')))
+    const end = Date.now() + 15_000
+    while ((await loadState(built.runDir)).paused === undefined) {
+      assert.ok(Date.now() < end, 'the run was not reconciled')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  } finally {
+    restore()
+    session.stop()
+  }
+})
 async function forkBound (built: BuiltRun): Promise<void> {
   const end = Date.now() + 15_000
   while ((await loadState(built.runDir)).coordinator?.sessionId !== 'fork') {

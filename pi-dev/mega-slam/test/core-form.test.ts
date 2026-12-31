@@ -4,6 +4,7 @@ import type { Theme } from '@earendil-works/pi-coding-agent'
 import {
   askHuman, CUSTOM_LABEL, DONE_LABEL, FormState, questionsText, SKIP_LABEL
 } from '../src/core/form.ts'
+import { registerAskTool } from '../src/core/ask-tool.ts'
 import type { Question } from '../src/core/questions.ts'
 import { FakeUi } from './run-builder.ts'
 const QUESTIONS: Question[] = [
@@ -91,4 +92,25 @@ void test('the form shows the details of the options in every form', async () =>
   ui.script.push('1. A – если тесты зелёные')
   assert.deepEqual(await askHuman(ui.context, detailed), { one: { values: ['a'] } })
   assert.ok(questionsText('Вопросы', detailed).includes('если тесты зелёные'))
+})
+void test('an abort of the turn closes the form of the ask_user tool', async () => {
+  type Pi = Parameters<typeof registerAskTool>[0]
+  type Tool = Parameters<Pi['registerTool']>[0]
+  let tool: Tool | undefined
+  const pi: unknown = { registerTool: (given: Tool) => { tool = given } }
+  registerAskTool(pi as Pi)
+  assert.ok(tool !== undefined)
+  const stop = new AbortController()
+  const ui = new FakeUi()
+  Object.assign(ui.context.ui, {
+    input: async (_title: string, _text?: string, opts?: { signal?: AbortSignal }) => {
+      assert.equal(opts?.signal, stop.signal)
+      stop.abort()
+    }
+  })
+  const params = { questions: [{ id: 'free', question: 'Свободно?' }] }
+  const ctx = ui.context as unknown as Parameters<Tool['execute']>[4]
+  const given = await tool.execute('call', params, stop.signal, undefined, ctx)
+  assert.deepEqual(given.content,
+    [{ type: 'text', text: 'The user put the form off unanswered.' }])
 })

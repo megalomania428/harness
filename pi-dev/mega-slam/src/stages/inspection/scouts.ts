@@ -236,8 +236,9 @@ async function answered (
   })
   return { kind: 'working', data: next }
 }
-// Undefined pauses the run once every scout failed, reports on disk or not:
-// /mega-slam continue sends the last one its request again, the others stay failed.
+// Undefined pauses the run: for a declined launch or an error of pi-subagents, which are
+// no failure of the scout, and once every scout failed, reports on disk or not.
+// /mega-slam continue sends the scout its request again, the failed others stay failed.
 async function failed (
   ctx: StageContext, raw: unknown, failure: AgentFailure
 ): Promise<ResearchStep | undefined> {
@@ -245,6 +246,11 @@ async function failed (
   const scout = round.scouts.find((item) =>
     item.purpose === failure.purpose && item.state === 'working')
   if (scout === undefined) return undefined
+  if (failure.kind === 'launch') {
+    await ctx.ledger.event(`${round.label}: ${scout.model} отказал – ` +
+      `${failure.reason}; это не отказ скаута – пауза прогона`)
+    return undefined
+  }
   await ctx.ledger.event(`${round.label}: ${scout.model} отказал – ${failure.reason}`)
   const next = replaced(round, scout, { state: 'failed', note: failure.reason })
   const step = await closed(ctx, next)

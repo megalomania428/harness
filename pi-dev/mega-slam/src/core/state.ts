@@ -1,4 +1,4 @@
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import type { Role } from '../templates.ts'
 import { readJson, writeFileAtomic } from './fs.ts'
 import type { ModelChoice } from './models.ts'
@@ -70,6 +70,9 @@ export interface PendingRequest {
   deferredWatch?: boolean
   // Waits for /mega-slam continue after a failure or a launch of unknown outcome.
   stale?: boolean
+  // pi-subagents was not called for the message, or for the assignment without one:
+  // continue sends it and asks nobody whether the launch happened.
+  unsent?: boolean
   // pi-subagents may have started the launch: no new one without a check or the human.
   unknownLaunch?: boolean
   // When the message of the launch went out: the idle watch counts from it until the
@@ -277,7 +280,9 @@ export async function saveState (state: RunState): Promise<void> {
 }
 export async function loadState (runDir: string): Promise<RunState> {
   const value = await readJson(statePath(runDir))
-  if (!isRecord(value) || value.version !== 1 || value.runDir !== runDir) {
+  // The start of a run by an older version saved a relative SPECS_REPO as it was.
+  if (!isRecord(value) || value.version !== 1 || typeof value.runDir !== 'string' ||
+    resolve(value.runDir) !== resolve(runDir)) {
     throw new Error(`${statePath(runDir)} is not a state of this run`)
   }
   return value as unknown as RunState

@@ -17,9 +17,10 @@ import { writeFileAtomic } from './core/fs.ts'
 import { ledgerHeader } from './core/ledger.ts'
 import { NULL_MODEL, NULL_PROVIDER, registerNullProvider } from './core/models.ts'
 import { NAME_RE, namesFromPlan, type RunNames } from './core/names.ts'
-import { subagentsClient, type PeerReply } from './core/rpc.ts'
+import { subagentsClient, type PeerReply, type SupervisorRequest } from './core/rpc.ts'
 import {
-  RunController, leaveMessages, takeMessages, takeOwnership, type ControllerDeps
+  RunController, leaveMessages, takeMessages, takeOwnership, takeRequests,
+  type ControllerDeps
 } from './core/run.ts'
 import { isRecord } from './core/schema.ts'
 import {
@@ -172,9 +173,20 @@ export default function megaSlam (pi: ExtensionAPI): void {
   // pi-subagents gives each reply once, also while no controller runs: before the run is
   // loaded and between a shutdown and the next start. It waits here for the controller.
   const early: PeerReply[] = []
+  // The same for the requests of the agents to their supervisor.
+  const requests: SupervisorRequest[] = []
   let offEarly: (() => void) | undefined
   const listenEarly = (): void => {
-    offEarly ??= rpc.onPeerReply((reply) => { early.push(reply) })
+    if (offEarly !== undefined) return
+    const offs = [
+      rpc.onPeerReply((reply) => { early.push(reply) }),
+      rpc.onSupervisor((request) => { requests.push(request) })
+    ]
+    offEarly = () => { for (const off of offs) off() }
+  }
+  const forget = (): void => {
+    early.length = 0
+    requests.length = 0
   }
   const stopEarly = (): void => {
     offEarly?.()
@@ -212,6 +224,14 @@ export default function megaSlam (pi: ExtensionAPI): void {
       await actionRequested(host, item)
     }
   }
+  // A line the disk refuses must not keep an open run from its start or reconciliation.
+  const log = async (active: RunController | undefined, text: string): Promise<void> => {
+    try {
+      await active?.ledger.event(text)
+    } catch (error) {
+      tell(session, `mega-slam: строка журнала не записана: ${message(error)}`, 'warning')
+    }
+  }
   const attach = async (state: RunState, reason: string): Promise<RunController> => {
     registrations = registerAgents(pi.events)
     const created = new RunController(state, deps)
@@ -221,7 +241,7 @@ export default function megaSlam (pi: ExtensionAPI): void {
     stopEarly()
     controller = created
     for (const item of takeMessages(state.runDir)) created.peerMessage(item)
-    await created.ledger.event(reason)
+    await log(created, reason)
     return created
   }
   const startRun = async (
@@ -258,7 +278,8 @@ export default function megaSlam (pi: ExtensionAPI): void {
     const names = (planPath === undefined ? undefined : namesFromPlan(planPath)) ??
       await askNames(ctx)
     if (names === undefined) throw new Error('прогон не начат: нет краткого имени')
-    const specsRepo = envDefault('SPECS_REPO', DEFAULT_SPECS_REPO)
+    // Absolute, so the run opens from any directory and by either of its paths.
+    const specsRepo = resolve(envDefault('SPECS_REPO', DEFAULT_SPECS_REPO))
     const runRel = await createRunDir({ mainDir, specsRepo, ...names })
     const runDir = join(specsRepo, runRel)
     await writeFileAtomic(join(runDir, 'task.md'), await taskText(argument, planPath))
@@ -278,7 +299,7 @@ export default function megaSlam (pi: ExtensionAPI): void {
     await bindSession(pi, ctx.sessionManager, nullModel, runDir)
     const created = await attach(state, `начало прогона ${runRel}, модель модератора ` +
       state.sessionModel)
-    await created.ledger.event(opener.event)
+    await log(created, opener.event)
     tell(ctx, `mega-slam: прогон ${runRel} начат`)
     void created.begin({})
   }
@@ -365,11 +386,11 @@ export default function megaSlam (pi: ExtensionAPI): void {
     const runDir = boundRunDir(ctx)
     bound = runDir !== undefined
     // Replies kept after a shutdown belong to the run it closed.
-    if (left !== undefined && left !== runDir) early.length = 0
+    if (left !== undefined && left !== runDir) forget()
     left = undefined
     if (runDir === undefined) {
       stopEarly()
-      early.length = 0
+      forget()
       return
     }
     const turn = shutdowns
@@ -385,12 +406,15 @@ export default function megaSlam (pi: ExtensionAPI): void {
       }
       const reopened = await attach(state, `сессия регламента открыта (${event.reason})`)
       if (!nulled) {
-        await reopened.ledger.event('модель mega-slam/none не включилась при открытии, ' +
+        await log(reopened, 'модель mega-slam/none не включилась при открытии, ' +
           'ходы модели сессии прерываются')
       }
       void reopened.reconcile()
       // Queued after the reconciliation, in the order they came.
       for (const reply of early.splice(0)) reopened.peerReply(reply)
+      for (const request of [...takeRequests(runDir), ...requests.splice(0)]) {
+        reopened.supervisorRequest(request)
+      }
     } catch (error) {
       tell(ctx, `mega-slam: прогон ${runDir} не открыт: ${message(error)}`, 'error')
     }
@@ -425,13 +449,13 @@ export default function megaSlam (pi: ExtensionAPI): void {
     if (nullModel === undefined || !await pi.setModel(nullModel)) return
     const text = `модель сессии ${event.model.provider}/${event.model.id} ` +
       `заменена на ${NULL_PROVIDER}/${NULL_MODEL}`
-    await active?.ledger.event(text)
+    await log(active, text)
     tell(ctx, 'mega-slam: сессия регламента работает только на mega-slam/none',
       'warning')
   })
   pi.on('agent_start', (_event, ctx) => {
     if (controller === undefined && !bound) return
     ctx.abort()
-    void controller?.ledger.event('ход модели сессии регламента отклонён')
+    void log(controller, 'ход модели сессии регламента отклонён')
   })
 }

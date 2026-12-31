@@ -455,15 +455,14 @@ void test('an unreadable tree after a failed executor pauses for continue', asyn
   git(nested, 'init', '-q')
   await failThrice(built, controller)
   const reason = controller.snapshot.paused?.reason ?? ''
-  assert.notEqual(reason, '')
-  assert.ok(!reason.startsWith('ошибка регламента'), reason)
-  assert.ok((await ledger(built)).includes('снимок после отказа не сделан'))
+  assert.ok(reason.startsWith('ошибка регламента'), reason)
   assert.equal((await assignments(built, 'lead')).length, 0)
   const calls = built.subagents.calls.length
   await rm(nested, { recursive: true, force: true })
   await controller.resume()
   await settle(controller)
   assert.equal(built.subagents.calls.length, calls + 1)
+  assert.equal((await assignments(built, 'lead')).length, 1)
   assert.equal(controller.snapshot.paused, undefined)
   controller.close()
 })

@@ -8,7 +8,7 @@ import {
   assignmentFields, buildAssignment, listAssignments, type JsonSchema
 } from '../templates.ts'
 import { agentName } from './agents.ts'
-import { askHuman, questionsText } from './form.ts'
+import { askHuman, closedBy, questionsText } from './form.ts'
 import { pad2, readContract, writeFileAtomic } from './fs.ts'
 import { ledgerOf, type Ledger } from './ledger.ts'
 import type { ModelCatalog } from './models.ts'
@@ -23,12 +23,13 @@ import {
 } from './rpc.ts'
 import {
   peerItems, saveState, type AgentRecord, type ContractWrite, type Pause, type PeerItem,
-  type PendingPrompt, type PromptReply, type PromptTarget, type RunAction, type RunState
+  type PendingPrompt, type PendingRequest, type PromptReply, type PromptTarget,
+  type RunAction, type RunState
 } from './state.ts'
 import {
-  STAGE_ORDER, type AgentAnswer, type AmendAction, type FormContext, type RequestSpec,
-  type Stage, type StageContext, type StageEffect, type StageRegistry, type StageStep,
-  type UiContext
+  STAGE_ORDER, type AgentAnswer, type AgentFailure, type AmendAction, type FormContext,
+  type RequestSpec, type Stage, type StageContext, type StageEffect, type StageRegistry,
+  type StageStep, type UiContext
 } from './stage.ts'
 // Answers out of schema and failed turns an agent gets back before the run stops for
 // the human.
@@ -178,6 +179,10 @@ export interface QuestionChannel {
   readonly takeOver: (host: ChannelHost) => void
 }
 type Result = Pick<Completion, 'success' | 'state' | 'output' | 'error'>
+function heldOf (result: Result): NonNullable<PendingRequest['held']> {
+  const { success, state, output, error } = result
+  return { success, state, output, ...(error === undefined ? {} : { error }) }
+}
 function schemas (): Map<string, JsonSchema> {
   const pairs = listAssignments()
     .map((item): [string, JsonSchema] => [`${item.stage}/${item.name}`, item.answer])
@@ -188,6 +193,9 @@ function modelPart (model: string): string {
   const id = model.slice(model.indexOf('/') + 1)
   const colon = id.lastIndexOf(':')
   return (colon > 0 ? id.slice(0, colon) : id).replace(/[^A-Za-z0-9._-]+/g, '-')
+}
+function requestKey (request: { runId: string, replyTo: string }): string {
+  return JSON.stringify([request.runId, request.replyTo])
 }
 function message (error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -252,6 +260,21 @@ export function takeMessages (runDir: string): PeerMessage[] {
   return left
 }
 
+// The supervisor requests no controller has asked the human about, by run.
+function leftRequests (): Map<string, SupervisorRequest[]> {
+  const key = Symbol.for('mega-slam.left-requests')
+  const holder = globalThis as { [key]?: Map<string, SupervisorRequest[]> }
+  holder[key] ??= new Map()
+  return holder[key]
+}
+
+// Gives each left request once, to the controller that has just started.
+export function takeRequests (runDir: string): SupervisorRequest[] {
+  const left = leftRequests().get(runDir) ?? []
+  leftRequests().delete(runDir)
+  return left
+}
+
 // The files of a run have one owner: the next controller reads state.json only after the
 // work of the closed ones has ended. Work over the limit keeps the run closed.
 export async function takeOwnership (
@@ -301,8 +324,8 @@ export class RunController {
   private finishDue = false
   // Agents whose status is asked again by the timer after a restart.
   private readonly watch = new Set<string>()
-  // Runs this controller interrupted for a watcher: only after a restart does a run
-  // still running with the intent need the interrupt again.
+  // Runs this controller interrupted for a watcher, a stop or a dropped request: only
+  // after a restart does a run still running with the intent need the interrupt again.
   private readonly watchSent = new Set<string>()
   // Amendments already logged as waiting for an architect.
   private readonly waitingAmends = new Set<string>()
@@ -312,10 +335,15 @@ export class RunController {
   private readonly unhandled = new Set<PeerReply>()
   // Messages of peer sessions whose work has not ended: pi-subagents gives each once.
   private readonly messages = new Set<PeerMessage>()
+  // Supervisor requests whose question no save of the run has yet: pi-subagents gives
+  // each once.
+  private readonly requests = new Set<SupervisorRequest>()
   // The reply of the work of the queue: handled once a save stores what it did.
   private replying: PeerReply | undefined
   // A dropped question whose withdrawal goes once a save has stored it.
   private toWithdraw: PendingPrompt | undefined
+  // Supervisor requests whose reply pi-subagents took: a repeat of one asks nothing.
+  private readonly answeredRequests = new Set<string>()
   // The open forms by prompt: an answer of the coordinator closes its form.
   private readonly dismissals = new Map<string, AbortController>()
   // The timers of the resumes that wait for the session file of the agent.
@@ -326,6 +354,10 @@ export class RunController {
   private readonly begun = new Promise<void>((resolve) => { this.markBegun = resolve })
   // The effects of the stage handler that runs now.
   private effects: StageEffect[] | undefined
+  // Counts the steps the stages made and the replies handed to agents: an event or a
+  // reply that got this far is handled, even when a later save fails, and must not go
+  // there again.
+  private accepted = 0
   // Counts the saves, so a drain can tell whether a failed effect reached state.json.
   private saves = 0
   // Question sets, forms and pauses the channel has not heard of: no save has them yet.
@@ -362,7 +394,7 @@ export class RunController {
       void this.guarded(async () => { await this.onCompletion(completion) })
     }))
     this.offs.push(this.deps.rpc.onSupervisor((request) => {
-      void this.guarded(async () => { await this.onSupervisor(request) })
+      this.supervisorRequest(request)
     }))
     if (this.deps.questions !== undefined) {
       this.offs.push(this.deps.rpc.onPeerReply((reply) => { this.peerReply(reply) }))
@@ -448,6 +480,8 @@ export class RunController {
     } while (tail !== this.queue)
     await Promise.allSettled([...this.writing])
     leaveMessages(this.state.runDir, this.messages)
+    const requests = leftRequests().get(this.state.runDir) ?? []
+    leftRequests().set(this.state.runDir, [...requests, ...this.requests])
     return [...this.unhandled]
   }
 
@@ -472,30 +506,29 @@ export class RunController {
 
   // A failure of the regulation itself stops the run for the human instead of losing it.
   // The saved stage effects take place after the operation, so a failed effect cannot
-  // undo the saved step that asked for it.
+  // undo the saved step that asked for it. The pause of a failure goes in the same step:
+  // the next one must not take a completion as if the run went on.
   private async guarded (work: () => Promise<void>): Promise<void> {
-    try {
-      await this.serial(async () => {
-        try {
-          await work()
-          // A closed controller leaves the queue to the one that takes the run over.
-          if (!this.closed) await this.drainOutbox()
-          if (!this.closed && this.finishDue && this.settled()) {
-            this.finishDue = false
-            await this.finish()
-          }
-        } catch (error) {
-          if (!this.closed) throw error
-          // No later work of a closed controller runs, so the failure ends in this one.
-          await this.fail(error)
+    await this.serial(async () => {
+      try {
+        await work()
+        // A closed controller leaves the queue to the one that takes the run over.
+        if (!this.closed) await this.drainOutbox()
+        if (!this.closed && this.finishDue && this.settled()) {
+          this.finishDue = false
+          await this.finish()
         }
-      })
-    } catch (error) {
-      await this.serial(async () => { await this.fail(error) }).catch(() => undefined)
-    }
+      } catch (error) {
+        await this.fail(error)
+      }
+    }).catch(() => undefined)
   }
 
   private async fail (error: unknown): Promise<void> {
+    // A run already paused keeps its reason: only this text tells the human of the error.
+    if (this.state.paused !== undefined) {
+      this.deps.notify(`mega-slam: ошибка регламента в паузе: ${message(error)}`)
+    }
     // The pause goes first: it stays in memory when the disk refuses the save and the
     // ledger, so continue takes the run up once the disk is back.
     await this.pauseRun(`ошибка регламента: ${message(error)}`).catch(() => {
@@ -588,6 +621,7 @@ export class RunController {
     } finally {
       this.effects = outer
     }
+    this.accepted++
     settle?.(step)
     if (step?.kind === 'exit') effects.push(...this.leave(effects))
     // In place: a drain running now goes on with what this handler added.
@@ -721,10 +755,20 @@ export class RunController {
     if (record.intent !== 'drop' || pending?.runId === undefined) return
     pending.dropFor = pending.runId
     await this.save()
-    if (!await this.interrupt(record)) {
-      pending.dropFor = undefined
-      await this.save()
+    // A second interrupt of the turn could fail and take its end for a Stop.
+    if (this.watchSent.has(pending.runId) || await this.interrupt(record)) {
+      this.awaitEnd(record)
+      return
     }
+    pending.dropFor = undefined
+    await this.save()
+  }
+
+  // The interrupt is out: the timer asks the session if its completion never comes.
+  private awaitEnd (record: AgentRecord): void {
+    const runId = record.pending?.runId
+    if (runId !== undefined) this.watchSent.add(runId)
+    this.watch.add(record.key)
   }
 
   private async enterStage (id: string, input: unknown): Promise<void> {
@@ -742,8 +786,8 @@ export class RunController {
     this.state.phase = 'stage'
     this.state.next = undefined
     this.state.stage = { id, data: undefined }
-    await this.ledger.event(`этап ${id}: вход`)
     try {
+      await this.ledger.event(`этап ${id}: вход`)
       await this.stageCall(async (context) => await stage.enter(context, input))
     } catch (error) {
       // A failed entry leaves the run waiting for the stage: continue enters it again.
@@ -765,19 +809,26 @@ export class RunController {
       return
     }
     this.state.results[current.id] = step.result
-    await this.ledger.event(`этап ${current.id}: выход`)
-    await this.commit()
     const index = (STAGE_ORDER as readonly string[]).indexOf(current.id)
     const next = STAGE_ORDER[index + 1]
+    // The stage is over before the writes of its exit: when one of them fails, continue
+    // enters the next stage or sends the outcome of the done run.
+    this.state.stage = undefined
     if (next === undefined) {
       this.state.phase = 'done'
-      this.state.stage = undefined
-      // A failed save pauses the done run; continue then sends its outcome.
       this.finishDue = true
-      await this.save()
-      return
+    } else {
+      this.state.phase = 'waiting'
+      this.state.next = { id: next, input: step.result }
     }
-    await this.enterStage(next, step.result)
+    try {
+      await this.ledger.event(`этап ${current.id}: выход`)
+    } finally {
+      // Continue goes on from the next stage and does not come back to this commit.
+      await this.commit()
+    }
+    if (next === undefined) await this.save()
+    else await this.enterStage(next, step.result)
   }
 
   private async dispatch (
@@ -886,6 +937,9 @@ export class RunController {
     const path = join(this.state.runDir, `assignment-${spec.role}-${stageNo}-` +
       `${pad2(this.state.counters.assignments)}-${modelPart(spec.model)}.md`)
     await writeFileAtomic(path, text)
+    const compact = spec.compact !== undefined && record.sessionKey !== undefined &&
+      this.deps.toolNames().includes('compact_context')
+    const body = compact ? MESSAGES.compact(spec.compact ?? '', path) : text
     record.pending = {
       operationId: randomUUID(),
       stage,
@@ -894,15 +948,23 @@ export class RunController {
       assignmentPath: path,
       sentAt: new Date().toISOString(),
       corrections: 0,
-      failures: 0
+      failures: 0,
+      // Saved unsent: a restart before the call sends this very message.
+      message: body,
+      unsent: true
     }
-    await this.save()
-    const compact = spec.compact !== undefined && record.sessionKey !== undefined &&
-      this.deps.toolNames().includes('compact_context')
+    try {
+      await this.save()
+    } catch (error) {
+      // The effect or the amendment behind the request asks for it again on continue.
+      record.pending = undefined
+      this.state.counters.assignments--
+      throw error
+    }
     if (spec.compact !== undefined && !compact && record.sessionKey !== undefined) {
       await this.ledger.event(`${key}: compact_context нет в профиле – без сжатия`)
     }
-    await this.send(record, compact ? MESSAGES.compact(spec.compact ?? '', path) : text)
+    await this.send(record, body)
   }
 
   // Sends the message to the persistent session of the agent, spawning it the first
@@ -919,7 +981,14 @@ export class RunController {
     // leaves a launch of unknown outcome, which only a check or the human repeats.
     pending.deferred = undefined
     pending.deferredWatch = undefined
-    await this.save()
+    pending.unsent = undefined
+    try {
+      await this.save()
+    } catch (error) {
+      // No call was made: continue sends this very message.
+      pending.unsent = true
+      throw error
+    }
     // The launch counts from the call: an event of the run may come before its reply.
     const sentAt = (this.deps.now?.() ?? new Date()).toISOString()
     let launch: Launch
@@ -935,6 +1004,7 @@ export class RunController {
     // controls a child by its latest run, pi-web by its session.
     record.sessionKey = launch.sessionKey
     record.sessionByRun = launch.sessionKey === launch.runId ? true : undefined
+    this.accepted++
     record.notes = []
     pending.runId = launch.runId
     pending.launchedAt = sentAt
@@ -973,6 +1043,8 @@ export class RunController {
       pending.stale = true
       pending.unknownLaunch = true
       pending.missingSince = undefined
+      // The message may be in: only the check of retry sends it again.
+      this.accepted++
       await this.save()
       const cause = error.code === 'timeout' ? 'нет ответа pi-subagents' : error.message
       await this.pauseRun(`${record.key}: неизвестен исход запуска, ${cause}`)
@@ -980,7 +1052,7 @@ export class RunController {
     }
     if (error instanceof RpcError && error.message.includes(NO_SESSION_FILE) &&
       pending.watchFor !== undefined && await this.awaitSessionFile(record, text)) return
-    await this.giveUp(record, `pi-subagents: ${message(error)}`)
+    await this.giveUp(record, `pi-subagents: ${message(error)}`, 'launch')
   }
 
   // The resume of a turn a watcher interrupted waits for the session file of the child:
@@ -1071,6 +1143,36 @@ export class RunController {
       await this.endDrop(record, 'итог хода снятого запроса отброшен')
       return
     }
+    const result = completion.interrupted ? undefined : completion
+    await this.afterTurn(record, async () => {
+      await this.turnEnded(record, pending, completion)
+    }, result)
+  }
+
+  // The turn is over and no event tells of it again: work that fails before the next
+  // message to the agent leaves the result, or the interrupted turn, for continue.
+  private async afterTurn (
+    record: AgentRecord, work: () => Promise<void>, result?: Result
+  ): Promise<void> {
+    const pending = record.pending
+    if (pending === undefined) return
+    const { runId, corrections, failures } = pending
+    try {
+      await work()
+    } catch (error) {
+      if (record.pending === pending && pending.runId === runId &&
+        pending.asking !== true && pending.stale !== true) {
+        Object.assign(pending, { corrections, failures })
+        if (result === undefined) pending.interrupted = true
+        else pending.held = heldOf(result)
+      }
+      throw error
+    }
+  }
+
+  private async turnEnded (
+    record: AgentRecord, pending: PendingRequest, completion: Completion
+  ): Promise<void> {
     // The interrupt of a watcher is the regulation's own; in a pause its turn waits for
     // continue like the turns the pause interrupted. The intent stays until a new
     // launch, so a restart gives an agent a watcher took over back to it.
@@ -1101,13 +1203,10 @@ export class RunController {
       if (!ours) await this.pauseRun(`${record.key}: ход прерван человеком (Stop)`)
       return
     }
-    if (this.state.paused !== undefined) {
-      pending.held = {
-        success: completion.success,
-        state: completion.state,
-        output: completion.output,
-        ...(completion.error === undefined ? {} : { error: completion.error })
-      }
+    // An answer kept from before a restart may be in the inbox before the
+    // reconciliation pauses the run: the next one must not take its place.
+    if (this.state.paused !== undefined || this.state.inbox !== undefined) {
+      pending.held = heldOf(completion)
       await this.save()
       return
     }
@@ -1122,7 +1221,7 @@ export class RunController {
       const reason = result.error ?? result.state
       await this.ledger.event(`${record.key}: ход не удался (${reason})`)
       if (pending.failures > MAX_FAILURES) {
-        await this.giveUp(record, reason)
+        await this.giveUp(record, reason, 'model')
         return
       }
       await this.send(record, MESSAGES.failure(reason))
@@ -1137,7 +1236,8 @@ export class RunController {
       await this.ledger.event(
         `${record.key}: ответ не по схеме: ${reply.problems.join('; ')}`)
       if (pending.corrections > MAX_CORRECTIONS) {
-        await this.giveUp(record, `ответ не по схеме ${String(pending.corrections)} раз`)
+        await this.giveUp(record,
+          `ответ не по схеме ${String(pending.corrections)} раз`, 'model')
         return
       }
       await this.send(record, MESSAGES.correction(reply.problems))
@@ -1146,21 +1246,8 @@ export class RunController {
     if (reply.kind === 'questions') {
       // The mark and the form reach state.json by one save: a crash before it finds the
       // turn ended unseen and asks for it again, never a mark without its form.
-      try {
-        await this.addQuestions(`Вопросы агента ${record.key}`, reply.questions,
-          { kind: 'agent', agentKey: record.key }, () => { pending.asking = true })
-      } catch (error) {
-        // The questions file failed before the save: the result waits for continue.
-        if (pending.asking !== true) {
-          pending.held = {
-            success: result.success,
-            state: result.state,
-            output: result.output,
-            ...(result.error === undefined ? {} : { error: result.error })
-          }
-        }
-        throw error
-      }
+      await this.addQuestions(`Вопросы агента ${record.key}`, reply.questions,
+        { kind: 'agent', agentKey: record.key }, () => { pending.asking = true })
       return
     }
     record.pending = undefined
@@ -1191,6 +1278,7 @@ export class RunController {
     const amend = inbox.answer.purpose === AMEND_PURPOSE
       ? this.state.amends.shift()
       : undefined
+    const accepted = this.accepted
     try {
       if (inbox.answer.purpose === AMEND_PURPOSE) {
         await this.onAmendAnswer(inbox.stage, inbox.answer.value)
@@ -1201,8 +1289,10 @@ export class RunController {
           await stage.onAnswer(context, data, inbox.answer))
       }
     } catch (error) {
-      this.state.inbox = inbox
-      if (amend !== undefined) this.state.amends.unshift(amend)
+      if (this.accepted === accepted) {
+        this.state.inbox = inbox
+        if (amend !== undefined) this.state.amends.unshift(amend)
+      }
       throw error
     }
     // A reload during the answer of a watcher leaves state.json to the new controller.
@@ -1212,7 +1302,9 @@ export class RunController {
 
   // The core gave up on the request: the stage decides, otherwise the run stops for the
   // human and /mega-slam continue sends the assignment again.
-  private async giveUp (record: AgentRecord, reason: string): Promise<void> {
+  private async giveUp (
+    record: AgentRecord, reason: string, kind: AgentFailure['kind']
+  ): Promise<void> {
     const pending = record.pending
     if (pending === undefined) return
     const onFailure = this.deps.stages[pending.stage]?.onFailure
@@ -1222,7 +1314,7 @@ export class RunController {
     if (onFailure !== undefined && current?.id === pending.stage &&
       pending.purpose !== AMEND_PURPOSE) {
       const decision = { taken: false }
-      const failure = { agentKey: record.key, purpose: pending.purpose, reason }
+      const failure = { agentKey: record.key, purpose: pending.purpose, reason, kind }
       // The failed request is no open request of the stage to a decision that exits;
       // it ends with an accepted decision, in the same save, and stays otherwise.
       record.pending = undefined
@@ -1234,7 +1326,12 @@ export class RunController {
             decision.taken = step !== undefined
           })
       } catch (error) {
-        if (!decision.taken) record.pending = pending
+        if (!decision.taken) {
+          record.pending = pending
+          // A refused launch has no result to bring the failure back to the stage:
+          // continue sends the message again.
+          if (pending.runId === undefined && pending.stale !== true) pending.unsent = true
+        }
         throw error
       }
       if (decision.taken) return
@@ -1265,8 +1362,14 @@ export class RunController {
     if (busy) {
       record.intent = 'retire'
       await this.save()
+      // Before the ledger: check sends the interrupt a refused line held back.
+      this.watch.add(agentKey)
       if (unqueued !== '') await this.ledger.event(`${agentKey}: остановка${unqueued}`)
-      if (await this.interrupt(record)) return
+      if (await this.interrupt(record)) {
+        this.awaitEnd(record)
+        return
+      }
+      this.watch.delete(agentKey)
       record.intent = undefined
       await this.ledger.event(`${agentKey}: итог его хода будет отброшен`)
     }
@@ -1328,11 +1431,14 @@ export class RunController {
       const [stop, ...rest] = this.state.stops ?? []
       if (stop === undefined) return
       this.state.stops = rest.length === 0 ? undefined : rest
+      const accepted = this.accepted
       try {
         await this.dispatch(stop.stage, async (stage, context, data) =>
           await stage.onAgentStopped?.(context, data, stop.agentKey, stop.ended))
       } catch (error) {
-        this.state.stops = [stop, ...this.state.stops ?? []]
+        if (this.accepted === accepted) {
+          this.state.stops = [stop, ...this.state.stops ?? []]
+        }
         throw error
       }
     }
@@ -1364,6 +1470,12 @@ export class RunController {
   private drop (dropped: PendingPrompt[]): void {
     this.state.prompts = this.state.prompts.filter((item) => !dropped.includes(item))
     for (const prompt of dropped) {
+      // An open form would ask for nothing and hold back the forms after it.
+      const dismissal = this.dismissals.get(prompt.id)
+      if (dismissal !== undefined) {
+        dismissal.abort()
+        this.deps.notify(`mega-slam: вопрос «${prompt.title}» снят`)
+      }
       // The channel hears of every closed question, also of one it never got an id for.
       this.toWithdraw = prompt
       const peer = prompt.peer
@@ -1448,6 +1560,12 @@ export class RunController {
 
   private async watchInterrupted (record: AgentRecord): Promise<void> {
     await this.ledger.event(`${record.key}: ход прерван надзором`)
+    await this.takeUpTurn(record)
+  }
+
+  // Also for continue: the end of the turn may have come in a pause, or a refused line
+  // may have cut the watcher off before it saw that a stop had ended the turn.
+  private async takeUpTurn (record: AgentRecord): Promise<void> {
     for (const watcher of this.deps.watchers ?? []) {
       if (await watcher.interrupted?.(this.watchHost(), record.key) === true) return
     }
@@ -1602,7 +1720,15 @@ export class RunController {
     await this.save()
     await this.ledger.event(`вопрос человеку: ${prompt.title}` +
       (prompt.file === undefined ? '' : ` (${basename(prompt.file)})`))
-    this.inQueue.exit(() => { void this.showPrompts() })
+    this.inQueue.exit(() => { this.show() })
+  }
+
+  // Nobody waits for these forms, so their failure is told here.
+  private show (): void {
+    void this.showPrompts().catch((error: unknown) => {
+      this.deps.notify(`mega-slam: формы не показаны: ${message(error)}; ` +
+        '/mega-slam answer покажет их')
+    })
   }
 
   // Shows the open prompts one by one; a form the human puts off stays open until
@@ -1670,7 +1796,8 @@ export class RunController {
         `ответ человека на «${prompt.title}» не принят: уже отвечено координатором`)
       return true
     }
-    return taken
+    // A question dropped while its form was open waits for no answer.
+    return taken || !this.state.prompts.includes(prompt)
   }
 
   private async formReply (
@@ -1685,7 +1812,11 @@ export class RunController {
     const stage = this.deps.stages[target.stage]
     const current = this.state.stage
     if (stage?.form === undefined || current?.id !== target.stage) return undefined
-    const context: FormContext = { state: this.state, catalog: this.deps.catalog, ui }
+    const context: FormContext = {
+      state: this.state,
+      catalog: this.deps.catalog,
+      ui: ui === undefined ? undefined : closedBy(ui, signal)
+    }
     const value = await stage.form(context, current.data, target.tag)
     return value === undefined ? undefined : { kind: 'form', value }
   }
@@ -1707,11 +1838,14 @@ export class RunController {
       this.state.withdrawals = [...(this.state.withdrawals ?? []), peer.requestId]
       peer.requestId = undefined
     }
-    await this.save()
-    // Before the writes of the run: a failed one must not leave the form open.
-    if (coordinator) {
-      this.dismissals.get(id)?.abort()
-      this.deps.notify(`mega-slam: на «${prompt.title}» ответил координатор`)
+    try {
+      await this.save()
+    } finally {
+      // The answer is taken even when a write fails: none must leave the form open.
+      if (coordinator) {
+        this.dismissals.get(id)?.abort()
+        this.deps.notify(`mega-slam: на «${prompt.title}» ответил координатор`)
+      }
     }
     try {
       await this.ledger.event(
@@ -1741,10 +1875,11 @@ export class RunController {
     await this.record(prompt)
     const prompts = this.state.prompts
     this.removePrompt(prompt.id)
+    const accepted = this.accepted
     try {
       await this.deliver(prompt, prompt.reply)
     } catch (error) {
-      this.state.prompts = prompts
+      if (this.accepted === accepted) this.state.prompts = prompts
       throw error
     }
     await this.save()
@@ -1757,9 +1892,9 @@ export class RunController {
     if (reply === undefined || prompt.recorded === true) return
     if (reply.kind === 'answers' && prompt.file !== undefined) {
       const questions = prompt.questions ?? []
-      this.state.answered.push({ file: prompt.file, questions })
       await appendDecisions(join(this.state.runDir, 'decisions.md'),
         `${basename(prompt.file)}: ${prompt.title}`, questions, reply.answers, reply.by)
+      this.state.answered.push({ file: prompt.file, questions })
     }
     prompt.recorded = true
     await this.save()
@@ -1805,6 +1940,7 @@ export class RunController {
       pending.held === undefined && pending.pauseFor === undefined) {
       try {
         await this.deps.rpc.reply(target.runId, target.replyTo, text)
+        this.answeredRequests.add(requestKey(target))
         return
       } catch (error) {
         reason = message(error)
@@ -1812,8 +1948,37 @@ export class RunController {
     }
     await this.ledger.event(`${target.agentKey}: ответ на запрос не доставлен: ` +
       `${reason}; уйдёт со следующим сообщением агенту`)
-    record?.notes.push(`Ответ человека на твой запрос: ${text}`)
+    if (record !== undefined) {
+      record.notes.push(`Ответ человека на твой запрос: ${text}`)
+      this.accepted++
+    }
     await this.save()
+  }
+
+  // Also for a request that came while no controller ran.
+  supervisorRequest (request: SupervisorRequest): void {
+    this.requests.add(request)
+    void this.guarded(async () => { await this.takeRequest(request) })
+  }
+
+  // The request stays until a save has its question: a close hands it over to the next
+  // controller, and continue takes it again after a failure.
+  private async takeRequest (request: SupervisorRequest): Promise<void> {
+    if (!this.requests.has(request)) return
+    const saves = this.saves
+    const prompts = new Set(this.state.prompts)
+    try {
+      await this.onSupervisor(request)
+      this.requests.delete(request)
+    } catch (error) {
+      // A question no save has would stay beside the one asked again.
+      if (this.saves === saves) {
+        this.state.prompts = this.state.prompts.filter((item) => prompts.has(item))
+      } else {
+        this.requests.delete(request)
+      }
+      throw error
+    }
   }
 
   private async onSupervisor (request: SupervisorRequest): Promise<void> {
@@ -1832,6 +1997,12 @@ export class RunController {
       question: request.message !== '' ? request.message : 'Агент просит решения.',
       detail: `${key}: ${request.reason}`
     }
+    // pi-subagents emits an unanswered request again after a reload, and a closed
+    // controller may have left the same one. The answer of the coordinator may have
+    // closed the question before its repeat came.
+    if (this.answeredRequests.has(requestKey(request))) return
+    if (this.state.prompts.some(({ target }) => target.kind === 'supervisor' &&
+      target.runId === request.runId && target.replyTo === request.replyTo)) return
     const target: PromptTarget = {
       kind: 'supervisor', agentKey: key, runId: request.runId, replyTo: request.replyTo
     }
@@ -1952,30 +2123,59 @@ export class RunController {
       return
     }
     this.setPause(reason, told)
+    const errors: unknown[] = []
     // The save tells of the pause, before the ledger: a refused line must not hide it.
-    await this.saveAsked(asked, 'прогон поставлен на паузу', () => {
-      this.state.paused = undefined
-    })
-    await this.announcePause(reason)
-    await this.watchPaused()
-    if (!interrupt) return
-    for (const record of Object.values(this.state.agents)) {
-      const pending = record.pending
-      if (pending?.runId === undefined || pending.interrupted === true ||
-        pending.held !== undefined || pending.asking === true || pending.stale === true ||
-        record.intent !== undefined) {
-        continue
-      }
-      pending.pauseFor = pending.runId
-      await this.save()
-      if (!await this.interrupt(record)) {
-        // The agent goes on; its answer is held until continue like any other.
-        pending.pauseFor = undefined
-        await this.save()
-        await this.ledger.event(
-          `${record.key}: ход не прерван, его итог дождётся continue`)
+    // A refused save refuses an action whole; any other pause goes on without it.
+    try {
+      await this.saveAsked(asked, 'прогон поставлен на паузу', () => {
+        this.state.paused = undefined
+      })
+    } catch (error) {
+      if (asked !== undefined) throw error
+      errors.push(error)
+    }
+    // A refused write of one step must not leave the other agents at work.
+    const steps = [
+      async () => { await this.announcePause(reason) },
+      async () => { await this.watchPaused() },
+      ...(interrupt ? Object.values(this.state.agents) : []).map((record) =>
+        async () => { await this.interruptForPause(record) })
+    ]
+    for (const step of steps) {
+      try {
+        await step()
+      } catch (error) {
+        errors.push(error)
       }
     }
+    if (errors.length > 0) throw errors[0]
+  }
+
+  private async interruptForPause (record: AgentRecord): Promise<void> {
+    const pending = record.pending
+    if (pending?.runId === undefined || pending.interrupted === true ||
+      pending.held !== undefined || pending.asking === true || pending.stale === true ||
+      record.intent !== undefined) {
+      return
+    }
+    pending.pauseFor = pending.runId
+    const errors: unknown[] = []
+    const keep = (error: unknown): void => { errors.push(error) }
+    // A refused save cancels no interrupt.
+    await this.save().catch(keep)
+    const sent = await this.interrupt(record).catch((error: unknown) => {
+      keep(error)
+      return false
+    })
+    // The agent goes on; its answer is held until continue like any other.
+    if (!sent) {
+      pending.pauseFor = undefined
+      await this.save().catch(keep)
+    }
+    if (sent) this.watchSent.add(pending.runId)
+    if (errors.length > 0) throw errors[0]
+    if (sent) return
+    await this.ledger.event(`${record.key}: ход не прерван, его итог дождётся continue`)
   }
 
   private async announcePause (reason: string): Promise<void> {
@@ -1986,7 +2186,7 @@ export class RunController {
   async resume (asked?: Asked): Promise<void> {
     await this.guarded(this.carried(asked, async () => { await this.continueRun(asked) }))
     // An action that moved nothing must not reopen a form the human put off.
-    if (asked === undefined || asked.moved === true) void this.showPrompts()
+    if (asked === undefined || asked.moved === true) this.show()
   }
 
   private async continueRun (asked?: Asked): Promise<void> {
@@ -2030,6 +2230,7 @@ export class RunController {
     }
     await this.deliverInbox()
     await this.deliverStops()
+    for (const request of [...this.requests]) await this.takeRequest(request)
     // Replies go first: an answer to a request of an interrupted run joins the message
     // that resumes it.
     for (const prompt of this.state.prompts.filter((item) => item.reply !== undefined)) {
@@ -2045,7 +2246,9 @@ export class RunController {
       const held = record.pending?.held
       if (record.pending === undefined || held === undefined) continue
       record.pending.held = undefined
-      await this.handleResult(record, held)
+      await this.afterTurn(record, async () => {
+        await this.handleResult(record, held)
+      }, held)
     }
     for (const record of Object.values(this.state.agents)) {
       await this.drainOutbox()
@@ -2054,14 +2257,21 @@ export class RunController {
       if (pending === undefined) continue
       if (pending.interrupted === true) {
         pending.interrupted = undefined
-        await this.resumeTurn(record)
+        await this.afterTurn(record, async () => { await this.takeUpTurn(record) })
       } else if (pending.stale === true) {
         await this.retry(record)
+      } else if (pending.unsent === true) {
+        await this.send(record,
+          pending.message ?? await readFile(pending.assignmentPath, 'utf8'))
       } else if (this.watch.has(record.key) && pending.runId !== undefined &&
         pending.asking !== true) {
         this.watch.delete(record.key)
         await this.interruptDrop(record)
         await this.check(record)
+      } else if (pending.runId !== undefined && pending.pauseFor === pending.runId) {
+        // The completion of the interrupt of the pause resumes the turn; the timer asks
+        // the session if none comes.
+        this.watch.add(record.key)
       }
     }
     if (this.state.paused !== undefined) return
@@ -2107,11 +2317,13 @@ export class RunController {
     // Only a launch of unknown outcome repeats its message; a request given up on starts
     // over from the assignment.
     const repeat = pending.unknownLaunch === true ? pending.message : undefined
+    // Read first: a failed read leaves the request to the next continue.
+    const text = repeat ?? await readFile(pending.assignmentPath, 'utf8')
     pending.stale = undefined
     pending.unknownLaunch = undefined
     pending.corrections = 0
     pending.failures = 0
-    await this.send(record, repeat ?? await readFile(pending.assignmentPath, 'utf8'))
+    await this.send(record, text)
   }
 
   private async askRelaunch (agentKey: string): Promise<void> {
@@ -2158,7 +2370,7 @@ export class RunController {
     }
     // The launch stays of unknown outcome: a stage without onFailure pauses, and the
     // next continue asks the human again instead of launching.
-    await this.giveUp(record, 'запуск отменён человеком')
+    await this.giveUp(record, 'запуск отменён человеком', 'launch')
   }
 
   async note (agentKey: string, text: string, asked?: Asked): Promise<void> {
@@ -2228,7 +2440,8 @@ export class RunController {
   async amend (
     kind: 'answer' | 'task', text: string, question?: string, asked?: Asked
   ): Promise<void> {
-    await this.serial(this.carried(asked, async () => {
+    let saved = false
+    const work = this.serial(this.carried(asked, async () => {
       if (this.state.committed) {
         throw new Error('прогон закоммичен: поправка – новая задача')
       }
@@ -2267,10 +2480,19 @@ export class RunController {
         writes.pop()
         throw error
       }
+      saved = true
       await this.ledger.event(`поправка: ${summary}`)
       await this.writeContract()
       if (this.state.paused === undefined) await this.deliverAmends()
     }))
+    try {
+      await work
+    } catch (error) {
+      if (!saved || asked !== undefined) throw error
+      // The amendment is taken: the pause lets continue finish it, as act does for an
+      // action.
+      await this.guarded(async () => { throw error })
+    }
   }
 
   // The architect answers an amendment by an action at the nearest safe point: a working
@@ -2385,6 +2607,7 @@ export class RunController {
       const outbox = this.state.outbox ?? []
       outbox.push(...stops)
       this.state.outbox = outbox
+      this.accepted++
       await this.save()
       return
     }
@@ -2421,42 +2644,56 @@ export class RunController {
       if (channel !== undefined) {
         this.detached(async () => { await channel.reopened(this.channelHost()) })
       }
+      // A refused write must not keep the walk from the agents: continue takes up only
+      // what it has watched. The first failure goes out after the walk.
+      const errors: unknown[] = []
+      const attempt = async (step: () => Promise<void>): Promise<boolean> => {
+        try {
+          await step()
+          return true
+        } catch (error) {
+          errors.push(error)
+          return false
+        }
+      }
+      const pause = async (reason: string): Promise<void> => {
+        await attempt(async () => { await this.pauseRun(reason, false) })
+      }
       // A crash between the binding of the session and the first save of setup leaves a
       // run that never entered a stage.
       if (this.state.phase === 'setup' && this.state.stage === undefined) {
-        await this.enterStage(STAGE_ORDER[0], {})
+        await attempt(async () => { await this.enterStage(STAGE_ORDER[0], {}) })
       }
       // An amendment saved before the restart may not have reached its contract.
-      await this.writeContract()
+      await attempt(async () => { await this.writeContract() })
       if (this.state.inbox !== undefined) {
-        await this.pauseRun(`ответ ${this.state.inbox.answer.agentKey} принят до ` +
-          'перезапуска, этап его не обработал; continue передаст его этапу', false)
+        await pause(`ответ ${this.state.inbox.answer.agentKey} принят до ` +
+          'перезапуска, этап его не обработал; continue передаст его этапу')
       }
       if (this.state.stops !== undefined) {
-        await this.pauseRun('остановка агента принята до перезапуска, этап её не ' +
-          'обработал; continue передаст её этапу', false)
+        await pause('остановка агента принята до перезапуска, этап её не обработал; ' +
+          'continue передаст её этапу')
       }
       if (this.state.prompts.some((item) => item.reply !== undefined)) {
-        await this.pauseRun('ответ человека принят до перезапуска и не доставлен; ' +
-          'continue доставит его', false)
+        await pause('ответ человека принят до перезапуска и не доставлен; ' +
+          'continue доставит его')
       }
       const live: AgentRecord[] = []
       for (const record of Object.values(this.state.agents)) {
         const pending = record.pending
         if (pending === undefined || pending.asking === true) continue
         if (pending.held !== undefined || pending.interrupted === true ||
-          pending.stale === true) {
+          pending.stale === true || pending.unsent === true) {
           // Only continue takes them up: a crash inside it left the run unpaused.
-          await this.pauseRun(`${record.key}: продолжение прервано перезапуском; ` +
-            'continue завершит его', false)
+          await pause(`${record.key}: продолжение прервано перезапуском; ` +
+            'continue завершит его')
           continue
         }
         if (pending.runId === undefined && pending.deferred === undefined) {
           pending.stale = true
           pending.unknownLaunch = true
-          await this.save()
-          await this.pauseRun(
-            `${record.key}: неизвестен исход запуска до перезапуска`, false)
+          await attempt(async () => { await this.save() })
+          await pause(`${record.key}: неизвестен исход запуска до перезапуска`)
           continue
         }
         if (pending.runId !== undefined) live.push(record)
@@ -2465,22 +2702,27 @@ export class RunController {
           this.retryLater(record.key)
         }
       }
-      // A paused run asks nothing of its agents before continue.
+      // A paused run, or one a failure is about to pause, asks nothing of its agents
+      // before continue.
       for (const record of live) {
-        if (this.state.paused !== undefined) {
-          this.watch.add(record.key)
-          continue
-        }
-        // The interrupt of a dropped request may not have gone out before the restart.
-        await this.interruptDrop(record)
-        await this.check(record)
+        const checked = this.state.paused === undefined && errors.length === 0 &&
+          await attempt(async () => {
+            // The interrupt of a dropped request may not have gone out before the
+            // restart.
+            await this.interruptDrop(record)
+            await this.check(record)
+          })
+        if (!checked) this.watch.add(record.key)
       }
       // An amendment saved before the restart may not have reached its architect.
-      if (this.state.paused === undefined) await this.deliverAmends()
+      if (this.state.paused === undefined && errors.length === 0) {
+        await attempt(async () => { await this.deliverAmends() })
+      }
+      if (errors.length > 0) throw errors[0]
     })
     this.markBegun()
     await reconciled
-    void this.showPrompts()
+    this.show()
   }
 
   private async check (record: AgentRecord): Promise<void> {
@@ -2490,50 +2732,66 @@ export class RunController {
       record.sessionKey === undefined) return
     const activity = await this.activity(record)
     if (activity === 'interrupted' && record.intent === undefined) {
-      await this.ledger.event(`${record.key}: ход прерван до проверки`)
-      if (pending.watchFor === pending.runId) {
-        pending.pauseFor = undefined
-        await this.watchInterrupted(record)
-        return
-      }
-      // The interrupt of a pause that continue has lifted since: the turn goes on.
-      const ours = pending.pauseFor === pending.runId
-      pending.pauseFor = undefined
-      if (ours) {
-        await this.resumeTurn(record)
-        return
-      }
-      pending.interrupted = true
-      await this.save()
-      await this.pauseRun(`${record.key}: ход прерван человеком (Stop)`)
+      await this.afterTurn(record, async () => {
+        await this.foundInterrupted(record, pending)
+      })
       return
     }
     if (activity === 'idle' || activity === 'interrupted') {
-      // The turn of a stop or of a dropped request ended unseen before a restart.
+      // The turn of a stop or of a dropped request ended unseen.
       if (record.intent === 'retire') {
-        await this.endStop(record, ', ход закончился до перезапуска')
+        await this.endStop(record, ', ход закончился, его завершение не пришло')
         return
       }
       if (record.intent === 'drop') {
-        await this.endDrop(record, 'ход снятого запроса закончился до перезапуска')
+        await this.endDrop(record,
+          'ход снятого запроса закончился, его завершение не пришло')
         return
       }
+      // Only this check knows of the end: until the message goes, it is made again.
+      this.watch.add(record.key)
       await this.ledger.event(`${record.key}: итог хода потерян, запрошен повтор`)
+      this.watch.delete(record.key)
       await this.send(record, MESSAGES.repeat)
       return
     }
-    // The interrupt of a watcher may not have gone out before the restart.
+    // The interrupt of a watcher or of a stop may not have gone out before the restart.
+    const stop = record.intent === 'retire'
     if (activity === 'running' && pending.runId !== undefined &&
-      pending.watchFor === pending.runId &&
+      (stop || pending.watchFor === pending.runId) &&
       !this.watchSent.has(pending.runId)) {
       if (await this.interrupt(record)) {
         this.watchSent.add(pending.runId)
+      } else if (stop) {
+        await this.endStop(record, ', итог его хода будет отброшен', undefined, false)
+        return
       } else {
         pending.watchFor = undefined
         await this.save()
       }
     }
     this.watch.add(record.key)
+  }
+
+  private async foundInterrupted (
+    record: AgentRecord, pending: PendingRequest
+  ): Promise<void> {
+    await this.ledger.event(`${record.key}: ход прерван до проверки`)
+    if (pending.watchFor === pending.runId) {
+      pending.pauseFor = undefined
+      await this.watchInterrupted(record)
+      return
+    }
+    // The interrupt of a pause that continue has lifted since: the turn goes on.
+    const ours = pending.pauseFor === pending.runId
+    pending.pauseFor = undefined
+    if (ours) {
+      await this.resumeTurn(record)
+      return
+    }
+    pending.interrupted = true
+    await this.save()
+    await this.pauseRun(`${record.key}: ход прерван человеком (Stop)`)
   }
 
   private async activity (

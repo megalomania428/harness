@@ -22,8 +22,7 @@ function isMissing (error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT'
 }
 
-// A relative root stays relative: the start of a run saves runDir as join(root, runRel),
-// and loadState takes only that very path. '.' drops a trailing slash.
+// '.' drops a trailing slash.
 function specsRoot (): string {
   return join(envDefault('SPECS_REPO', DEFAULT_SPECS_REPO), '.')
 }

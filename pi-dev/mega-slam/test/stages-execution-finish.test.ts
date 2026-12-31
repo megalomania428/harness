@@ -903,8 +903,26 @@ for (const { args, now } of OFF) {
       assert.equal(run.controller.snapshot.agents[RESERVE]?.pending, undefined)
       git(run.wtDir, 'checkout', '-q', 'master-task')
       await resume(run)
-      assert.equal(run.controller.snapshot.paused, undefined)
       assert.deepEqual(run.controller.snapshot.prompts, [])
+      // No model to take over and no new tree: the pause of any failed only model.
+      if (tree === 'approved' && !reserve) {
+        assert.equal(run.controller.snapshot.paused?.reason, `${EXECUTOR}: complete`)
+        assert.equal(data(run).executorRuns, 2)
+        const launches = run.built.subagents.calls.length
+        // The request of the fixture has no assignment file, which a retry reads.
+        const path = run.controller.snapshot.agents[EXECUTOR].pending?.assignmentPath
+        await write(path ?? '', 'задание')
+        await resume(run)
+        assert.equal(run.controller.snapshot.paused, undefined)
+        assert.equal(data(run).model, 0)
+        assert.equal(data(run).step, 'full-check')
+        assert.equal(run.built.subagents.calls.length, launches + 1)
+        assert.ok(run.controller.snapshot.agents[EXECUTOR].pending?.purpose
+          .startsWith('execution:full-check:'))
+        run.controller.close()
+        return
+      }
+      assert.equal(run.controller.snapshot.paused, undefined)
       assert.equal(data(run).model, reserve ? 1 : 0)
       assert.equal((await ledger(run)).includes('заменяет'),
         reserve && tree === 'approved')
@@ -938,6 +956,27 @@ for (const { args, now } of OFF) {
     run.controller.close()
   })
 }
+void test('the form an older version left after a failed check goes on', async () => {
+  const run = await start('full-check')
+  const finish = data(run).finish
+  assert.ok(finish?.check !== undefined)
+  finish.lost = 'исполнитель отказал'
+  run.built.state.agents[EXECUTOR].pending = undefined
+  run.built.state.prompts.push({
+    id: 'p90',
+    title: 'Полная проверка ждёт ветку',
+    target: {
+      kind: 'stage', stage: 'execution', tag: `finish:branch:${finish.check.n}`
+    }
+  })
+  await run.controller.showPrompts()
+  await settle(run.controller)
+  assert.deepEqual(run.controller.snapshot.prompts, [])
+  assert.equal(data(run).finish?.lost, undefined)
+  assert.equal(run.controller.snapshot.agents[RESERVE]?.pending?.purpose,
+    'execution:full-check:03')
+  run.controller.close()
+})
 void test('a failed check of the only model pauses and repeats on the branch',
   async () => {
     const run = await start('full-check')

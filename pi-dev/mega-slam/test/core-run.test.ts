@@ -1,18 +1,23 @@
-// cspell:ignore subagents закоммичен
+// cspell:ignore subagents oneline закоммичен
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { RpcError } from '../src/core/rpc.ts'
-import { MESSAGES, type RunController, type Watcher } from '../src/core/run.ts'
+import { RpcError, type PeerReply } from '../src/core/rpc.ts'
+import {
+  MESSAGES, takeOwnership, takeRequests, type ControllerDeps, type RunController,
+  type Watcher
+} from '../src/core/run.ts'
 import type { Stage, StageRegistry } from '../src/core/stage.ts'
 import { loadState, saveState, statePath, type RunState } from '../src/core/state.ts'
 import { setupStage } from '../src/stages/setup/index.ts'
 import { idleWatch } from '../src/watch/index.ts'
-import { withEnv } from './helpers.ts'
-import { buildRun, json, validSetup, WORKER, type BuiltRun } from './run-builder.ts'
+import { failFs, git, withEnv } from './helpers.ts'
+import {
+  buildRun, json, MODEL, validSetup, WORKER, type BuiltRun
+} from './run-builder.ts'
 // Lets the queue of the controller and the forms outside it run to rest.
 async function settle (controller: RunController): Promise<void> {
   for (let round = 0; round < 30; round++) {
@@ -3182,3 +3187,1120 @@ void test('a busy session on the retry ends the wait for the session file', asyn
   assert.equal(ledger.split('файла сессии ещё нет, продолжение отложено').length, 3)
   controller.close()
 })
+// Refuses the first write that matches once armed, as a disk full for a moment.
+function failOnce (
+  name: 'rename' | 'appendFile', match: (args: string[]) => boolean, armed = true
+): { arm: () => void, failed: () => boolean, restore: () => void } {
+  let ready = armed
+  let failed = false
+  const restore = failFs(name, (args) => {
+    if (!ready || failed || !match(args)) return false
+    failed = true
+    return true
+  })
+  return { arm: () => { ready = true }, failed: () => failed, restore }
+}
+const isState = (args: string[]): boolean => args[1].endsWith('/state.json')
+function launched (built: BuiltRun): string[] {
+  return built.subagents.calls
+    .filter((call) => call.method === 'spawn' || call.method === 'resume')
+    .map((call) => call.text)
+}
+// The seeds of a run for a controller of the test's own.
+async function seededRun (
+  options: Parameters<typeof buildRun>[0] = {}
+): Promise<BuiltRun> {
+  const { built, controller } = await stubRun(options)
+  controller.close()
+  return built
+}
+const EXPERT = `expert/${WORKER}`
+// The scout hands its answer on to the expert.
+const relay: Stage = {
+  ...stub,
+  onAnswer: async (ctx, data, answer) => {
+    if (answer.role === 'scout') await ctx.request({ ...SCOUT, role: 'expert' })
+    return { kind: 'continue', data }
+  }
+}
+for (const point of ['the request', 'the launch'] as const) {
+  for (const reopen of [false, true]) {
+    void test(`${point} whose save failed goes out once${reopen ? ' reopened' : ''}`,
+      async () => {
+        const built = await seededRun({
+          agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+        })
+        const stages = { setup: setupStage, inspection: relay }
+        let controller = built.controller(stages)
+        controller.start()
+        let assigned = false
+        let skip = point === 'the request' ? 0 : 1
+        const disk = failOnce('rename', (args) => {
+          if (args[1].includes('assignment-expert')) assigned = true
+          return assigned && isState(args) && skip-- === 0
+        })
+        try {
+          built.subagents.complete('seed-1', WAIT)
+          await settle(controller)
+          assert.ok(disk.failed())
+          assert.ok(controller.snapshot.paused !== undefined)
+          assert.deepEqual(launched(built), [])
+          if (reopen) {
+            controller.close()
+            controller = built.controller(stages, {}, await loadState(built.runDir))
+            controller.start()
+            await controller.reconcile()
+          }
+          await controller.resume()
+          await settle(controller)
+          assert.equal(controller.snapshot.paused, undefined)
+          assert.equal(launched(built).length, 1)
+          assert.deepEqual(controller.snapshot.prompts, [])
+          assert.ok(controller.snapshot.agents[EXPERT].pending?.runId !== undefined)
+        } finally {
+          disk.restore()
+          controller.close()
+        }
+      })
+  }
+}
+// The session the request would go to: none yet, one of the terminal, one of pi-web.
+for (const session of ['no session', 'a terminal session', 'a pi-web session'] as const) {
+  const name = 'a request saved before a crash goes out on continue without a ' +
+    `question, with ${session}`
+  void test(name, async () => {
+    const built = await seededRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const pending = built.state.agents[AGENT].pending
+    assert.ok(pending !== undefined)
+    pending.runId = undefined
+    pending.unsent = true
+    const record = built.state.agents[AGENT]
+    if (session === 'no session') {
+      record.sessionKey = undefined
+      record.runIds = []
+    } else if (session === 'a terminal session') {
+      record.sessionByRun = true
+    }
+    await writeFile(pending.assignmentPath, 'задание')
+    const controller = built.controller(STAGES)
+    controller.start()
+    await controller.reconcile()
+    await settle(controller)
+    assert.ok(controller.snapshot.paused !== undefined)
+    await controller.resume()
+    await settle(controller)
+    assert.deepEqual(controller.snapshot.prompts, [])
+    assert.deepEqual(launched(built), ['задание'])
+    assert.equal(built.subagents.calls.at(-1)?.method,
+      session === 'no session' ? 'spawn' : 'resume')
+    controller.close()
+  })
+}
+void test('a result whose handling failed is handled on continue', async () => {
+  // The line refused, the output, and what the agent gets once continue handles it.
+  const cases: Array<[string, string, boolean, string]> = [
+    ['ход не удался', '', false, 'Ход завершился ошибкой'],
+    ['ответ не по схеме', 'не json', true, 'Ответ не по схеме задания']
+  ]
+  for (const [line, output, success, text] of cases) {
+    const { built, controller } = await stubRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const disk = failOnce('appendFile', (args) => args[1].includes(line))
+    try {
+      built.subagents.complete('seed-1', output, { success, state: 'failed' })
+      await settle(controller)
+      assert.ok(controller.snapshot.paused !== undefined)
+      assert.deepEqual(launched(built), [])
+      await controller.resume()
+      await settle(controller)
+      assert.equal(launched(built).length, 1)
+      assert.ok(launched(built)[0].includes(text))
+      const pending = controller.snapshot.agents[AGENT].pending
+      assert.equal((pending?.corrections ?? 0) + (pending?.failures ?? 0), 1)
+    } finally {
+      disk.restore()
+      controller.close()
+    }
+  }
+})
+void test('an interrupted turn whose line failed resumes on continue', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const disk = failOnce('appendFile', (args) => args[1].includes('ход прерван'))
+  try {
+    built.subagents.complete('seed-1', '', PAUSED)
+    await settle(controller)
+    await controller.resume()
+    await settle(controller)
+    assert.deepEqual(launched(built), [MESSAGES.resumed])
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+for (const refused of [false, true]) {
+  const how = refused ? 'refused launch' : 'failed turn'
+  void test(`continue brings a ${how} to onFailure that threw`, async () => {
+    let attempts = 0
+    const kinds: string[] = []
+    const failing: Stage = {
+      ...stub,
+      onFailure: async (ctx, data, failure) => {
+        kinds.push(failure.kind)
+        if (++attempts === 1) throw new Error('сбой замены')
+        await ctx.request({ ...SCOUT, role: 'expert' })
+        return { kind: 'continue', data }
+      }
+    }
+    const built = await seededRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const pending = built.state.agents[AGENT].pending
+    assert.ok(pending !== undefined)
+    if (!refused) pending.failures = 2
+    const controller = built.controller({ setup: setupStage, inspection: failing })
+    controller.start()
+    if (refused) built.subagents.failNext = new RpcError('error', 'boom')
+    built.subagents.complete('seed-1', '', { success: false, state: 'failed' })
+    await settle(controller)
+    assert.ok((controller.snapshot.paused?.reason ?? '').includes('сбой замены'))
+    if (refused) built.subagents.failNext = new RpcError('error', 'boom')
+    await controller.resume()
+    await settle(controller)
+    assert.equal(attempts, 2)
+    assert.deepEqual(kinds, Array(2).fill(refused ? 'launch' : 'model'))
+    assert.equal(controller.snapshot.agents[AGENT].pending, undefined)
+    assert.ok(controller.snapshot.agents[EXPERT].pending?.runId !== undefined)
+    controller.close()
+  })
+}
+void test('an answer whose step the disk refused is not handled again', async () => {
+  let handled = 0
+  const disk = failOnce('rename', isState, false)
+  const counting: Stage = {
+    ...stub,
+    onAnswer: async (ctx) => {
+      handled++
+      disk.arm()
+      await ctx.request({ ...SCOUT, role: 'expert' })
+      return { kind: 'continue', data: { handled } }
+    }
+  }
+  const built = await seededRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const controller = built.controller({ setup: setupStage, inspection: counting })
+  controller.start()
+  try {
+    built.subagents.complete('seed-1', WAIT)
+    await settle(controller)
+    assert.ok(disk.failed())
+    assert.ok(controller.snapshot.paused !== undefined)
+    await controller.resume()
+    await settle(controller)
+    assert.equal(handled, 1)
+    assert.deepEqual(controller.snapshot.stage?.data, { handled: 1 })
+    assert.equal(launched(built).length, 1)
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+for (const line of ['этап inspection: выход', 'этап spec-review: вход']) {
+  void test(`a refused line «${line}» leaves the next stage to continue`, async () => {
+    let handled = 0
+    const leaving: Stage = {
+      ...stub,
+      onAnswer: async () => {
+        handled++
+        return { kind: 'exit', result: { done: true } }
+      }
+    }
+    const inputs: unknown[] = []
+    const next: Stage = {
+      ...stub,
+      id: 'spec-review',
+      enter: async (_ctx, input) => {
+        inputs.push(input)
+        return { kind: 'continue', data: { entered: true } }
+      }
+    }
+    const built = await seededRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const controller = built.controller({ inspection: leaving, 'spec-review': next })
+    controller.start()
+    const disk = failOnce('appendFile', (args) => args[1].includes(line))
+    try {
+      built.subagents.complete('seed-1', WAIT)
+      await settle(controller)
+      assert.equal(controller.snapshot.phase, 'waiting')
+      assert.deepEqual(inputs, [])
+      await controller.resume()
+      await settle(controller)
+      assert.equal(handled, 1)
+      assert.deepEqual(inputs, [{ done: true }])
+      assert.deepEqual(controller.snapshot.stage,
+        { id: 'spec-review', data: { entered: true } })
+      const { specsRepo, runRel } = built.state
+      assert.notEqual(git(specsRepo, 'log', '--oneline', '--', runRel), '')
+    } finally {
+      disk.restore()
+      controller.close()
+    }
+  })
+}
+void test('an amendment whose line failed goes out on continue', async () => {
+  const { built, controller } = await stubRun()
+  const disk = failOnce('appendFile', (args) => args[1].includes('поправка: '))
+  try {
+    await controller.amend('task', 'новая редакция')
+    await settle(controller)
+    assert.ok(controller.snapshot.paused !== undefined)
+    await controller.resume()
+    await settle(controller)
+    const task = await readFile(join(built.runDir, 'task.md'), 'utf8')
+    assert.equal(task.split('новая редакция').length, 2)
+    assert.equal(launched(built).length, 1)
+    assert.ok(launched(built)[0].includes('новая редакция'))
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+void test('answers decisions.md refused are listed once', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  built.ui.script.push('да')
+  const disk = failOnce('appendFile', (args) => args[0].endsWith('decisions.md'))
+  try {
+    built.subagents.complete('seed-1',
+      json({ questions: [{ id: 'q1', question: 'Так?' }] }))
+    await settle(controller)
+    assert.ok(disk.failed())
+    await controller.resume()
+    await settle(controller)
+    assert.equal(controller.snapshot.answered.length, 1)
+    assert.equal(launched(built).length, 1)
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+for (const how of ['stop', 'drop', 'pause'] as const) {
+  void test(`a lost completion of a ${how} is found by the poll`, async () => {
+    const built = await seededRun({
+      agents: [{ role: 'executor', model: WORKER, running: RUNNING },
+        { role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const executor = `executor/${WORKER}`
+    if (how !== 'drop') built.state.agents[AGENT].pending = undefined
+    built.subagents.setStatus('Run seed-1\nState: paused')
+    const controller = built.controller(STAGES, { pollMs: 5 })
+    controller.start()
+    try {
+      if (how === 'stop') {
+        await controller.amend('task', 'стоп')
+        built.subagents.complete(built.subagents.lastRun(),
+          json({ action: 'stop', reason: 'x' }))
+        await until(() => controller.snapshot.agents[executor].retired === true)
+      } else if (how === 'drop') {
+        built.subagents.complete('seed-2', WAIT)
+        await until(() => controller.snapshot.agents[executor].pending === undefined)
+      } else {
+        await controller.pause('пауза')
+        await controller.resume()
+        await until(() => launched(built).includes(MESSAGES.resumed))
+      }
+      const interrupts = built.subagents.calls.filter((call) =>
+        call.method === 'interrupt')
+      assert.deepEqual(interrupts.map((call) => call.id), ['session-seed-1'])
+    } finally {
+      controller.close()
+    }
+  })
+}
+void test('a stop saved before a crash is sent to the running turn', async () => {
+  for (const refused of [false, true]) {
+    const built = await seededRun({
+      agents: [{ role: 'executor', model: WORKER, running: RUNNING }]
+    })
+    const executor = `executor/${WORKER}`
+    built.state.agents[executor].intent = 'retire'
+    built.subagents.setStatus('session running')
+    if (refused) built.subagents.failNext = new RpcError('error', 'boom')
+    const controller = built.controller(STAGES)
+    controller.start()
+    await controller.reconcile()
+    await settle(controller)
+    if (!refused) {
+      assert.equal(built.subagents.calls.at(-1)?.method, 'interrupt')
+      built.subagents.complete('seed-1', '', PAUSED)
+      await settle(controller)
+    }
+    assert.equal(controller.snapshot.agents[executor].retired, true)
+    assert.equal(controller.snapshot.paused, undefined)
+    assert.deepEqual(launched(built), [])
+    controller.close()
+  }
+})
+// A UI whose dialogs wait for the human until their signal closes them.
+function waitingUi (built: BuiltRun): { shown: string[], closed: string[] } {
+  const shown: string[] = []
+  const closed: string[] = []
+  const wait = async (title: string, signal?: AbortSignal): Promise<undefined> => {
+    shown.push(title)
+    await new Promise<void>((resolve) => {
+      signal?.addEventListener('abort', () => { resolve() }, { once: true })
+    })
+    closed.push(title)
+  }
+  Object.assign(built.ui.context.ui, {
+    select: async (title: string, _options: string[], opts?: { signal?: AbortSignal }) =>
+      await wait(title, opts?.signal),
+    input: async (title: string, _text?: string, opts?: { signal?: AbortSignal }) =>
+      await wait(title, opts?.signal)
+  })
+  return { shown, closed }
+}
+void test('a dropped question closes its form and lets the next one show', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'executor', model: WORKER, running: RUNNING },
+      { role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const { shown, closed } = waitingUi(built)
+  const ask = (question: string): string => json({ questions: [{ id: 'q1', question }] })
+  built.subagents.complete('seed-1', ask('Первый?'))
+  await settle(controller)
+  built.subagents.complete('seed-2', ask('Второй?'))
+  await settle(controller)
+  assert.deepEqual(shown, ['1/1. Первый?'])
+  await controller.amend('task', 'стоп')
+  await settle(controller)
+  built.subagents.complete(built.subagents.lastRun(),
+    json({ action: 'stop', reason: 'x' }))
+  await settle(controller)
+  assert.deepEqual(closed, ['1/1. Первый?'])
+  assert.deepEqual(shown, ['1/1. Первый?', '1/1. Второй?'])
+  assert.ok(!built.ui.notices.some((text) => text.includes('ждёт ответа')))
+  controller.close()
+})
+void test('the close of the session closes the form of a stage', async () => {
+  const forming: Stage = {
+    ...stub,
+    onAnswer: async (ctx, data) => {
+      await ctx.prompt('Форма этапа', 'f')
+      return { kind: 'continue', data }
+    },
+    form: async (ctx) => await ctx.ui?.ui.select('Выбор этапа', ['a'])
+  }
+  const built = await seededRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const { shown, closed } = waitingUi(built)
+  const controller = built.controller({ setup: setupStage, inspection: forming })
+  controller.start()
+  built.subagents.complete('seed-1', WAIT)
+  await settle(controller)
+  assert.deepEqual(shown, ['Выбор этапа'])
+  controller.close()
+  await until(() => closed.length === 1)
+})
+void test('a pause whose line failed still interrupts the agents', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const disk = failOnce('appendFile', (args) => args[1].includes('пауза: '))
+  try {
+    await assert.rejects(controller.pause('стоп'), /диск отказал/)
+    assert.ok(controller.snapshot.paused !== undefined)
+    assert.equal(built.subagents.calls.at(-1)?.method, 'interrupt')
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+void test('continue asks the watcher before it resumes a turn of the watch', async () => {
+  for (const paused of [undefined, 'test']) {
+    const built = await buildRun({
+      stage: { id: 'inspection', data: {} },
+      setup: validSetup(),
+      worktree: true,
+      paused,
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const pending = built.state.agents[AGENT].pending
+    assert.ok(pending !== undefined)
+    pending.watchFor = 'seed-1'
+    const controller = built.controller(STAGES, {
+      watchers: [{
+        periodMs: 3_600_000,
+        tick: async () => undefined,
+        interrupted: async (host, key) => {
+          const stopped = host.state.agents[key].pending
+          if (stopped !== undefined) stopped.interrupted = true
+          await host.save()
+          await host.pause('агент остановлен')
+          return true
+        },
+        resumeText: async () => 'текст надзора'
+      }]
+    })
+    controller.start()
+    // Without the pause a refused line cuts the watcher off instead.
+    const disk = failOnce('appendFile',
+      (args) => paused === undefined && args[1].includes('ход прерван надзором'))
+    try {
+      built.subagents.complete('seed-1', '', PAUSED)
+      await settle(controller)
+      assert.equal(disk.failed(), paused === undefined)
+      await controller.resume()
+      await settle(controller)
+      assert.deepEqual(launched(built), [])
+      assert.equal(controller.snapshot.paused?.reason, 'агент остановлен')
+    } finally {
+      disk.restore()
+      controller.close()
+    }
+  }
+})
+void test('a pause with a dead ledger still interrupts every agent', async () => {
+  const built = await buildRun({
+    stage: { id: 'inspection', data: {} },
+    setup: validSetup(),
+    worktree: true,
+    agents: [WORKER, MODEL].map((model) => ({ role: 'scout', model, running: RUNNING }))
+  })
+  const controller = built.controller(STAGES, {
+    watchers: [{
+      periodMs: 3_600_000,
+      tick: async () => undefined,
+      paused: async () => { throw new Error('надзор упал') }
+    }]
+  })
+  controller.start()
+  const restore = failFs('appendFile', () => true)
+  try {
+    await assert.rejects(controller.pause('стоп'), /диск отказал/)
+    const { calls } = built.subagents
+    assert.equal(calls.filter((call) => call.method === 'interrupt').length, 2)
+  } finally {
+    restore()
+    controller.close()
+  }
+})
+void test('a supervisor request whose question no save has is kept', async () => {
+  for (const reopen of [false, true]) {
+    const { built, controller } = await stubRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const disk = failOnce('rename', isState)
+    try {
+      built.subagents.ask({
+        runId: 'seed-1',
+        replyTo: 't1',
+        agent: 'scout',
+        reason: 'need_decision',
+        message: 'какой путь?'
+      })
+      await settle(controller)
+      assert.ok(disk.failed())
+      assert.deepEqual(controller.snapshot.prompts, [])
+      if (reopen) {
+        controller.close()
+        await takeOwnership(built.runDir)
+        assert.equal(takeRequests(built.runDir).length, 1)
+      } else {
+        await controller.resume()
+        await settle(controller)
+        assert.deepEqual(built.ui.shown,
+          [`1/1. какой путь?\nscout/${WORKER}: need_decision`])
+      }
+    } finally {
+      disk.restore()
+      controller.close()
+    }
+  }
+})
+// refused: the save of the first question fails, so the repeat comes before any save.
+void test('a repeated supervisor request is one question and one reply', async () => {
+  for (const when of ['queued', 'refused', 'saved'] as const) {
+    const { built, controller } = await stubRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    const ask = (): void => {
+      built.subagents.ask({
+        runId: 'seed-1', replyTo: 'r1', agent: 'x', reason: 'need', message: 'Так?'
+      })
+    }
+    const disk = when === 'refused' ? failOnce('rename', isState) : undefined
+    try {
+      ask()
+      if (when !== 'queued') await settle(controller)
+      ask()
+      await settle(controller)
+      if (when === 'refused') {
+        assert.ok(disk?.failed())
+        await controller.resume()
+        await settle(controller)
+      }
+      assert.equal(controller.snapshot.prompts.length, 1, when)
+      built.ui.script.push('да')
+      await controller.showPrompts()
+      await settle(controller)
+      assert.deepEqual(controller.snapshot.prompts, [], when)
+      const replies = built.subagents.calls.filter((call) => call.method === 'reply')
+      // The refused save paused the run and interrupted the turn: the reply rides with
+      // the next message to the agent.
+      const refused = when === 'refused'
+      assert.deepEqual(replies.map((call) => call.text), refused ? [] : ['да'], when)
+      assert.deepEqual(controller.snapshot.agents[AGENT].notes,
+        refused ? ['Ответ человека на твой запрос: да'] : [], when)
+    } finally {
+      disk?.restore()
+      controller.close()
+    }
+  }
+})
+void test('a repeat of a request answered in a pause asks nothing', async () => {
+  for (const reopen of [false, true]) {
+    const { built, controller: first } = await stubRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    let controller = first
+    const ask = (): void => {
+      built.subagents.ask({
+        runId: 'seed-1', replyTo: 'r1', agent: 'x', reason: 'need', message: 'Так?'
+      })
+    }
+    try {
+      await controller.pause('test')
+      built.subagents.complete('seed-1', '', PAUSED)
+      await settle(controller)
+      built.ui.script.push('да')
+      ask()
+      await settle(controller)
+      if (reopen) {
+        controller.close()
+        await takeOwnership(built.runDir)
+        controller = built.controller(STAGES, {}, await loadState(built.runDir))
+        controller.start()
+        await controller.reconcile()
+      }
+      ask()
+      await settle(controller)
+      assert.equal(controller.snapshot.prompts.length, 1)
+      assert.ok(controller.snapshot.prompts[0].reply !== undefined)
+      await controller.resume()
+      await settle(controller)
+      assert.deepEqual(controller.snapshot.prompts, [])
+      const sent = built.subagents.calls.map((call) => call.text ?? '').join('\n')
+      assert.equal(sent.split('Ответ человека на твой запрос: да').length, 2)
+      assert.equal(built.ui.shown.length, 1)
+    } finally {
+      controller.close()
+    }
+  }
+})
+void test('another supervisor request of the same turn asks its own question',
+  async () => {
+    const { built, controller } = await stubRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+    })
+    for (const replyTo of ['r1', 'r2']) {
+      built.subagents.ask(
+        { runId: 'seed-1', replyTo, agent: 'x', reason: 'need', message: 'Так?' })
+    }
+    await settle(controller)
+    assert.deepEqual(controller.snapshot.prompts.flatMap(({ target }) =>
+      target.kind === 'supervisor' ? [target.replyTo] : []), ['r1', 'r2'])
+    controller.close()
+  })
+void test('forms that failed to show are told to the human', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  Object.assign(built.ui.context.ui, {
+    input: async () => { throw new Error('форма упала') }
+  })
+  const disk = failOnce('appendFile', (args) => args[1].includes('не показана'))
+  try {
+    built.subagents.complete('seed-1',
+      json({ questions: [{ id: 'q1', question: 'Так?' }] }))
+    await settle(controller)
+    assert.ok(disk.failed())
+    assert.ok(built.ui.notices.some((text) => text.includes('формы не показаны')))
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+void test('an error in a pause is told to the human', async () => {
+  const { built, controller } = await stubRun({
+    paused: 'test', agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  const disk = failOnce('appendFile', (args) => args[1].includes('ход прерван'))
+  try {
+    built.subagents.complete('seed-1', '', PAUSED)
+    await settle(controller)
+    assert.ok(built.ui.notices.some((text) => text.includes('ошибка регламента в паузе')))
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+// skip: which write of state.json the disk refuses; undefined: each one from the pause.
+for (const skip of [0, 1, 2, undefined]) {
+  const disk = skip === undefined ? 'every write' : `write ${String(skip + 1)}`
+  void test(`a pause with ${disk} of state.json refused interrupts each agent`,
+    async () => {
+      const { built, controller } = await stubRun({
+        agents: [{ role: 'scout', model: WORKER, running: RUNNING },
+          { role: 'expert', model: WORKER, running: RUNNING }]
+      })
+      let writes = 0
+      const restore = failFs('rename', (args) => {
+        if (!isState(args)) return false
+        const at = writes++
+        return skip === undefined || at === skip
+      })
+      try {
+        await assert.rejects(controller.pause('test'), /диск отказал/)
+        const interrupts = built.subagents.calls
+          .filter((call) => call.method === 'interrupt')
+        assert.deepEqual(interrupts.map((call) => call.id),
+          ['session-seed-1', 'session-seed-2'])
+        assert.equal(controller.snapshot.paused?.reason, 'test')
+        restore()
+        built.subagents.complete('seed-1', '', PAUSED)
+        built.subagents.complete('seed-2', '', PAUSED)
+        await settle(controller)
+        await controller.resume()
+        await settle(controller)
+        assert.equal(controller.snapshot.paused, undefined)
+        assert.deepEqual(launched(built), [MESSAGES.resumed, MESSAGES.resumed])
+      } finally {
+        restore()
+        controller.close()
+      }
+    })
+}
+// A run whose scout asked a question, the form not answered yet.
+async function askedRun (): Promise<StubRun> {
+  const run = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  run.built.subagents.complete('seed-1', json({
+    questions: [
+      { id: 'q1', question: 'Как быть?', options: [{ value: 'a', label: 'A' }] }]
+  }))
+  await settle(run.controller)
+  return run
+}
+async function answer (run: StubRun): Promise<void> {
+  run.built.ui.script.push('1. A')
+  await run.controller.showPrompts()
+  await settle(run.controller)
+}
+for (const line of ['state.json', 'the ledger'] as const) {
+  void test(`an answer whose launch ${line} did not record goes out once`, async () => {
+    const run = await askedRun()
+    const { built, controller } = run
+    const disk = line === 'state.json'
+      ? failOnce('rename', (args) => launched(built).length > 0 && isState(args))
+      : failOnce('appendFile', (args) => args[1].includes('запуск run-'))
+    try {
+      await answer(run)
+      assert.ok(disk.failed())
+      assert.ok(controller.snapshot.paused !== undefined)
+      assert.deepEqual(controller.snapshot.prompts, [])
+      built.subagents.complete(built.subagents.lastRun(), WAIT)
+      await settle(controller)
+      await controller.resume()
+      await settle(controller)
+      assert.equal(launched(built).length, 1)
+      assert.deepEqual(controller.snapshot.prompts, [])
+      assert.equal(controller.snapshot.next?.id, 'spec-review')
+    } finally {
+      disk.restore()
+      controller.close()
+    }
+  })
+}
+void test('an answer of an unknown launch outcome waits for the check of its session',
+  async () => {
+    const run = await askedRun()
+    const { built, controller } = run
+    built.subagents.failNext = new RpcError('timeout', 'pi-subagents did not answer')
+    // The fake takes the error with the call: the next write is that of its outcome.
+    const disk = failOnce('rename', (args) =>
+      isState(args) && built.subagents.failNext === undefined)
+    try {
+      await answer(run)
+      assert.ok(disk.failed())
+      assert.deepEqual(controller.snapshot.prompts, [])
+      assert.deepEqual(launched(built), [])
+      built.subagents.setStatus('session running')
+      await controller.resume()
+      await settle(controller)
+      assert.deepEqual(launched(built), [])
+    } finally {
+      disk.restore()
+      controller.close()
+    }
+  })
+void test('an answer put into the notes of an agent reaches it once', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  built.subagents.ask({
+    runId: 'seed-1',
+    replyTo: 't1',
+    agent: 'scout',
+    reason: 'need_decision',
+    message: 'какой путь?'
+  })
+  await settle(controller)
+  await controller.pause('test')
+  built.subagents.complete('seed-1', '', PAUSED)
+  await settle(controller)
+  built.ui.script.push('путь Б')
+  await controller.showPrompts()
+  await settle(controller)
+  let noted = false
+  const restore = failFs('appendFile', (args) => {
+    noted ||= args[1].includes('ответ на запрос не доставлен')
+    return false
+  })
+  const disk = failOnce('rename', (args) => noted && isState(args))
+  try {
+    await controller.resume()
+    await settle(controller)
+    assert.ok(disk.failed())
+    assert.deepEqual(controller.snapshot.prompts, [])
+    await controller.resume()
+    await settle(controller)
+    assert.equal(launched(built).length, 1)
+    assert.equal(launched(built)[0].split('путь Б').length, 2)
+    built.subagents.complete(built.subagents.lastRun(), WAIT)
+    await settle(controller)
+    assert.equal(controller.snapshot.next?.id, 'spec-review')
+  } finally {
+    disk.restore()
+    restore()
+    controller.close()
+  }
+})
+// Records each answer it gets and keeps the stage.
+function collecting (answers: string[]): Stage {
+  return {
+    ...stub,
+    onAnswer: async (_ctx, data, answer) => {
+      answers.push(answer.role)
+      return { kind: 'continue', data }
+    },
+    onHuman: async (_ctx, data) => ({ kind: 'continue', data }),
+    onAgentStopped: async (_ctx, data) => ({ kind: 'continue', data })
+  }
+}
+const ROUND = [{ role: 'scout', model: WORKER, running: RUNNING },
+  { role: 'expert', model: WORKER, running: RUNNING }] as const
+for (const line of ['the accepted line', 'state.json'] as const) {
+  void test(`a failed ${line} keeps the answer before the next one`, async () => {
+    const answers: string[] = []
+    const built = await seededRun({ agents: [...ROUND] })
+    const controller = built.controller(
+      { setup: setupStage, inspection: collecting(answers) })
+    controller.start()
+    const disk = line === 'state.json'
+      ? failOnce('rename', isState)
+      : failOnce('appendFile', (args) => args[1].includes('ответ принят'))
+    try {
+      built.subagents.complete('seed-1', WAIT)
+      built.subagents.complete('seed-2', WAIT)
+      await settle(controller)
+      assert.ok(disk.failed())
+      assert.deepEqual(answers, [])
+      await controller.resume()
+      await settle(controller)
+      assert.deepEqual(answers, ['scout', 'expert'])
+      assert.equal(controller.snapshot.paused, undefined)
+    } finally {
+      disk.restore()
+      controller.close()
+    }
+  })
+}
+// An answer of the scout accepted before a restart and not handled yet.
+const SAVED: NonNullable<RunState['inbox']> = {
+  stage: 'inspection',
+  answer: {
+    agentKey: AGENT,
+    role: 'scout',
+    model: WORKER,
+    purpose: 'stub',
+    value: {},
+    text: ''
+  }
+}
+void test('a completion before the reconciliation keeps the saved answer', async () => {
+  const answers: string[] = []
+  const built = await seededRun({ agents: [...ROUND] })
+  built.state.agents[AGENT].pending = undefined
+  built.state.inbox = SAVED
+  const controller = built.controller(
+    { setup: setupStage, inspection: collecting(answers) })
+  controller.start()
+  built.subagents.complete('seed-2', WAIT)
+  await controller.reconcile()
+  await settle(controller)
+  await controller.resume()
+  await settle(controller)
+  assert.deepEqual(answers, ['scout', 'expert'])
+  controller.close()
+})
+// What the reconciliation pauses the run for, set on the first agent of the run.
+const OPENINGS: Record<string, (built: BuiltRun) => void> = {
+  'an inbox': (built) => {
+    built.state.agents[AGENT].pending = undefined
+    built.state.inbox = SAVED
+  },
+  'a stop': (built) => {
+    built.state.agents[AGENT].pending = undefined
+    built.state.stops = [{ stage: 'inspection', agentKey: AGENT, ended: true }]
+  },
+  'an answer of the human': (built) => {
+    built.state.agents[AGENT].pending = undefined
+    built.state.prompts = [{
+      id: 'p01',
+      title: 'Вопрос этапа',
+      target: { kind: 'stage', stage: 'inspection', tag: 't' },
+      reply: { kind: 'answers', answers: {} }
+    }]
+  },
+  'an interrupted agent': (built) => {
+    const pending = built.state.agents[AGENT].pending
+    if (pending !== undefined) pending.interrupted = true
+  },
+  'an unknown launch': (built) => {
+    const pending = built.state.agents[AGENT].pending
+    if (pending !== undefined) pending.runId = undefined
+  }
+}
+for (const [opening, prepare] of Object.entries(OPENINGS)) {
+  for (const line of ['the pause line', 'state.json'] as const) {
+    void test(`an opening with ${opening} and ${line} refused watches the agents`,
+      async () => {
+        const built = await seededRun({ agents: [...ROUND] })
+        prepare(built)
+        // A launch of unknown outcome starts over from its assignment.
+        const path = built.state.agents[AGENT].pending?.assignmentPath
+        if (path !== undefined) await writeFile(path, 'задание')
+        const controller = built.controller(
+          { setup: setupStage, inspection: collecting([]) })
+        controller.start()
+        const disk = line === 'state.json'
+          ? failOnce('rename', isState)
+          : failOnce('appendFile', (args) => args[1].includes('пауза: '))
+        try {
+          await controller.reconcile()
+          await settle(controller)
+          assert.ok(disk.failed())
+          assert.ok(controller.snapshot.paused !== undefined)
+          await controller.resume()
+          await settle(controller)
+          const sent = built.subagents.calls.filter((call) =>
+            call.method === 'resume' && call.id === 'session-seed-2')
+          assert.deepEqual(sent.map((call) => call.text), [MESSAGES.repeat])
+        } finally {
+          disk.restore()
+          controller.close()
+        }
+      })
+  }
+}
+void test('a failed check on an opening leaves the other agents watched', async () => {
+  const built = await seededRun({ agents: [...ROUND] })
+  const controller = built.controller(STAGES)
+  controller.start()
+  const disk = failOnce('appendFile', (args) => args[1].includes('итог хода потерян'))
+  try {
+    await controller.reconcile()
+    await settle(controller)
+    assert.ok(disk.failed())
+    await controller.resume()
+    await settle(controller)
+    assert.deepEqual(launched(built), [MESSAGES.repeat, MESSAGES.repeat])
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+const SUPERVISOR = {
+  runId: 'seed-1', replyTo: 'r1', agent: 'x', reason: 'need', message: 'Так?'
+}
+void test('a repeat of an answered supervisor request asks nothing', async () => {
+  const { built, controller } = await stubRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  built.ui.script.push('да')
+  built.subagents.ask(SUPERVISOR)
+  await settle(controller)
+  built.subagents.ask(SUPERVISOR)
+  await settle(controller)
+  assert.deepEqual(controller.snapshot.prompts, [])
+  assert.equal(built.ui.shown.length, 1)
+  assert.equal(built.subagents.calls.filter((call) => call.method === 'reply').length, 1)
+  controller.close()
+})
+// A channel whose every reply of the coordinator answers the given prompt.
+function answering (prompt: string): NonNullable<ControllerDeps['questions']> {
+  return {
+    asked: async () => undefined,
+    answered: async () => undefined,
+    reopened: async () => undefined,
+    takeOver: () => undefined,
+    replied: async (host) => {
+      await host.accept(prompt, { reply: { values: [], custom: 'да' } })
+    }
+  }
+}
+const PEER_REPLY: PeerReply = {
+  requestId: 'ask-1', to: 'coordinator', status: 'replied', message: ''
+}
+void test('both early events of an answered request make one reply', async () => {
+  const built = await seededRun({
+    agents: [{ role: 'scout', model: WORKER, running: RUNNING }]
+  })
+  built.state.prompts = [{
+    id: 'p01',
+    title: 'Запрос агента',
+    questions: [{ id: 'reply', question: 'Так?' }],
+    target: { kind: 'supervisor', agentKey: AGENT, runId: 'seed-1', replyTo: 'r1' }
+  }]
+  built.subagents.setStatus('session running')
+  const controller = built.controller(STAGES, { questions: answering('p01') })
+  controller.start()
+  await controller.reconcile()
+  controller.peerReply(PEER_REPLY)
+  controller.supervisorRequest(SUPERVISOR)
+  controller.supervisorRequest(SUPERVISOR)
+  await settle(controller)
+  assert.deepEqual(controller.snapshot.prompts, [])
+  assert.equal(built.subagents.calls.filter((call) => call.method === 'reply').length, 1)
+  controller.close()
+})
+void test('a coordinator answer the disk refused still closes its form', async () => {
+  const built = await seededRun({ agents: [...ROUND] })
+  const { shown, closed } = waitingUi(built)
+  const controller = built.controller(STAGES, { questions: answering('p01') })
+  controller.start()
+  const ask = (question: string): string => json({ questions: [{ id: 'q1', question }] })
+  built.subagents.complete('seed-1', ask('Первый?'))
+  await settle(controller)
+  built.subagents.complete('seed-2', ask('Второй?'))
+  await settle(controller)
+  const disk = failOnce('rename', isState)
+  try {
+    controller.peerReply(PEER_REPLY)
+    await settle(controller)
+    assert.ok(disk.failed())
+    assert.ok(controller.snapshot.paused !== undefined)
+    assert.deepEqual(closed, ['1/1. Первый?'])
+    assert.deepEqual(shown, ['1/1. Первый?', '1/1. Второй?'])
+    await controller.resume()
+    await settle(controller)
+    assert.equal(launched(built).length, 1)
+    assert.deepEqual(controller.snapshot.prompts.map((item) => item.id), ['p02'])
+  } finally {
+    disk.restore()
+    controller.close()
+  }
+})
+for (const tool of [true, false]) {
+  const how = tool ? 'compaction message' : 'assignment without compact_context'
+  void test(`a request cut before its call goes out as the ${how}`, async () => {
+    const compacting: Stage = {
+      ...stub,
+      onAnswer: async (ctx, data) => {
+        await ctx.request({ ...SCOUT, role: 'expert', compact: 'главное' })
+        return { kind: 'continue', data }
+      }
+    }
+    const built = await seededRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING },
+        { role: 'expert', model: WORKER }]
+    })
+    const stages = { setup: setupStage, inspection: compacting }
+    const extra = tool ? {} : { toolNames: () => [] }
+    let controller = built.controller(stages, extra)
+    controller.start()
+    let assigned = false
+    let writes = 0
+    // The process dies after the first write of the request: nothing later is saved.
+    const restore = failFs('rename', (args) => {
+      if (args[1].includes('assignment-expert')) assigned = true
+      return assigned && isState(args) && writes++ > 0
+    })
+    try {
+      built.subagents.complete('seed-1', WAIT)
+      await settle(controller)
+      assert.ok(writes > 1)
+      controller.close()
+      restore()
+      controller = built.controller(stages, extra, await loadState(built.runDir))
+      controller.start()
+      await controller.reconcile()
+      await controller.resume()
+      await settle(controller)
+      const path = controller.snapshot.agents[EXPERT].pending?.assignmentPath ?? ''
+      assert.deepEqual(launched(built), [tool
+        ? MESSAGES.compact('главное', path)
+        : await readFile(path, 'utf8')])
+    } finally {
+      restore()
+      controller.close()
+    }
+  })
+}
+for (const cut of ['the exit', 'a pause'] as const) {
+  const name = `a turn ${cut} already interrupted is not interrupted again`
+  void test(name, async () => {
+    const built = await seededRun({
+      agents: [{ role: 'scout', model: WORKER, running: RUNNING },
+        { role: 'executor', model: WORKER, running: RUNNING }]
+    })
+    built.subagents.setStatus('session running')
+    const controller = built.controller(STAGES)
+    controller.start()
+    const refusal = new RpcError('error', 'boom')
+    if (cut === 'the exit') {
+      built.subagents.complete('seed-1', WAIT)
+      await settle(controller)
+      built.subagents.failNext = refusal
+      await controller.resume()
+    } else {
+      await controller.pause('test')
+      built.subagents.complete('seed-1', '', PAUSED)
+      await settle(controller)
+      await controller.resume()
+      await settle(controller)
+      built.subagents.failNext = refusal
+      built.subagents.complete(built.subagents.lastRun(), WAIT)
+    }
+    await settle(controller)
+    built.subagents.complete('seed-2', '', PAUSED)
+    await settle(controller)
+    assert.equal(controller.snapshot.paused, undefined)
+    const sent = built.subagents.calls.filter((call) =>
+      call.method === 'interrupt' && call.id === 'session-seed-2')
+    assert.equal(sent.length, 1)
+    assert.equal(controller.snapshot.agents[`executor/${WORKER}`].pending, undefined)
+    controller.close()
+  })
+}

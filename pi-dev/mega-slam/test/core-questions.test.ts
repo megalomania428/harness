@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
-  answersForAgent, appendDecisions, questionsPath, writeQuestions, type Question
+  answersForAgent, appendDecisions, checkQuestions, questionsPath, writeQuestions,
+  type Question
 } from '../src/core/questions.ts'
 import { tempDir } from './helpers.ts'
 const QUESTIONS: Question[] = [
@@ -20,6 +21,12 @@ const QUESTIONS: Question[] = [
   },
   { id: 'free', question: 'Свободно?' }
 ]
+void test('a question id that every object inherits is refused', () => {
+  for (const id of ['constructor', '__proto__', 'toString']) {
+    assert.deepEqual(checkQuestions({ questions: [{ id, question: 'Как?' }] }),
+      { ok: false, problems: [`$.questions: reserved ids ${id}`] })
+  }
+})
 void test('questions and answers land in the run files as in the skill', async () => {
   const dir = await tempDir()
   const file = questionsPath(dir, 3)

@@ -316,6 +316,27 @@ export async function askHuman (
   if (ui.mode === 'tui') return await askInTui(ui.ui, questions, signal)
   return await askByDialogs(ui.ui, questions, signal)
 }
+// The UI of a stage form: the signal closes its dialogs as those of a question set. Every
+// other member keeps the UI of Pi as its receiver.
+export function closedBy (ui: UiContext, signal: AbortSignal): UiContext {
+  const inner = ui.ui
+  const dialogs: Pick<Ui, 'select' | 'input' | 'confirm'> = {
+    select: async (title, options, opts) =>
+      await inner.select(title, options, { signal, ...opts }),
+    input: async (title, placeholder, opts) =>
+      await inner.input(title, placeholder, { signal, ...opts }),
+    confirm: async (title, text, opts) =>
+      await inner.confirm(title, text, { signal, ...opts })
+  }
+  const closing = new Proxy(inner, {
+    get: (target, key): unknown => {
+      if (Object.hasOwn(dialogs, key)) return Reflect.get(dialogs, key)
+      const value: unknown = Reflect.get(target, key)
+      return typeof value === 'function' ? value.bind(target) : value
+    }
+  })
+  return { mode: ui.mode, hasUI: ui.hasUI, ui: closing }
+}
 // The questions as text where the session has no UI; they stay open for a session that
 // has one.
 export function questionsText (title: string, questions: readonly Question[]): string {

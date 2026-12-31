@@ -40,7 +40,7 @@ import type { Verdict } from './remarks-parse.ts'
 import {
   addRemarks, deferFixes, emptyRemarkDb, writeRemarkFiles, type RemarkDb
 } from './remarks.ts'
-import { DECLINED, runAnswer, runFailure, SUBAGENTS } from './run.ts'
+import { runAnswer, runFailure } from './run.ts'
 import type { ResearchHandler, ResearchStep } from '../inspection/research.ts'
 import type { Role } from '../../templates.ts'
 import { changesDiff, nextSpecPath, replaceDiff, sha256Of } from './spec-version.ts'
@@ -727,7 +727,7 @@ export async function failed<D extends ReviewData> (
   const who = label(data, reviewer, config)
   // Decision 5 drops a reviewer whose model failed; a declined launch or pi-subagents
   // failing would drop every reviewer alike, so the run pauses with the request kept.
-  if (failure.reason === DECLINED || failure.reason.startsWith(SUBAGENTS)) {
+  if (failure.kind === 'launch') {
     await ctx.ledger.event(`${who} отказал – ${failure.reason}; ` +
       `это не отказ ${noun(data, config).of} – пауза прогона`)
     return undefined
