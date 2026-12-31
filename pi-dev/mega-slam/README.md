@@ -43,7 +43,7 @@ Errors are `ToolkitError` subclasses with the distinction of the exit codes of t
 
 ## Run regulation
 
-`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p010` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session, the idle watch reads the activity of a run from its status, and the coordinator comes from `peer.open`.
+`src/extension.ts`, named in the `pi` manifest, adds the command `/mega-slam`. It needs `@raven428/pi-subagents` `0.69.0-p011` or later: every agent is a caller-owned child, so no completion wakes the model of the regulation session, the idle watch reads the activity of a run from its status, and the coordinator comes from `peer.open`.
 
 A stage is a `Stage` of `src/core/stage.ts`, registered in `src/stages/registry.ts`; `AGENTS.md` of the repository root gives the layout of the stage tasks.
 
@@ -311,8 +311,10 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - Without a card within a minute in an open regulation session the command is worth a repeat, which changes nothing twice.
   - The request does not wake a closed regulation session: it waits for its opening, 7 days at most.
   - In a session without a run `attach` and one word is the command, a longer text is a task as before. A path with spaces is not supported. The regulation session refuses the command.
-- The model of the coordinator reads its run by the tool `mega_slam`; every session with the package has the tool, except the agents of a run. An agent started before a package update may still see the tool and is refused.
+- The model of the coordinator reads its run and acts on it by the tool `mega_slam`.
+  - Every session with the package has the tool, except the agents of a run. An agent started before a package update may still see the tool and is refused.
   - `action: "status"` gives the text of `/mega-slam status`, the run directory and the id of the regulation session.
+  - It also lists the keys of all agents, the answered questions and the outcomes of the last 20 actions.
   - `action: "questions"` gives every open question set in full and tells whether its request waits for this session; until the run saves the id of the request, the tool says that it may. A stage form is only named: the regulation session alone answers it.
   - Sets that make the text too long are named with their `questions-<NN>.md` instead.
   - `run` is the path of the run directory from the specs repository or its absolute path. Without it the tool looks through the specs repository for the only unfinished run of the session.
@@ -320,6 +322,26 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
   - The search follows no symbolic links and names the directories and states it could not read. Only the first five paths are named, with the number of the rest.
   - Any session but the bound coordinator gets an error, a former coordinator and a fork too. The ledger does not tell it.
   - The tool reads `state.json` itself, so it works with the regulation session closed and shows what that session saved last.
+- The actions `amend`, `note`, `pause` and `continue` of the tool go the way of the commands of the same name in the regulation session.
+  - `amend` takes `text` and the `question` of a new answer, as `status` lists it; without `question` the text is a new edition of the task.
+  - `note` takes `agent` and `text`.
+  - A parameter of another action is an error, for `status` and `questions` too: of the parameters they take only `run`. So is any unknown parameter. A blank one counts as absent.
+  - `continue` lifts any pause, one of the human too.
+  - The ledger, `decisions.md` and `task.md` name the coordinator and its session id as the author.
+  - Without `run` an action is refused when the search could not read a directory: another run of the session may be there.
+  - The tool sends `peerMessage` with `{ type: "mega-slam.action", version: 1, requestId, runRel, runDir, action }`; the regulation session checks the sender and the target again right before the change.
+  - The tool makes the `requestId` itself and names it in every answer without an outcome; `status` lists the outcomes by it.
+  - The outcome is saved in `state.json` together with the change, and the tool waits for it up to a minute. A refusal is an error of the tool.
+  - Without an outcome, or when the wait is interrupted, the tool says that the action is sent. `status` shows the outcome later, after a change of the coordinator only the ledger does.
+  - The death of the process right after the save of an action that changed the run may lose its ledger line. An action that changed nothing gets its line first, and a repeat may write it twice.
+  - A message delivered twice changes the run once while its outcome is among the 20 kept. A note to a working agent is saved first and then sent by steer, and the next message repeats it.
+- A closed regulation session is opened for an action in pi-web: with no outcome in 5 s the tool sends it a `peerAsk` and withdraws it at once by `peerCancel`.
+  - This depends on `pi-subagents` `0.69.0-p011`: its `peerAsk` starts the opening within the call, and the cancel does not stop it.
+  - The stand scenario `coordinator/16-actions-closed` checks that and names the wake-up when it fails.
+  - A session busy for longer than 5 s may show the card of that question; its model turn is aborted as any other.
+  - Nothing opens a session last started in a terminal or by another daemon, or never started with `p011`: the action waits until it opens, 7 days at most.
+  - A restart of the process may lose an action taken from `pi-subagents` whose outcome is not saved yet, of an open run too. It looks like a waiting one, and a repeat of a waiting one is carried out twice.
+  - So the model repeats an action without an outcome only at the word of the human, who sees the regulation session open and idle.
 - A change saves the new binding first, with the requests of the former coordinator to withdraw; a change that is not saved is undone.
   - Then those requests are cancelled by `peerCancel`, a late answer of the former coordinator is refused with a ledger line, and its session gets a card by `peerNote`, outside the context of its model.
   - The card is tried once, its failure goes to the ledger. A coordinator whose session file is gone gets none.

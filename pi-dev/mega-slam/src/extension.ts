@@ -1,10 +1,11 @@
 // cspell:ignore subagents
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { basename, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import type {
   ExtensionAPI, ExtensionCommandContext, ExtensionContext
 } from '@earendil-works/pi-coding-agent'
+import { ACTION_TYPE, actionRequested } from './coordinator/action.ts'
 import { ATTACH_TYPE, attachCommand, attachRequested } from './coordinator/attach.ts'
 import { coordinatorCommand } from './coordinator/change.ts'
 import { readOpener, reportOutcome } from './coordinator/index.ts'
@@ -21,7 +22,9 @@ import {
   RunController, leaveMessages, takeMessages, takeOwnership, type ControllerDeps
 } from './core/run.ts'
 import { isRecord } from './core/schema.ts'
-import { loadState, newRunState, saveState, type RunState } from './core/state.ts'
+import {
+  answeredQuestions, loadState, newRunState, saveState, type RunState
+} from './core/state.ts'
 import { gitText } from './git.ts'
 import { envDefault, isFile } from './paths.ts'
 import { createRunDir, DEFAULT_SPECS_REPO } from './run-dir.ts'
@@ -158,8 +161,8 @@ export default function megaSlam (pi: ExtensionAPI): void {
   // A terminal child of pi-subagents loads the profile extensions too and stays quiet.
   if (process.env.PI_SUBAGENT_CHILD === '1') return
   registerNullProvider(pi)
-  registerCoordinatorTool(pi, describe)
   const rpc = subagentsClient(pi.events)
+  registerCoordinatorTool(pi, rpc, describe)
   let controller: RunController | undefined
   // A session that holds a run entry stays on the null model even when its run fails
   // to open.
@@ -182,7 +185,8 @@ export default function megaSlam (pi: ExtensionAPI): void {
   // the next controller of that run, whatever sessions this runtime opens meanwhile.
   rpc.onPeerMessage((item) => {
     const { type, runDir } = item.data
-    if (controller === undefined && type === ATTACH_TYPE && typeof runDir === 'string') {
+    const known = type === ATTACH_TYPE || type === ACTION_TYPE
+    if (controller === undefined && known && typeof runDir === 'string') {
       leaveMessages(runDir, [item])
     }
   })
@@ -203,7 +207,10 @@ export default function megaSlam (pi: ExtensionAPI): void {
     watchers: [idleWatch(), escalationWatch()],
     finished: reportOutcome,
     questions: coordinatorQuestions,
-    messages: attachRequested
+    messages: async (host, item) => {
+      await attachRequested(host, item)
+      await actionRequested(host, item)
+    }
   }
   const attach = async (state: RunState, reason: string): Promise<RunController> => {
     registrations = registerAgents(pi.events)
@@ -237,7 +244,7 @@ export default function megaSlam (pi: ExtensionAPI): void {
       !isRecord(caps.statusActivity) || !isRecord(caps.statusTurns) ||
       !isRecord(caps.peerOpen) || !isRecord(caps.peerMessages) ||
       !isRecord(caps.peerAsks) || !isRecord(caps.peerLifecycle)) {
-      throw new Error('нужен pi-subagents 0.69.0-p010: callerOwnedRuns, ' +
+      throw new Error('нужен pi-subagents 0.69.0-p011: callerOwnedRuns, ' +
         'supervisorReply, statusActivity, statusTurns, peerOpen, peerMessages, ' +
         'peerAsks и peerLifecycle')
     }
@@ -290,8 +297,7 @@ export default function megaSlam (pi: ExtensionAPI): void {
   ): Promise<void> => {
     const kind = await ctx.ui.select('Поправка прогона', [AMEND_ANSWER, AMEND_TASK])
     if (kind === AMEND_ANSWER) {
-      const questions = active.snapshot.answered.flatMap((set) => set.questions
-        .map((question) => `${basename(set.file)}: ${question.question}`))
+      const questions = answeredQuestions(active.snapshot)
       if (questions.length === 0) throw new Error('отвеченных вопросов ещё нет')
       const question = await ctx.ui.select('Вопрос', questions)
       const text = question === undefined

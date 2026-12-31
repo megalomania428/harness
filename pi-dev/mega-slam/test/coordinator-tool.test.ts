@@ -1,23 +1,30 @@
 import assert from 'node:assert/strict'
 import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { validateToolArguments } from '@earendil-works/pi-ai'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { registerCoordinatorTool } from '../src/coordinator/tool.ts'
 import { saveState, type PendingPrompt } from '../src/core/state.ts'
 import { write } from './helpers.ts'
-import { buildRun, type BuildOptions, type BuiltRun } from './run-builder.ts'
+import {
+  FakeSubagents, buildRun, type BuildOptions, type BuiltRun
+} from './run-builder.ts'
 
 type Tool = Parameters<ExtensionAPI['registerTool']>[0]
+
+function registeredTool (): Tool {
+  const tools: Tool[] = []
+  registerCoordinatorTool({
+    registerTool: (tool) => { tools.push(tool as unknown as Tool) }
+  }, new FakeSubagents(), (state) => `mega-slam: ${state.runRel}`)
+  return tools[0]
+}
 
 async function callTool (
   params: Record<string, string>, sessionId = 'top'
 ): Promise<string> {
-  const tools: Tool[] = []
-  registerCoordinatorTool({
-    registerTool: (tool) => { tools.push(tool as unknown as Tool) }
-  }, (state) => `mega-slam: ${state.runRel}`)
   const ctx = { sessionManager: { getSessionId: () => sessionId } }
-  const { content } = await tools[0].execute('call', params, undefined, undefined,
+  const { content } = await registeredTool().execute('call', params, undefined, undefined,
     ctx as unknown as ExtensionContext)
   return content.map((part) => part.type === 'text' ? part.text : '').join('\n')
 }
@@ -80,6 +87,22 @@ void test('a question sent to another session does not wait for this one', async
   assert.match(text, /запрос этой сессии не ждёт/)
 })
 
+void test('status and questions refuse the parameters of the actions', async () => {
+  const { state } = await boundRun()
+  const run = state.runDir
+  for (const action of ['status', 'questions']) {
+    for (const name of ['agent', 'question', 'text']) {
+      assert.equal(await refusal({ action, run, [name]: 'x' }),
+        `${action} не берёт agent, question и text`, name)
+    }
+    for (const blank of ['', '  \n']) {
+      const text = await callTool(
+        { action, run, agent: blank, question: blank, text: blank })
+      assert.ok(text.startsWith(`mega-slam: ${state.runRel}\n`), text)
+    }
+  }
+})
+
 void test('the unread are named up to five, the rest by their number', async (t) => {
   for (const count of [5, 6, 7]) {
     const { state } = await boundRun()
@@ -139,4 +162,37 @@ void test('a run of a repository right under the root is found', async (t) => {
   useSpecs(t, state.specsRepo)
   const text = await callTool({ action: 'status' })
   assert.ok(text.startsWith(`mega-slam: ${state.runRel}\n`), text)
+})
+
+void test('an unknown parameter is refused before the tool runs', () => {
+  const tool = registeredTool() as unknown as Parameters<typeof validateToolArguments>[0]
+  const check = (args: Record<string, string>): unknown => validateToolArguments(tool,
+    { type: 'toolCall', id: 'call', name: tool.name, arguments: args })
+  for (const action of ['status', 'questions', 'amend', 'note', 'pause', 'continue']) {
+    for (const name of ['questionId', 'kind']) {
+      assert.throws(() => check({ action, text: 't', [name]: 'x' }),
+        /Validation failed for tool/, `${action} ${name}`)
+    }
+    for (const value of ['', 'x']) {
+      const args = { action, agent: value, question: value, text: value, run: value }
+      assert.deepEqual(check(args), args)
+    }
+  }
+})
+
+void test('status tells how to name an answered question it does not show', async () => {
+  for (const count of [2, 300]) {
+    const { state } = await boundRun()
+    state.answered = [{
+      file: 'questions-01.md',
+      questions: Array.from({ length: count }, (_, i) =>
+        ({ id: `q${String(i)}`, question: `Вопрос ${String(i)} ${'х'.repeat(100)}?` }))
+    }]
+    await saveState(state)
+    const text = await callTool({ action: 'status', run: state.runDir })
+    const hint = '; они в файлах questions-<NN>.md каталога прогона, question – ' +
+      '«<файл>: <текст вопроса>»'
+    assert.equal(text.includes(hint), count > 2, text)
+    assert.equal(text.includes('не показано более ранних'), count > 2, text)
+  }
 })

@@ -14,7 +14,7 @@ release_url() {
     echo "${MS_PI_URL:-${base}/${tgz}}"
     ;;
   subagents)
-    tgz=pi-subagents-v0.69.0p010/pi-subagents-0_69_0-p010.tgz
+    tgz=pi-subagents-v0.69.0p011/pi-subagents-0_69_0-p011.tgz
     echo "${MS_SUBAGENTS_URL:-${base}/${tgz}}"
     ;;
   web)

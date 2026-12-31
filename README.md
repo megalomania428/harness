@@ -9,6 +9,8 @@ Pi packages and tools of the LLM agent harness.
 - `.github/workflows/repo-test.yaml` – job `tests` runs `check.sh` and `integration.sh` of `pi-dev/mega-slam/scripts/`, jobs `linters` and `MegaLinter` lint the repository; a new package adds its `check.sh` step to `tests`.
 - `.github/workflows/build.yaml` – `integration.sh`, then `check.sh` with the package tarball for the `v999` draft on pull requests and for the release on a package tag.
   - The matrix job `stand` runs `scripts/stand.sh --batch <k>/<n>` of `pi-dev/mega-slam/`, the batches balanced by `stand/durations.json`; the publication waits for it.
+  - Every Monday and by hand the same jobs run on the latest releases of Pi, `pi-subagents` and pi-web from `update-graves` instead of the ones pinned in `scripts/releases.sh`, and publish nothing.
+  - The job `releases` finds the three once for all jobs, by the version in the tag. GitHub mails a failure of the weekly run to the author of its schedule.
 - `.megalinter/` – overrides of the shared MegaLinter configs.
 
 ## Installation
@@ -23,7 +25,7 @@ npm root -g
 
 Then add the absolute path `<npm root -g>/@raven428/mega-slam` to `packages` in `settings.json` of the agent profile and restart Pi.
 
-The extension needs `@raven428/pi-subagents` `0.69.0-p010` or later in the same profile and Pi `0.85.1`. It registers its model provider while Pi starts, so it works from the profile only. `/mega-slam <task or plan path>` starts a run, see the [README](pi-dev/mega-slam/README.md) of the package.
+The extension needs `@raven428/pi-subagents` `0.69.0-p011` or later in the same profile and Pi `0.85.1`. It registers its model provider while Pi starts, so it works from the profile only. `/mega-slam <task or plan path>` starts a run, see the [README](pi-dev/mega-slam/README.md) of the package.
 
 ## Releases and drafts
 

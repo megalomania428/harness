@@ -307,7 +307,8 @@ function hostOf (built: BuiltRun): ChannelHost {
     queued: async (work) => { await work() },
     detached: (work) => { void work() },
     replay: () => undefined,
-    accept: async () => false
+    accept: async () => false,
+    act: async () => undefined
   }
 }
 function cancelsOf (built: BuiltRun): string[] {

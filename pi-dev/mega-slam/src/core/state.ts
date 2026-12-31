@@ -1,4 +1,4 @@
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { Role } from '../templates.ts'
 import { readJson, writeFileAtomic } from './fs.ts'
 import type { ModelChoice } from './models.ts'
@@ -151,6 +151,21 @@ export interface Escalation {
   // The ledger has told that the moderator is stopped.
   stopped?: boolean
 }
+// What the coordinator asks of the run by its tool, each as the command of the name.
+export type RunAction =
+  | { kind: 'pause' | 'continue' }
+  | { kind: 'note', agent: string, text: string }
+  // Without a question the text is a new edition of the task.
+  | { kind: 'amend', question?: string, text: string }
+// How an action ended: saved together with its change, so a repeat of the request is
+// known, and read by the tool of the coordinator. The tool makes the request id itself:
+// it knows the id even when pi-subagents confirms no sending.
+export interface ActionOutcome {
+  requestId: string
+  kind: RunAction['kind']
+  text: string
+  refused?: boolean
+}
 export type RunPhase = 'setup' | 'stage' | 'waiting' | 'done' | 'stopped'
 // An amendment on its way to task.md or decisions.md; the offset is the size of the file
 // before the first try, so a write a crash left unrecorded is not repeated.
@@ -202,6 +217,8 @@ export interface RunState extends RunIdentity {
   withdrawals?: string[]
   // Answered question sets, for amendments of an answer.
   answered: Array<{ file: string, questions: Question[] }>
+  // The outcomes of the latest actions of the coordinator.
+  actions?: ActionOutcome[]
   // Amendments waiting for the architect.
   amends: string[]
   // The contract writes of saved amendments that may not have reached their files.
@@ -228,6 +245,11 @@ export function newRunState (identity: RunIdentity): RunState {
     amends: [],
     counters: { questions: 0, assignments: 0, prompts: 0 }
   }
+}
+// The answered questions as an amendment names them.
+export function answeredQuestions (state: Readonly<RunState>): string[] {
+  return state.answered.flatMap((set) => set.questions
+    .map((question) => `${basename(set.file)}: ${question.question}`))
 }
 export function statePath (runDir: string): string {
   return join(runDir, STATE_FILE)

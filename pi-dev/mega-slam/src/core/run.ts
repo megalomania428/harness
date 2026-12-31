@@ -23,7 +23,7 @@ import {
 } from './rpc.ts'
 import {
   saveState, type AgentRecord, type ContractWrite, type PendingPrompt, type PromptReply,
-  type PromptTarget, type RunState
+  type PromptTarget, type RunAction, type RunState
 } from './state.ts'
 import {
   STAGE_ORDER, type AgentAnswer, type AmendAction, type FormContext, type RequestSpec,
@@ -36,6 +36,8 @@ export const MAX_CORRECTIONS = 3
 export const MAX_FAILURES = 2
 export const DEFAULT_VARIANT = '06'
 const AMEND_PURPOSE = 'core:amend'
+// The outcomes of the actions of the coordinator state.json keeps.
+const ACTIONS_KEPT = 20
 // The stage of the requests of the watchers: their answers go to the watchers.
 const WATCH_STAGE = 'watch'
 // The child a watcher interrupted writes its session file only with its first message,
@@ -142,7 +144,20 @@ export type ChannelHost = FinishHost & {
   // Called in the work of the queue that changes the coordinator: a done run sends its
   // outcome right after that work. Only the host of a controller has it.
   readonly outcomeDue?: () => void
+  // Carries out an action of another session once, the way of the command of its name.
+  readonly act: (request: ActionRequest) => Promise<void>
 }
+export interface ActionRequest {
+  readonly requestId: string
+  // The session that asks, named in the ledger and in the contract.
+  readonly sessionId: string
+  readonly action: RunAction
+  // Runs in the queue right before the change; an error of it refuses the action.
+  readonly admit: (state: Readonly<RunState>) => void
+}
+// An action on its way through a command; saved: its outcome is in state.json. moved: a
+// continue has lifted the pause or entered the waiting stage.
+type Asked = ActionRequest & { saved: boolean, moved?: boolean }
 // The questions of the run beyond the form of the regulation session. asked, answered
 // and reopened run beside the queue of the controller, replied in it; they handle their
 // own failures. Their peerAsk and peerCancel run outside the queue, a cancel once its
@@ -298,6 +313,10 @@ export class RunController {
   private readonly dismissals = new Map<string, AbortController>()
   // The timers of the resumes that wait for the session file of the agent.
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>()
+  // Resolved once the start or the reconciliation of the run is in the queue: an action
+  // of another session goes after it, as a command of the human does.
+  private markBegun: () => void = () => undefined
+  private readonly begun = new Promise<void>((resolve) => { this.markBegun = resolve })
   // The effects of the stage handler that runs now.
   private effects: StageEffect[] | undefined
   // Counts the saves, so a drain can tell whether a failed effect reached state.json.
@@ -493,7 +512,9 @@ export class RunController {
 
   // Enters the first stage of a new run, or another stage for a run a test built.
   async begin (input: unknown, stageId: string = STAGE_ORDER[0]): Promise<void> {
-    await this.guarded(async () => { await this.enterStage(stageId, input) })
+    const entered = this.guarded(async () => { await this.enterStage(stageId, input) })
+    this.markBegun()
+    await entered
   }
 
   private context (): StageContext {
@@ -790,7 +811,8 @@ export class RunController {
       replay: (reply) => { this.peerReply(reply) },
       accept: async (promptId, answers) =>
         await this.acceptReply(promptId, { kind: 'answers', answers, by: 'coordinator' }),
-      outcomeDue: () => { if (this.state.phase === 'done') this.finishDue = true }
+      outcomeDue: () => { if (this.state.phase === 'done') this.finishDue = true },
+      act: async (request) => { await this.act(request) }
     }
   }
 
@@ -1796,17 +1818,115 @@ export class RunController {
 
   // ---- pause, continue, notes and amendments
 
-  async pause (reason: string): Promise<void> {
-    await this.serial(async () => { await this.pauseRun(reason) })
+  async pause (reason: string, asked?: Asked): Promise<void> {
+    await this.serial(this.carried(asked, async () => {
+      await this.pauseRun(reason, true, asked)
+    }))
+  }
+
+  private async act (request: ActionRequest): Promise<void> {
+    await this.begun
+    const { action, sessionId } = request
+    const asked: Asked = { ...request, saved: false }
+    try {
+      if (action.kind === 'pause') {
+        await this.pause(`пауза координатором ${sessionId}`, asked)
+      } else if (action.kind === 'continue') {
+        await this.resume(asked)
+      } else if (action.kind === 'note') {
+        await this.note(action.agent, action.text, asked)
+      } else if (action.kind === 'amend') {
+        const kind = action.question === undefined ? 'task' : 'answer'
+        await this.amend(kind, action.text, action.question, asked)
+      }
+    } catch (error) {
+      // The change is saved: what failed after it pauses the run as any failure.
+      await this.guarded(async () => { throw error })
+    }
+  }
+
+  // The work of a command in the queue: as it is for the human, once for an action. An
+  // action that fails before its change is saved is refused.
+  private carried (
+    asked: Asked | undefined, work: () => Promise<void>
+  ): () => Promise<void> {
+    if (asked === undefined) return work
+    const { requestId } = asked
+    return async () => {
+      if (this.state.actions?.some((item) => item.requestId === requestId) === true) {
+        return
+      }
+      try {
+        asked.admit(this.state)
+        await work()
+      } catch (error) {
+        if (asked.saved) throw error
+        await this.refuse(asked, error)
+      }
+    }
+  }
+
+  // A refusal leaves the run as it is, so a disk that refuses its writes pauses nothing.
+  // Only the coordinator reads the outcomes: another session gets none.
+  private async refuse (asked: Asked, error: unknown): Promise<void> {
+    const text = message(error)
+    const { action: { kind }, sessionId } = asked
+    const failed = (problem: unknown): void => {
+      this.deps.notify(`mega-slam: отказ действию ${kind} не записан: ` +
+        message(problem))
+    }
+    await this.ledger.event(`действие ${kind} сессии ${sessionId} отклонено: ` +
+      text.split('\n')[0]).catch(failed)
+    if (this.state.coordinator?.sessionId !== sessionId) return
+    await this.saveAsked(asked, text, undefined, true).catch(failed)
+  }
+
+  // Saves the state, with the outcome of the action when the change is of one. A failed
+  // save undoes the change of an action: the save of its refusal must not carry it.
+  private async saveAsked (
+    asked: Asked | undefined, text: string, undo?: () => void, refused = false
+  ): Promise<void> {
+    if (asked === undefined) {
+      await this.save()
+      return
+    }
+    const former = this.state.actions
+    const { requestId, action: { kind } } = asked
+    this.state.actions = [...former ?? [],
+      { requestId, kind, text, ...(refused ? { refused } : {}) }].slice(-ACTIONS_KEPT)
+    try {
+      await this.save()
+    } catch (error) {
+      this.state.actions = former
+      undo?.()
+      throw error
+    }
+    asked.saved = true
+  }
+
+  // The run does not change, so only the ledger tells a later coordinator the outcome.
+  // Its line goes first: a crash before the save may repeat the line but not lose it.
+  private async leaveAsIs (asked: Asked, text: string): Promise<void> {
+    await this.ledger.event(
+      `действие ${asked.action.kind} сессии ${asked.sessionId}: ${text}`)
+    await this.saveAsked(asked, text)
   }
 
   // Interrupts the working agents; their paused completions are no Stop of the human.
   // A pause found on a restart interrupts no one: what the agents finish meanwhile waits
   // for continue like any answer in a pause.
-  private async pauseRun (reason: string, interrupt = true): Promise<void> {
-    if (this.state.paused !== undefined) return
+  private async pauseRun (
+    reason: string, interrupt = true, asked?: Asked
+  ): Promise<void> {
+    if (this.state.paused !== undefined) {
+      if (asked === undefined) return
+      await this.leaveAsIs(asked, `прогон уже на паузе: ${this.state.paused.reason}`)
+      return
+    }
     this.state.paused = { since: new Date().toISOString(), reason }
-    await this.save()
+    await this.saveAsked(asked, 'прогон поставлен на паузу', () => {
+      this.state.paused = undefined
+    })
     await this.announcePause(reason)
     await this.watchPaused()
     if (!interrupt) return
@@ -1834,23 +1954,30 @@ export class RunController {
     this.deps.notify(`mega-slam: пауза – ${reason}; /mega-slam continue продолжит`)
   }
 
-  async resume (): Promise<void> {
-    await this.guarded(async () => { await this.continueRun() })
-    void this.showPrompts()
+  async resume (asked?: Asked): Promise<void> {
+    await this.guarded(this.carried(asked, async () => { await this.continueRun(asked) }))
+    // An action that moved nothing must not reopen a form the human put off.
+    if (asked === undefined || asked.moved === true) void this.showPrompts()
   }
 
-  private async continueRun (): Promise<void> {
+  private async continueRun (asked?: Asked): Promise<void> {
     const paused = this.state.paused !== undefined
     if (!paused && this.state.phase !== 'waiting') {
       this.deps.notify('mega-slam: прогон не на паузе')
+      if (asked !== undefined) {
+        await this.leaveAsIs(asked, 'прогон не на паузе, ничего не изменилось')
+      }
       return
     }
     // A crash between the save of the pause and its hook leaves the episodes open:
     // continue ends them at the start of the pause before lifting it, or fails.
     if (paused) await this.watchPaused(true)
+    const former = this.state.paused
     this.state.paused = undefined
-    await this.save()
-    await this.ledger.event('продолжение прогона')
+    await this.saveAsked(asked, 'прогон продолжен', () => { this.state.paused = former })
+    if (asked !== undefined) asked.moved = paused
+    await this.ledger.event('продолжение прогона' +
+      (asked === undefined ? '' : ` координатором ${asked.sessionId}`))
     // A timer that fired in the pause is gone: the wait for a session file goes on.
     for (const record of Object.values(this.state.agents)) {
       const pending = record.pending
@@ -1900,6 +2027,9 @@ export class RunController {
     if (this.state.paused !== undefined) return
     const next = this.state.next
     if (this.state.phase === 'waiting' && next !== undefined) {
+      if (asked !== undefined && this.deps.stages[next.id] !== undefined) {
+        asked.moved = true
+      }
       await this.enterStage(next.id, next.input)
       // The architect of the stage just entered takes what waited for one.
       await this.deliverAmends()
@@ -1988,20 +2118,28 @@ export class RunController {
     await this.giveUp(record, 'запуск отменён человеком')
   }
 
-  async note (agentKey: string, text: string): Promise<void> {
-    await this.serial(async () => {
+  async note (agentKey: string, text: string, asked?: Asked): Promise<void> {
+    await this.serial(this.carried(asked, async () => {
       if (this.state.committed) {
         throw new Error('прогон закоммичен: заметка – новая задача')
       }
       const record = this.state.agents[agentKey]
       if (record === undefined) throw new Error(`нет агента ${agentKey}`)
-      await this.ledger.event(`заметка для ${agentKey}: ${text}`)
+      if (asked === undefined) {
+        await this.ledger.event(`заметка для ${agentKey}: ${text}`)
+      }
       const pending = record.pending
-      if (pending?.runId !== undefined && pending.interrupted !== true &&
+      const working = pending?.runId !== undefined && pending.interrupted !== true &&
         pending.held === undefined && pending.asking !== true &&
-        this.state.paused === undefined && record.sessionKey !== undefined) {
+        this.state.paused === undefined
+      const target = working ? record.sessionKey : undefined
+      if (asked !== undefined) {
+        await this.leaveNote(asked, record, text, target)
+        return
+      }
+      if (target !== undefined) {
         try {
-          await this.deps.rpc.steer(record.sessionKey, `Заметка человека: ${text}`)
+          await this.deps.rpc.steer(target, `Заметка человека: ${text}`)
           // The turn may have ended before the steer, which then reaches no one; the
           // next message repeats the note.
           record.notes.push(`${text} (повтор заметки, отправленной во время хода)`)
@@ -2014,29 +2152,62 @@ export class RunController {
       }
       record.notes.push(text)
       await this.save()
-    })
+    }))
+  }
+
+  // The note of an action is saved before its steer, so neither a repeat after a crash
+  // nor a failed save sends it twice. The next message repeats it: the steer may fail or
+  // reach no one.
+  private async leaveNote (
+    asked: Asked, record: AgentRecord, text: string, target: string | undefined
+  ): Promise<void> {
+    const signed = `Заметка координатора: ${text}`
+    record.notes.push(target === undefined
+      ? signed
+      : `${signed} (заметка могла прийти во время хода)`)
+    await this.saveAsked(asked, target === undefined
+      ? `заметка уйдёт ${record.key} со следующим запросом`
+      : `заметка отправляется работающему ${record.key} и повторится со следующим ` +
+        'запросом', () => { record.notes.pop() })
+    await this.ledger.event(`заметка для ${record.key} от координатора ` +
+      `${asked.sessionId}: ${text}`)
+    if (target === undefined) return
+    try {
+      await this.deps.rpc.steer(target, signed)
+    } catch (error) {
+      await this.ledger.event(`${record.key}: steer не удался (${message(error)}), ` +
+        'заметка уйдёт со следующим запросом')
+    }
   }
 
   // Records an amendment of the contract: a new answer next to the old one in
   // decisions.md or a new edition of the task in task.md, both marked with the time.
-  async amend (kind: 'answer' | 'task', text: string, question?: string): Promise<void> {
-    await this.serial(async () => {
+  async amend (
+    kind: 'answer' | 'task', text: string, question?: string, asked?: Asked
+  ): Promise<void> {
+    await this.serial(this.carried(asked, async () => {
       if (this.state.committed) {
         throw new Error('прогон закоммичен: поправка – новая задача')
       }
       const at = new Date().toISOString()
-      let summary = `новая редакция задания в task.md от ${at}: ${text}`
+      const by = asked === undefined ? '' : ` координатора ${asked.sessionId}`
+      const source = asked === undefined ? '/mega-slam amend' : `тул${by}`
+      let summary = `новая редакция задания${by} в task.md от ${at}: ${text}`
       let write: ContractWrite = {
         path: join(this.state.runDir, 'task.md'),
-        text: `\n## Новая редакция задания ${at} (источник: /mega-slam amend)\n\n` +
+        text: `\n## Новая редакция задания ${at} (источник: ${source})\n\n` +
           `${text}\n`
       }
       if (kind === 'answer') {
-        summary = `новый ответ на вопрос «${question ?? ''}»: ${text}`
+        summary = `новый ответ${by} на вопрос «${question ?? ''}»: ${text}`
         write = {
           path: join(this.state.runDir, 'decisions.md'),
           text: `\n## Поправка ${at}\n\n- Вопрос: ${question ?? ''}\n` +
-            `- Новый ответ пользователя (заменяет прежний): ${text}\n`
+            (asked === undefined
+              ? `- Новый ответ пользователя (заменяет прежний): ${text}\n`
+              // A line of its own would leave the list item, a heading the section.
+              : `- Новый ответ${by} (заменяет прежний): ` +
+                `${text.replace(/\r?\n/g, '\n  ')}\n`)
         }
       }
       // The amendment and the write of its contract are saved together before the
@@ -2047,7 +2218,7 @@ export class RunController {
       writes.push(write)
       this.state.contractWrites = writes
       try {
-        await this.save()
+        await this.saveAsked(asked, 'поправка принята, архитектор решит, что она меняет')
       } catch (error) {
         this.state.amends.pop()
         writes.pop()
@@ -2056,7 +2227,7 @@ export class RunController {
       await this.ledger.event(`поправка: ${summary}`)
       await this.writeContract()
       if (this.state.paused === undefined) await this.deliverAmends()
-    })
+    }))
   }
 
   // The architect answers an amendment by an action at the nearest safe point: a working
@@ -2200,7 +2371,7 @@ export class RunController {
   // After a restart: a request whose launch is unknown stops the run for the human, a
   // running agent is awaited, an idle one repeats its last answer; then the open forms.
   async reconcile (): Promise<void> {
-    await this.guarded(async () => {
+    const reconciled = this.guarded(async () => {
       if (this.state.phase === 'done') this.finishDue = true
       // A coordinator whose session is gone leaves the run before anything asks it.
       const channel = this.deps.questions
@@ -2264,6 +2435,8 @@ export class RunController {
       // An amendment saved before the restart may not have reached its architect.
       if (this.state.paused === undefined) await this.deliverAmends()
     })
+    this.markBegun()
+    await reconciled
     void this.showPrompts()
   }
 

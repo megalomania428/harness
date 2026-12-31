@@ -7,13 +7,52 @@ on:
   push:
     tags:
       - "mega-slam-v*"
+  # The weekly and the manual run take the latest releases of update-graves instead of
+  # the pinned ones, to see a break before the move to them; they publish nothing.
+  schedule:
+    - cron: "33 12 * * 1"
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 permissions: {}
 jobs:
+  releases:
+    name: releases
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # Empty outside the weekly and the manual run: scripts/releases.sh then takes its own.
+    outputs:
+      pi: ${{ steps.latest.outputs.pi }}
+      subagents: ${{ steps.latest.outputs.subagents }}
+      web: ${{ steps.latest.outputs.web }}
+    steps:
+      - name: latest releases
+        id: latest
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The list has no strict order; a release may carry tarballs of other packages.
+        run: |
+          list="${RUNNER_TEMP}/releases.json"
+          gh api --paginate --slurp \
+            'repos/megalomania428/update-graves/releases?per_page=100' >"${list}"
+          for pair in pi:pi subagents:pi-subagents web:pi-web; do
+            url="$(jq -er --arg name "${pair#*:}" '
+              [.[][] | select((.draft or .prerelease) | not)
+                | select(.tag_name | startswith($name + "-v"))]
+              | max_by([.tag_name | scan("[0-9]+") | tonumber])
+              | [.assets[]? | select(.name | test("^" + $name + "-[0-9].*[.]tgz$"))
+                | .browser_download_url]
+              | if length == 1 then .[0]
+                else error("no single tarball of " + $name) end' "${list}")"
+            echo "${pair%%:*}=${url}" | tee -a "${GITHUB_OUTPUT}"
+          done
   check:
     name: check
+    needs: releases
     # Pull requests from forks and dependabot neither build nor publish the draft.
     if: github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
@@ -39,6 +78,9 @@ jobs:
             exit 1
           fi
       - name: integration
+        env:
+          MS_PI_URL: ${{ needs.releases.outputs.pi }}
+          MS_SUBAGENTS_URL: ${{ needs.releases.outputs.subagents }}
         run: pi-dev/mega-slam/scripts/integration.sh
       - name: check
         run: pi-dev/mega-slam/scripts/check.sh
@@ -50,6 +92,7 @@ jobs:
           retention-days: 1
   stand:
     name: stand ${{ matrix.batch }}
+    needs: releases
     timeout-minutes: 20
     runs-on: ubuntu-24.04
     strategy:
@@ -65,9 +108,13 @@ jobs:
       - name: stand
         env:
           BATCH: ${{ matrix.batch }}/${{ strategy.job-total }}
+          MS_PI_URL: ${{ needs.releases.outputs.pi }}
+          MS_SUBAGENTS_URL: ${{ needs.releases.outputs.subagents }}
+          MS_WEB_URL: ${{ needs.releases.outputs.web }}
         run: pi-dev/mega-slam/scripts/stand.sh --batch "${BATCH}"
   publish:
     name: publish
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     needs:
       - check
       - stand
