@@ -20,7 +20,10 @@ type command struct {
 
 var commands = map[string]command{
 	"check":  {runCheck, "validate every build recipe"},
+	"deps":   {runDeps, "download the dependencies of a package"},
 	"matrix": {runMatrix, "select packages and write workflow matrices"},
+	"pack":   {runPack, "pack the tarball of a package"},
+	"test":   {runTest, "run the steps of one test job"},
 }
 
 func main() {
