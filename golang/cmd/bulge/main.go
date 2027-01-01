@@ -24,6 +24,10 @@ var commands = map[string]command{
 	"matrix": {runMatrix, "select packages and write workflow matrices"},
 	"pack":   {runPack, "pack the tarball of a package"},
 	"test":   {runTest, "run the steps of one test job"},
+
+	"ensure-release": {runEnsureRelease, "create or update the draft or the release"},
+	"fetch":          {runFetch, "download the tarball of a package from the draft"},
+	"upload":         {runUpload, "upload the tarball of a package"},
 }
 
 func main() {
@@ -70,6 +74,6 @@ func usage(out *os.File) {
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		fmt.Fprintf(out, "  %-10s %s\n", name, commands[name].help)
+		fmt.Fprintf(out, "  %-14s %s\n", name, commands[name].help)
 	}
 }
