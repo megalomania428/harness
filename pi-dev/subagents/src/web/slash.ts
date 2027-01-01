@@ -7,12 +7,13 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { fileGone, isMissingFile, runFile, sharedWaits } from "../shared/durable-files.ts";
 import { SLASH_TEXT_RESULT_TYPE } from "../shared/types.ts";
 import { isWebChildSession } from "./companion.ts";
 import { queueWebChildInput } from "./child-session-factory.ts";
 import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { findWebChildren, releaseWebChildClaim, stopWebChildByLedger, webChildLedger, webChildLedgersForParent, webChildStopAddresses } from "./host-integration.ts";
-import { findWebChildPolicyEntry, matchWebChildLedgers, verifyWebChildPolicy, webChildLedgerDir, type WebChildLedger } from "./policy.ts";
+import { findWebChildLedgers, findWebChildPolicyEntry, readWebSessionEntries, unreadLedgersNote, verifyWebChildPolicy, webChildLedgerDir, type WebChildLedger, type WebChildLedgerProblem } from "./policy.ts";
 import { addWebChildPendingRequest, cancelWebChildRequest, postWebChildRequest, releaseWebChildChannel, webChildBusyText, webChildChannel, webChildRequestText, type WebChildEvent, type WebChildPendingRequest, type WebChildTurnOutcome, type WebChildTurnSettledEvent } from "./registry.ts";
 import { readLiveWebChildActivity, webChildOpenToolCalls, webChildRunActivity } from "./activity.ts";
 import { formatRunActivity, type RunActivity } from "../runs/shared/run-activity.ts";
@@ -38,23 +39,36 @@ function send(pi: ExtensionAPI, text: string): void {
 /** The child of this parent `reference` names: its session id, any of its run ids or a unique session id prefix. */
 export function resolveLedger(ctx: Pick<ExtensionContext, "sessionManager">, reference: string): WebChildLedger {
 	const value = reference.trim();
-	const matches = matchWebChildLedgers(webChildLedgersForParent(ctx), value);
-	if (matches.length === 0) throw new Error(`No PI WEB child of this session matches '${value}'.`);
+	const { matches, problems } = findWebChildLedgers(ctx.sessionManager.getSessionFile(), value);
+	if (matches.length === 0) throw new Error(`No PI WEB child of this session matches '${value}'.${unreadLedgersNote(problems)}`);
 	if (matches.length > 1) throw new Error(`'${value}' matches several children: ${matches.map((ledger) => ledger.sessionId).join(", ")}.`);
 	return matches[0]!;
 }
 
+/** The answer of a turn that is over: the turn stands when its answer cannot be read back. */
+function finishedAnswerText(ledger: WebChildLedger): string | undefined {
+	try {
+		return lastAssistantText(ledger);
+	} catch (error) {
+		return `(the answer could not be read: ${error instanceof Error ? error.message : String(error)})`;
+	}
+}
+
+/** The child's last answer; throws when a damaged line may hold a later one. */
 function lastAssistantText(ledger: WebChildLedger): string | undefined {
+	const damagedLine = Symbol("damaged line");
 	let text: string | undefined;
 	let hasPolicy = false;
-	for (const line of fs.readFileSync(ledger.sessionFile, "utf8").split("\n")) {
-		if (!line.trim()) continue;
-		let entry: { type?: string; customType?: string; message?: { role?: string; content?: unknown } };
-		try { entry = JSON.parse(line); } catch { continue; }
+	let damaged = false;
+	for (const value of readWebSessionEntries(ledger.sessionFile, damagedLine)) {
+		if (value === damagedLine) damaged = true;
+		if (!value || typeof value !== "object") continue;
+		const entry = value as { type?: string; customType?: string; message?: { role?: string; content?: unknown } };
 		const data = findWebChildPolicyEntry([entry], ledger.digest);
 		if (data !== undefined && "policy" in verifyWebChildPolicy(data)) {
 			hasPolicy = true;
 			text = undefined;
+			damaged = false;
 			continue;
 		}
 		if (!hasPolicy || entry.type !== "message" || entry.message?.role !== "assistant") continue;
@@ -62,8 +76,11 @@ function lastAssistantText(ledger: WebChildLedger): string | undefined {
 		const parts = typeof content === "string" ? [content] : Array.isArray(content)
 			? content.flatMap((part) => (part as { type?: string; text?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : [])
 			: [];
-		if (parts.join("").trim()) text = parts.join("\n");
+		if (!parts.join("").trim()) continue;
+		text = parts.join("\n");
+		damaged = false;
 	}
+	if (hasPolicy && damaged) throw new Error(`the session file is damaged, a line that may hold the last answer is not JSON: ${ledger.sessionFile}`);
 	return text;
 }
 
@@ -183,7 +200,7 @@ export async function continueWebChild(ctx: ExtensionContext, reference: string,
 			await cancellation;
 			throw new Error("The continuation was cancelled.");
 		}
-		const text = result.outcome === "completed" ? lastAssistantText(ledger) : undefined;
+		const text = result.outcome === "completed" ? finishedAnswerText(ledger) : undefined;
 		return { ledger, ...result, ...(text !== undefined ? { text } : {}) };
 	} catch (error) {
 		// Neither an outcome nor a transport error may hide a pending abort error.
@@ -229,7 +246,14 @@ export async function webChildRunStatus(daemon: Pick<PiWebDaemon, "request">, le
 }
 
 function matchingLedgers(ctx: Pick<ExtensionContext, "sessionManager">, reference: string): WebChildLedger[] {
-	return matchWebChildLedgers(webChildLedgersForParent(ctx), reference);
+	return findWebChildLedgers(ctx.sessionManager.getSessionFile(), reference).matches;
+}
+
+/** What an answer that found no run adds in PI WEB: the child ledgers that could not be read; empty without any. */
+export function unreadWebChildrenNote(ctx: Pick<ExtensionContext, "sessionManager">): string {
+	const problems: WebChildLedgerProblem[] = [];
+	webChildLedgersForParent(ctx, problems);
+	return unreadLedgersNote(problems);
 }
 
 /** The status of the PI WEB child of this parent that `reference` names; undefined when it names none. */
@@ -243,7 +267,11 @@ export async function webChildStatus(ctx: ExtensionContext, reference: string): 
 export async function webChildrenStatusLines(ctx: ExtensionContext): Promise<string[]> {
 	const daemon = detectPiWebDaemon();
 	if (!daemon) return [];
-	return Promise.all(webChildLedgersForParent(ctx).map(async (ledger) => (await webChildRunStatus(daemon, ledger)).text));
+	const problems: WebChildLedgerProblem[] = [];
+	// The reads of all children share one ladder: each status reads its files before it first waits.
+	const statuses = sharedWaits(() => webChildLedgersForParent(ctx, problems).map((ledger) => webChildRunStatus(daemon, ledger)));
+	const lines = (await Promise.all(statuses)).map((status) => status.text);
+	return problems.length > 0 ? [...lines, unreadLedgersNote(problems).trim()] : lines;
 }
 
 /** `view: "turns"` of the PI WEB child of this parent that `reference` names; undefined when it names none. */
@@ -258,7 +286,7 @@ export function webChildTurns(ctx: Pick<ExtensionContext, "sessionManager">, ref
 		const live = readLiveWebChildActivity(ledger.sessionId);
 		const { record } = live;
 		// The turns stay readable without the file and say why a call may not show as running.
-		if ("error" in live) note = "\nActivity file unreadable: only the calls this process saw are shown as running.";
+		if ("error" in live) note = `\nActivity file unreadable: only the calls this process saw are shown as running (${live.error instanceof Error ? live.error.message : String(live.error)}).`;
 		active = { runId: ledger.runId, openToolCalls: webChildOpenToolCalls(ledger, "running", record) };
 	}
 	// Only the runs its ledger took name turns: a resume whose ledger write failed left its policy behind.
@@ -275,11 +303,11 @@ type WebChildResumability = { state: "resumable" } | { state: "not-resumable"; r
 export function webChildResumability(ledger: WebChildLedger): WebChildResumability {
 	if (ledger.terminated) return { state: "not-resumable", reason: `stopped (${ledger.terminated.reason})` };
 	try {
-		if (!fs.lstatSync(ledger.sessionFile).isFile()) return { state: "not-resumable", reason: `session file is not a regular file: ${ledger.sessionFile}` };
+		if (!runFile("check the session file", ledger.sessionFile, () => fs.lstatSync(ledger.sessionFile)).isFile()) return { state: "not-resumable", reason: `session file is not a regular file: ${ledger.sessionFile}` };
 	} catch (error) {
 		return {
 			state: "not-resumable",
-			reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? `session file is missing: ${ledger.sessionFile}` : `session file cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
+			reason: isMissingFile(error) ? `session file is missing: ${ledger.sessionFile}` : `session file cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
 		};
 	}
 	const companion = webChildChannel(ledger.sessionId).companion;
@@ -298,8 +326,11 @@ export function webChildResumeRefusal(ledger: WebChildLedger): string | undefine
 
 /** `children.list` of a PI WEB parent: its children, the latest updated first, each resumable or not with the reason. */
 export function webChildrenListText(ctx: Pick<ExtensionContext, "sessionManager">): string {
-	const children = webChildLedgersForParent(ctx).reverse().map((ledger) => ({ ledger, resumability: webChildResumability(ledger) }));
-	if (children.length === 0) return "No PI WEB children in the active parent session.";
+	const problems: WebChildLedgerProblem[] = [];
+	const children = sharedWaits(() => webChildLedgersForParent(ctx, problems).reverse()
+		.map((ledger) => ({ ledger, resumability: webChildResumability(ledger) })));
+	const unread = unreadLedgersNote(problems);
+	if (children.length === 0) return `No PI WEB children in the active parent session.${unread}`;
 	const listed = children.slice(0, WEB_CHILDREN_LIST_LIMIT);
 	if (!listed.some((child) => child.resumability.state === "resumable")) {
 		const resumable = children.slice(WEB_CHILDREN_LIST_LIMIT).find((child) => child.resumability.state === "resumable");
@@ -312,6 +343,7 @@ export function webChildrenListText(ctx: Pick<ExtensionContext, "sessionManager"
 			resumability.state === "resumable" ? "  resumability: resumable" : `  resumability: not resumable (${resumability.reason})`,
 			...(resumability.state === "resumable" ? [`  resume: subagent({ action: "resume", id: "${ledger.sessionId}", message: "..." })`] : []),
 		]),
+		...(unread ? [unread.trim()] : []),
 	].join("\n");
 }
 
@@ -357,7 +389,11 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 			lines.push(`Unsupported: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		const parentFile = ctx.sessionManager.getSessionFile();
-		lines.push(parentFile && fs.existsSync(parentFile) ? `Parent session file: ${parentFile}` : "Parent session file: not written yet (the first message or child writes it)");
+		try {
+			lines.push(parentFile && !fileGone(parentFile) ? `Parent session file: ${parentFile}` : "Parent session file: not written yet (the first message or child writes it)");
+		} catch (error) {
+			lines.push(`Parent session file: ${error instanceof Error ? error.message : String(error)}`);
+		}
 		lines.push(`Child ledger: ${webChildLedgerDir()}`);
 		lines.push("The companion must be installed globally in the daemon's agent profile; children of a profile without it refuse to start.");
 		return lines.join("\n");
@@ -365,21 +401,21 @@ export async function runWebSlashCommand(pi: ExtensionAPI, owner: object, args: 
 	if (!daemon) return "Not running inside a PI WEB session daemon.";
 	if (command === "status") {
 		if (rest) return (await webChildRunStatus(daemon, resolveLedger(ctx, rest))).text;
-		const ledgers = webChildLedgersForParent(ctx);
-		if (ledgers.length === 0) return "This session has no PI WEB children.";
-		return (await Promise.all(ledgers.map(async (ledger) => (await webChildRunStatus(daemon, ledger)).text))).join("\n");
+		const lines = await webChildrenStatusLines(ctx);
+		return lines.length > 0 ? lines.join("\n") : "This session has no PI WEB children.";
 	}
 	const firstSpace = rest.indexOf(" ");
 	const reference = firstSpace === -1 ? rest : rest.slice(0, firstSpace);
 	const message = firstSpace === -1 ? "" : rest.slice(firstSpace + 1).trim();
 	if (!reference) return WEB_SLASH_USAGE;
 	if (command === "stop") {
-		const known = webChildLedgersForParent(ctx);
-		const run = known.find((entry) => entry.runId === reference);
-		const addresses = webChildStopAddresses(ctx);
+		// A ledger directory that cannot be listed is among the problems; the session headers still give addresses.
+		const problems: string[] = [];
+		const addresses = webChildStopAddresses(ctx, problems);
+		const run = addresses.find((entry) => entry.runId === reference || entry.runIds?.includes(reference) === true);
 		const exact = addresses.filter((entry) => entry.sessionId === (run?.sessionId ?? reference));
 		const matches = exact.length ? exact : addresses.filter((entry) => entry.sessionId.startsWith(reference));
-		if (matches.length !== 1) throw new Error(matches.length ? "The child reference is ambiguous." : `No PI WEB child of this session matches '${reference}'.`);
+		if (matches.length !== 1) throw new Error(matches.length ? "The child reference is ambiguous." : `No PI WEB child of this session matches '${reference}'.${problems.length > 0 ? ` ${problems.join("; ")}.` : ""}`);
 		const address = matches[0]!;
 		const live = findWebChildren(owner, address.sessionId)[0];
 		const reason = message || "stopped from /subagents-web";

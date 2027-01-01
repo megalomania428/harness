@@ -2,8 +2,6 @@
  * The run activity of a PI WEB child: its companion records it, `status` reports it
  * with a closed parent too.
  */
-import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   emptyRunActivityTokens,
@@ -13,6 +11,7 @@ import {
   type RunActivityTokens,
   type RunOpenToolCall,
 } from "../runs/shared/run-activity.ts";
+import { filePass, readJsonFile, replaceWholeFile } from "../shared/durable-files.ts";
 import { webChildLedgerDir, type WebChildLedger } from "./policy.ts";
 import type { WebChildEvent } from "./registry.ts";
 
@@ -48,21 +47,14 @@ export function webChildActivityFile(sessionId: string): string {
   return path.join(webChildLedgerDir(), `${sessionId}.activity`);
 }
 
+/**
+ * Not flushed (decision 2 of the run 20261223-01-run-activity): a power cut costs only counters,
+ * while a flush at every tool call of every child would stop the daemon.
+ */
 export function writeWebChildActivity(record: WebChildActivityRecord): void {
   const file = webChildActivityFile(record.sessionId);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  try {
-    fs.writeFileSync(temporary, `${JSON.stringify(record)}\n`);
-    fs.renameSync(temporary, file);
-  } catch (error) {
-    try {
-      fs.rmSync(temporary, { force: true });
-    } catch {
-      /* preserve the write error */
-    }
-    throw error;
-  }
+  const content = `${JSON.stringify(record)}\n`;
+  replaceWholeFile("write the activity file", file, content, { flush: false });
 }
 
 function isCount(value: unknown): value is number {
@@ -87,17 +79,18 @@ function isOpenToolCall(value: unknown): value is RunOpenToolCall {
 export function readWebChildActivity(
   sessionId: string,
 ): WebChildActivityRecord | undefined {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(webChildActivityFile(sessionId), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  const record = JSON.parse(raw) as Partial<WebChildActivityRecord> | null;
-  const tokens = record?.tokens as Record<string, unknown> | undefined;
+  const file = webChildActivityFile(sessionId);
+  return readJsonFile("read the activity file", file, (value) =>
+    activityRecordOf(value as Partial<WebChildActivityRecord>, sessionId),
+  );
+}
+
+function activityRecordOf(
+  record: Partial<WebChildActivityRecord>,
+  sessionId: string,
+): WebChildActivityRecord | undefined {
+  const tokens = record.tokens as Record<string, unknown> | undefined;
   if (
-    !record ||
     record.version !== 1 ||
     record.sessionId !== sessionId ||
     typeof record.runId !== "string" ||
@@ -111,7 +104,7 @@ export function readWebChildActivity(
       isCount(tokens[key]),
     )
   ) {
-    throw new Error(`Damaged activity file of child ${sessionId}.`);
+    return undefined;
   }
   return record as WebChildActivityRecord;
 }
@@ -225,7 +218,9 @@ export function createWebChildActivityTracker(
     else if (record.runId === recorded.runId) record = continueRecorded(record, recorded);
     return true;
   };
-  const persist = (): void => {
+  // A pass: the next event or timer is the retry of a file that keeps failing.
+  const persist = (): void => filePass(persistNow);
+  const persistNow = (): void => {
     cancelTimer();
     if (session === undefined) return;
     if (unread && !recover(session)) {

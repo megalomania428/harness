@@ -6,10 +6,11 @@
 import * as path from "node:path";
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { attemptFile, fileGone, isMissingFile, runFile, sharedWaits } from "../shared/durable-files.ts";
 import { isWebChildSession } from "./companion.ts";
 import { detectPiWebDaemon, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import { createWebChildSessionFactory, type WebChildRecord, type WebChildSessionFactory } from "./child-session-factory.ts";
-import { allocateWebChildSessionFile, hasWebChildLedger, listWebChildLedgers, parseWebChildSessionFile, readWebChildLedger, readWebSessionHeader, recordWebChildTombstone, type WebChildLedger } from "./policy.ts";
+import { allocateWebChildSessionFile, hasWebChildLedger, listWebChildLedgers, parseWebChildSessionFile, readWebChildLedger, readWebSessionHeader, recordWebChildTombstone, type WebChildLedger, type WebChildLedgerProblem } from "./policy.ts";
 import { releaseWebChildChannel, webChildChannel } from "./registry.ts";
 import { openWebPeerSession, type OpenedPeerSession } from "./peer-open.ts";
 import { createCallerOwnedWebCompletions, deliveredCallerCompletions, addCallerOwnedRun, endCallerOwnedLaunch, forgetCallerOwnedRun, type CallerOwnedWebCompletions } from "./caller-completions.ts";
@@ -76,8 +77,10 @@ export function webLaunchRefusal(ctx: Pick<ExtensionContext, "cwd" | "sessionMan
 function persistParentSession(sessionManager: ExtensionContext["sessionManager"], sessionFile: string): void {
 	const manager = sessionManager as typeof sessionManager & { _rewriteFile?: () => void; flushed?: boolean };
 	if (typeof manager._rewriteFile !== "function") return;
-	fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
-	manager._rewriteFile();
+	runFile("write out the session file", sessionFile, () => {
+		fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+		manager._rewriteFile!();
+	});
 	manager.flushed = true;
 }
 
@@ -157,7 +160,9 @@ export function openWebSession(address: WebSessionAddress, purpose: string): boo
 		console.error(`${failure}:`, error);
 		return false;
 	}
-	if (!daemon || path.resolve(daemon.dataDir) !== path.resolve(address.dataDir) || !fs.existsSync(address.sessionFile)) return false;
+	if (!daemon || path.resolve(daemon.dataDir) !== path.resolve(address.dataDir)) return false;
+	// Undefined when the check failed, which is logged: the session is opened by a later request.
+	if (attemptFile(() => fileGone(address.sessionFile)) !== false) return false;
 	const route = `/sessions/${encodeURIComponent(address.sessionId)}/status?cwd=${encodeURIComponent(address.cwd)}`;
 	void daemon.request("GET", route).then((response) => {
 		if (response.status !== 200) console.error(`${failure}: ${piWebErrorText(response)}`);
@@ -252,32 +257,54 @@ export function findWebChildren(owner: object, reference: string): WebChildRecor
 }
 
 /** Terminal stop of a child this runtime does not observe any more (or never did), by its ledger. */
-export type WebChildStopAddress = Pick<WebChildLedger, "sessionId" | "cwd">;
+export type WebChildStopAddress = Pick<WebChildLedger, "sessionId" | "cwd"> & Partial<Pick<WebChildLedger, "runId" | "runIds">>;
 
 /** Recover only stop addresses from trustworthy child headers, never from damaged ledger data. */
 export function webChildStopAddresses(ctx: Pick<ExtensionContext, "sessionManager">, problems?: string[]): WebChildStopAddress[] {
 	const parent = ctx.sessionManager.getSessionFile();
-	if (!parent) return [];
-	const addresses = new Map<string, WebChildStopAddress>(listWebChildLedgers(parent, problems).map((ledger) => [ledger.sessionId, ledger]));
+	return parent ? sharedWaits(() => stopAddressesOf(parent, problems)) : [];
+}
+
+function stopAddressesOf(parent: string, problems: string[] | undefined): WebChildStopAddress[] {
+	const addresses = new Map<string, WebChildStopAddress>();
+	const unread: WebChildLedgerProblem[] = [];
+	try {
+		for (const ledger of listWebChildLedgers(parent, unread)) addresses.set(ledger.sessionId, ledger);
+	} catch (error) {
+		problems?.push(`Cannot list PI WEB child ledgers: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	problems?.push(...unread.map((problem) => problem.error));
+	const sessionDir = path.dirname(parent);
 	let names: string[];
-	try { names = fs.readdirSync(path.dirname(parent)); }
-	catch (error) {
-		problems?.push(`Cannot list PI WEB child session headers: ${String(error)}`);
+	try {
+		names = runFile("list the session directory", sessionDir, () => fs.readdirSync(sessionDir));
+	} catch (error) {
+		if (!isMissingFile(error)) problems?.push(`Cannot list PI WEB child session headers: ${error instanceof Error ? error.message : String(error)}`);
 		return [...addresses.values()];
 	}
 	for (const name of names) {
 		const file = path.join(path.dirname(parent), name);
 		const allocation = parseWebChildSessionFile(file);
 		if (!allocation || addresses.has(allocation.sessionId)) continue;
+		let header: Record<string, unknown> | undefined;
 		try {
-			const header = readWebSessionHeader(file);
-			if (!header || header.type !== "session" || header.id !== allocation.sessionId || header.parentSession !== parent || typeof header.cwd !== "string") continue;
+			header = readWebSessionHeader(file);
+		} catch (error) {
+			// No trustworthy parent identity: the failure is logged already.
+			problems?.push(`Cannot read the header of session ${allocation.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+			continue;
+		}
+		if (!header || header.type !== "session" || header.id !== allocation.sessionId || header.parentSession !== parent || typeof header.cwd !== "string") continue;
+		try {
 			if (header.piSubagentsChild !== true && !hasWebChildLedger(allocation.sessionId)) {
 				if (problems?.length) problems.push(`Cannot establish whether parent-linked session ${allocation.sessionId} is a pi-subagents child; its header has no child marker and its ledger is inaccessible.`);
 				continue;
 			}
-			addresses.set(allocation.sessionId, { sessionId: allocation.sessionId, cwd: header.cwd });
-		} catch { /* no trustworthy parent identity */ }
+		} catch (error) {
+			problems?.push(`Cannot establish whether parent-linked session ${allocation.sessionId} is a pi-subagents child: ${error instanceof Error ? error.message : String(error)}`);
+			continue;
+		}
+		addresses.set(allocation.sessionId, { sessionId: allocation.sessionId, cwd: header.cwd });
 	}
 	return [...addresses.values()];
 }
@@ -285,8 +312,8 @@ export function webChildStopAddresses(ctx: Pick<ExtensionContext, "sessionManage
 export function findWebChildStopAddresses(ctx: Pick<ExtensionContext, "sessionManager">, reference: string): WebChildStopAddress[] {
 	const problems: string[] = [];
 	const addresses = webChildStopAddresses(ctx, problems);
-	const runIds = new Set(webChildLedgersForParent(ctx).filter((child) => child.runId === reference || child.runIds?.includes(reference) === true).map((child) => child.sessionId));
-	const exact = addresses.filter((child) => child.sessionId === reference || runIds.has(child.sessionId) || webChildChannel(child.sessionId).companion?.runId === reference);
+	const exact = addresses.filter((child) => child.sessionId === reference || child.runId === reference
+		|| child.runIds?.includes(reference) === true || webChildChannel(child.sessionId).companion?.runId === reference);
 	if (exact.length) return exact;
 	const prefixes = addresses.filter((child) => child.sessionId.startsWith(reference));
 	if (prefixes.length > 1) throw new Error(`'${reference}' matches several children: ${prefixes.map((child) => child.sessionId).join(", ")}.`);
@@ -317,9 +344,9 @@ export async function stopWebChildByLedger(ledger: WebChildStopAddress, reason: 
 	if (unrecorded !== undefined) throw new Error(`The child runtime was stopped, but the stop could not be recorded: ${unrecorded}; stop it again once its state file is writable.`);
 }
 
-export function webChildLedgersForParent(ctx: Pick<ExtensionContext, "sessionManager">): WebChildLedger[] {
+export function webChildLedgersForParent(ctx: Pick<ExtensionContext, "sessionManager">, problems?: WebChildLedgerProblem[]): WebChildLedger[] {
 	const parentSessionFile = ctx.sessionManager.getSessionFile();
-	return parentSessionFile ? listWebChildLedgers(parentSessionFile) : [];
+	return parentSessionFile ? listWebChildLedgers(parentSessionFile, problems) : [];
 }
 
 /** Whether `reference` names a child of this parent: its session id (or unique prefix) or its run id. */

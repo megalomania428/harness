@@ -20,7 +20,7 @@ import {
 	type CallerOwnedResultsRecord,
 	type CallerOwnedRunsRecord,
 } from "../../src/web/caller-completions.ts";
-import { webChildLedgerDir, writeWebChildLedger, type WebChildLedger, type WebChildRequestResult } from "../../src/web/policy.ts";
+import { webChildLedgerDir, WebChildLedgerError, writeWebChildLedger, type WebChildLedger, type WebChildRequestResult } from "../../src/web/policy.ts";
 import { SUBAGENT_ASYNC_COMPLETE_EVENT } from "../../src/shared/types.ts";
 
 function ledger(overrides: Partial<WebChildLedger> = {}): WebChildLedger {
@@ -326,6 +326,36 @@ describe("caller-owned PI WEB completions", () => {
 			else process.env.PI_CODING_AGENT_DIR = previous;
 			fs.rmSync(agentDir, { recursive: true, force: true });
 		}
+	});
+
+	it("says once that the outcome of a run is unknown when the child's ledger is damaged, and waits while it cannot be read", () => {
+		let damaged = false;
+		let results = took({}, "run-1", "run-2");
+		const emitted: Array<{ runId?: string; state?: string; success?: boolean; summary?: string; sessionFile?: string }> = [];
+		const timers = manualTimers();
+		const completions = createCallerOwnedWebCompletions({
+			parentSessionFile: "/sessions/parent.jsonl",
+			parentSessionId: "parent-1",
+			events: { emit: (_event, data) => { emitted.push(data as (typeof emitted)[number]); } },
+			appendEntry: () => {},
+			delivered: [],
+			readLedger: () => { throw new WebChildLedgerError("the pi-subagents ledger /l/child-1.json is not valid JSON", damaged); },
+			readResults: () => results,
+			readRuns: () => launched("run-1", "run-2"),
+			timers: timers.api,
+		});
+		completions.watch("child-1", "run-1");
+		completions.watch("child-1", "run-2");
+		completions.tick();
+		assert.deepEqual([emitted, timers.active()], [[], 1], "an unreadable ledger is read again");
+		damaged = true;
+		results = took({ "run-2": done("Second") }, "run-1");
+		completions.tick();
+		completions.tick();
+		assert.deepEqual(emitted.map((entry) => [entry.runId, entry.state, entry.success, entry.sessionFile]), [["run-1", "unknown", false, undefined], ["run-2", "complete", true, undefined]]);
+		assert.match(emitted[0]?.summary ?? "", /\/l\/child-1\.json is not valid JSON/);
+		assert.equal(timers.active(), 0);
+		completions.dispose();
 	});
 
 	it("records a delivered completion again on each check until the parent's session takes the record", () => {

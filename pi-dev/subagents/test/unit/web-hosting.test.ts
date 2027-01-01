@@ -29,6 +29,7 @@ import {
 	createWebChildPolicy,
 	deserializeChildRuntimeConfig,
 	findWebChildPolicyEntry,
+	listWebChildLedgers,
 	loadWebChildLedger,
 	matchWebChildLedgers,
 	parseWebChildSessionFile,
@@ -43,6 +44,7 @@ import {
 	verifyWebChildPolicy,
 	writeWebChildLedger,
 	WEB_CHILD_POLICY_TYPE,
+	type WebChildLedgerProblem,
 	type WebChildLedger,
 } from "../../src/web/policy.ts";
 import { publishWebCompanionState } from "../../src/web/registry.ts";
@@ -236,9 +238,9 @@ describe("PI WEB child policy and session file", () => {
 				try {
 					Object.assign(fsDefault, { [operation]: () => { throw failure; } });
 					syncBuiltinESMExports();
-					assert.throws(() => writeWebChildLedger(ledger), (error) => error === failure);
+					assert.throws(() => writeWebChildLedger(ledger), (error) => (error as Error).cause === failure);
 					assert.deepEqual(fs.readdirSync(webChildLedgerDir()).filter((name) =>
-						name.startsWith(sessionId) && name.endsWith(".tmp")), []);
+						name.includes(sessionId) && name.endsWith(".tmp")), []);
 				} finally {
 					Object.assign(fsDefault, { [operation]: original });
 					syncBuiltinESMExports();
@@ -247,32 +249,64 @@ describe("PI WEB child policy and session file", () => {
 		});
 	}
 
-	it("fails a ledger write whose directory flush fails, but not where a directory cannot be flushed", () => {
+	it("lists many unreadable ledgers for one ladder of waits and names each", () => {
+		const previous = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = tempDir();
+		const read = fsDefault.readFileSync;
+		const logged = mock.method(console, "error", () => {});
+		try {
+			fs.mkdirSync(webChildLedgerDir(), { recursive: true });
+			const ids = ["child-1", "child-2", "child-3", "child-4", "child-5"];
+			for (const id of ids) fs.writeFileSync(path.join(webChildLedgerDir(), `${id}.json`), "{}");
+			let reads = 0;
+			fsDefault.readFileSync = (() => {
+				reads += 1;
+				throw Object.assign(new Error("EIO"), { code: "EIO" });
+			}) as typeof read;
+			syncBuiltinESMExports();
+			const problems: WebChildLedgerProblem[] = [];
+			assert.deepEqual(listWebChildLedgers(undefined, problems), []);
+			assert.equal(reads, ids.length + 3, "three repeated reads in all, not three for each ledger");
+			assert.deepEqual(problems.map((problem) => [problem.sessionId, problem.damaged]).sort(), ids.map((id) => [id, false]));
+			assert.equal(logged.mock.callCount(), ids.length);
+		} finally {
+			fsDefault.readFileSync = read;
+			syncBuiltinESMExports();
+			logged.mock.restore();
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previous;
+		}
+	});
+
+	it("keeps a recorded stop whose directory cannot be flushed and logs the directory", () => {
 		const sessionId = "0193a2b4-0000-7000-8000-000000000002";
 		const ledger = { schemaVersion: 1 as const, sessionId, sessionFile: "/s.jsonl", cwd: "/work", parentSessionFile: "/p.jsonl", runId: "r", agent: "worker", digest: "d", state: "running" as const, updatedAt: new Date().toISOString() };
 		writeWebChildLedger(ledger);
 		const original = fsDefault.fsyncSync;
-		// The file is flushed first and its directory second.
+		// The file is flushed first and the directories above it after the rename.
 		const failDirectoryFlush = (code: string) => {
 			let calls = 0;
 			fsDefault.fsyncSync = (fd) => {
 				calls += 1;
-				if (calls === 2) throw Object.assign(new Error(`${code}: directory flush`), { code });
+				if (calls > 1) throw Object.assign(new Error(`${code}: directory flush`), { code });
 				original(fd);
 			};
 			syncBuiltinESMExports();
 		};
+		const logged = mock.method(console, "error", () => {});
 		try {
-			failDirectoryFlush("EIO");
-			assert.throws(() => updateWebChildLedger(sessionId, { state: "stopped", terminated: { at: "now", reason: "user" } }), /EIO/);
-			failDirectoryFlush("EACCES");
-			assert.throws(() => updateWebChildLedger(sessionId, { state: "stopped", terminated: { at: "now", reason: "user" } }), /EACCES/);
-			failDirectoryFlush("EINVAL");
-			// A failed directory flush follows rename; the tombstone is already visible.
-			const updated = updateWebChildLedger(sessionId, { state: "settled" });
-			assert.equal(updated?.state, "stopped");
-			assert.deepEqual(updated?.terminated, { at: "now", reason: "user" });
+			for (const code of ["EIO", "EACCES", "EINVAL"]) {
+				logged.mock.resetCalls();
+				failDirectoryFlush(code);
+				// A failed directory flush follows rename; the tombstone is already visible.
+				updateWebChildLedger(sessionId, { state: "stopped", terminated: { at: "now", reason: "user" } });
+				assert.deepEqual(readWebChildLedger(sessionId)?.terminated, { at: "now", reason: "user" });
+				assert.equal(readWebChildLedger(sessionId)?.state, "stopped");
+				const line = `[pi-subagents] Could not flush the directory: ${webChildLedgerDir()} (${code})`;
+				assert.ok(logged.mock.calls.some((call) => call.arguments[0] === line), code);
+			}
 		} finally {
+			logged.mock.restore();
 			fsDefault.fsyncSync = original;
 			syncBuiltinESMExports();
 		}

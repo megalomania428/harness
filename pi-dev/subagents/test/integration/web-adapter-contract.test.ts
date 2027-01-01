@@ -27,10 +27,11 @@ import type { ChildSessionLaunch } from "../../src/runs/shared/child-session.ts"
 import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR, createStructuredOutputRuntime } from "../../src/runs/shared/structured-output.ts";
 import { createWebChildSessionFactory } from "../../src/web/child-session-factory.ts";
 import { addCallerOwnedRun, endCallerOwnedLaunch, readCallerOwnedRuns } from "../../src/web/caller-completions.ts";
+import { registerSubagentRpcBridge, subagentRpcReplyEvent, SUBAGENT_RPC_PROTOCOL_VERSION, SUBAGENT_RPC_REQUEST_EVENT } from "../../src/extension/rpc.ts";
 import { callerOwnedResumeRefusal } from "../../src/shared/caller-owned.ts";
 import { PI_WEB_PROMPT_IDLE_ONLY_CAPABILITY, PI_WEB_SESSION_FILE_CAPABILITY, PI_WEB_SESSION_HISTORY_CAPABILITY, PI_WEB_SUBSESSION_CLAIM_CAPABILITY, PI_WEB_SUBSESSION_LABEL_CAPABILITY, PI_WEB_SUBSESSION_QUIET_CAPABILITY, PI_WEB_SESSION_TARGET_CAPABILITY, createPiWebDaemonForTest, readProcessStartTime, resetPiWebDaemonDetection, type PiWebEndpoint } from "../../src/web/daemon.ts";
 import { appendParentEntry, disposeWebChildSessions, webChildSessionFactoryFor, webChildStopAddresses, stopWebChildByLedger } from "../../src/web/host-integration.ts";
-import { WEB_CHILD_POLICY_TYPE, allocateWebChildSessionFile, createWebChildPolicy, findWebChildPolicyEntry, readWebChildLedger, registerWebChildFork, releaseWebChildFork, takeWebFork, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, webChildFork, webChildLedgerDir, type WebChildPolicy, type WebChildRequestResult } from "../../src/web/policy.ts";
+import { WEB_CHILD_POLICY_TYPE, allocateWebChildSessionFile, createWebChildPolicy, findWebChildPolicyEntry, readWebChildLedger, registerWebChildFork, releaseWebChildFork, takeWebFork, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, webChildFork, webChildLedgerDir, writeWebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "../../src/web/policy.ts";
 import { prunedForkRecoveryPath } from "../../src/shared/pruned-fork.ts";
 import { continueWebChild, runWebSlashCommand } from "../../src/web/slash.ts";
 import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
@@ -364,6 +365,20 @@ async function asDaemonProcess(daemon: ScriptedDaemon, body: () => Promise<void>
 			else process.env[key] = value;
 		}
 		resetPiWebDaemonDetection();
+	}
+}
+
+/** Run `body` with an agent directory of its own: the tests of this file otherwise share one ledger directory. */
+async function withOwnAgentDir(body: () => Promise<void>): Promise<void> {
+	const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-own-agent-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	try {
+		await body();
+	} finally {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		fs.rmSync(agentDir, { recursive: true, force: true });
 	}
 }
 
@@ -919,6 +934,35 @@ describe("PI WEB adapter contract", () => {
 			updateWebChildLedger(child.sessionId, { state: "stopped", terminated: { at: "now", reason: "user" } });
 			await assert.rejects(continueWebChild(ctx, child.sessionId, "after stop"), /was stopped/);
 		});
+		publishWebCompanionState(child.sessionId, undefined);
+	});
+
+	it("does not return the earlier answer when the line of a later one is damaged", async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		daemon.onPrompt = settleOnPrompt(daemon, "first answer");
+		const child = await factoryFor(daemon).create(launch(daemon));
+		await child.prompt("Task: first");
+		updateWebChildLedger(child.sessionId, { mode: "sync" });
+		await child.dispose();
+		fs.appendFileSync(child.sessionFile!, `${JSON.stringify({ type: "message", id: "first", parentId: null, message: { role: "assistant", content: [{ type: "text", text: "first answer" }] } })}\n`);
+		daemon.onPrompt = (sessionId, body) => {
+			setImmediate(() => {
+				const requestId = claim(sessionId, body.text);
+				turn(daemon, sessionId, "second answer");
+				settle(sessionId, requestId, "completed");
+				// The call reads the file only after this callback.
+				fs.appendFileSync(child.sessionFile!, `{"type":"message","id":"second","message":{"role":"assist\n`);
+			});
+		};
+		const logged = mock.method(console, "error", () => {});
+		try {
+			await asDaemonProcess(daemon, async () => {
+				const continued = await continueWebChild(managementContext(daemon), child.sessionId, "once more");
+				assert.equal(continued.outcome, "completed");
+				assert.equal(continued.text, `(the answer could not be read: the session file is damaged, a line that may hold the last answer is not JSON: ${child.sessionFile})`);
+			});
+		} finally { logged.mock.restore(); }
 		publishWebCompanionState(child.sessionId, undefined);
 	});
 
@@ -2148,12 +2192,191 @@ describe("PI WEB adapter contract", () => {
 					}) as typeof original;
 					syncBuiltinESMExports();
 				}
-				await assert.rejects(factory.create(input), unreadable ? /ledger denied/ : /not valid JSON/);
+				await assert.rejects(factory.create(input), unreadable ? /cannot be read: .*\(EACCES\)/ : /not valid JSON/);
 			} finally { fsDefault.readFileSync = original; syncBuiltinESMExports(); }
 			assert.equal(fs.readFileSync(file, "utf8"), "{damaged-ledger");
 			publishWebCompanionState(child.sessionId, undefined);
 		}
 	});
+
+	it("writes nothing of a launch whose run limit passed in a synchronous check before its timer could run", async () => {
+		for (const checked of ["session file", "parent file"]) {
+			const daemon = await daemonForTest();
+			daemon.onOpen = readyOnOpen(daemon);
+			const request = launch(daemon);
+			const sessionFile = (request.storage as { sessionFile: string }).sessionFile;
+			const sessionId = path.basename(sessionFile).split("_")[1]!.replace(/\.jsonl$/, "");
+			const parentSessionFile = checked === "parent file" ? path.join(daemon.root, "2026-11-09T00-00-00-000Z_fresh.jsonl") : parentFile(daemon);
+			let persisted = 0;
+			const factory = createWebChildSessionFactory({
+				daemon: createPiWebDaemonForTest(daemon.root, daemon.endpoint), parentSessionFile, parentSessionId: "parent", parentCwd: daemon.root,
+				claim: (id, state) => { daemon.claims.push({ sessionId: id, state, requestsBefore: daemon.requests.length }); },
+				persistParent: () => { persisted += 1; },
+			});
+			const deadlineAt = Date.now() + 1000;
+			const stat = fsDefault.statSync;
+			let checks = 0;
+			// The session file is waited for first; the check that decides is the second, synchronous one.
+			const [watched, decisive] = checked === "session file" ? [sessionFile, 2] : [parentSessionFile, 1];
+			try {
+				fsDefault.statSync = ((target: unknown, ...args: unknown[]) => {
+					if (target === watched && ++checks === decisive) {
+						Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, deadlineAt - Date.now()) + 5);
+						if (checked === "session file") throw Object.assign(new Error("EIO"), { code: "EIO" });
+					}
+					return Reflect.apply(stat, fsDefault, [target, ...args]);
+				}) as typeof stat;
+				syncBuiltinESMExports();
+				await assert.rejects(factory.startAsync(request, { task: "Task: do it", report: { timeoutMs: 1000, deadlineAt } }), (error: Error) => error.message === "Subagent timed out after 1000ms.", checked);
+			} finally { fsDefault.statSync = stat; syncBuiltinESMExports(); }
+			assert.ok(checks >= decisive, checked);
+			assert.deepEqual([persisted, readWebChildLedger(sessionId), fs.existsSync(sessionFile), daemon.claims], [0, undefined, false, []], checked);
+			assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), checked);
+		}
+	});
+
+	/** A ledger and a session file of a closed child of the daemon's parent. */
+	const closedChild = (daemon: ScriptedDaemon, sessionId: string): { sessionFile: string; ledgerFile: string } => {
+		const sessionFile = path.join(daemon.root, `${sessionId}.jsonl`);
+		fs.writeFileSync(sessionFile, "{}\n");
+		writeWebChildLedger({ schemaVersion: 1, sessionId, sessionFile, cwd: daemon.root, parentSessionFile: parentFile(daemon), runId: `run-${sessionId}`, agent: "worker", digest: "d", state: "settled", updatedAt: new Date().toISOString() });
+		return { sessionFile, ledgerFile: path.join(webChildLedgerDir(), `${sessionId}.json`) };
+	};
+
+	it("waits one ladder in all for the files of the children that a listing or a status reads", () => withOwnAgentDir(async () => {
+		const daemon = await daemonForTest();
+		const sessionFiles = ["one", "two", "three"].map((sessionId) => closedChild(daemon, sessionId).sessionFile);
+		await asDaemonProcess(daemon, async () => {
+			const executor = managementExecutor(daemon);
+			const ctx = managementContext(daemon);
+			const lstat = fsDefault.lstatSync;
+			const read = fsDefault.readFileSync;
+			const denied = () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); };
+			let attempts = 0;
+			try {
+				fsDefault.lstatSync = ((target: unknown, ...args: unknown[]) => {
+					if (!sessionFiles.includes(String(target))) return Reflect.apply(lstat, fsDefault, [target, ...args]);
+					attempts++;
+					return denied();
+				}) as typeof lstat;
+				fsDefault.readFileSync = ((target: unknown, ...args: unknown[]) => {
+					if (!String(target).endsWith(".activity")) return Reflect.apply(read, fsDefault, [target, ...args]);
+					attempts++;
+					return denied();
+				}) as typeof read;
+				syncBuiltinESMExports();
+				const listed = await executor.execute("list", { action: "children.list" }, undefined, undefined, ctx);
+				assert.equal(String(listed.content[0]?.text).match(/session file cannot be inspected/g)?.length, 3);
+				assert.equal(attempts, sessionFiles.length + 3, "children.list: one ladder, then one attempt for each file");
+				attempts = 0;
+				const status = await executor.execute("status", { action: "status" }, undefined, undefined, ctx);
+				assert.equal(String(status.content[0]?.text).match(/activity file unreadable/g)?.length, 3);
+				assert.equal(attempts, sessionFiles.length + 3, "status: one ladder, then one attempt for each file");
+			} finally { fsDefault.lstatSync = lstat; fsDefault.readFileSync = read; syncBuiltinESMExports(); }
+		});
+	}));
+
+	it("names the ledgers that could not be read when view turns finds no run, in the tool and over RPC", () => withOwnAgentDir(async () => {
+		const daemon = await daemonForTest();
+		const { ledgerFile } = closedChild(daemon, "broken");
+		await asDaemonProcess(daemon, async () => {
+			const executor = managementExecutor(daemon);
+			const ctx = managementContext(daemon);
+			const handlers = new Map<string, (data: unknown) => void>();
+			registerSubagentRpcBridge({
+				events: { on: (event, handler) => { handlers.set(event, handler); return () => {}; }, emit: (event, data) => { handlers.get(event)?.(data); } },
+				getContext: () => ctx,
+				execute: (id, params, signal, onUpdate, context) => executor.execute(id, params, signal, onUpdate, context),
+			});
+			const overRpc = (): Promise<unknown> => new Promise((resolve) => {
+				handlers.set(subagentRpcReplyEvent("turns"), resolve);
+				handlers.get(SUBAGENT_RPC_REQUEST_EVENT)!({ version: SUBAGENT_RPC_PROTOCOL_VERSION, requestId: "turns", method: "status", params: { id: "run-broken", view: "turns" } });
+			});
+			const read = fsDefault.readFileSync;
+			for (const damaged of [true, false]) {
+				try {
+					if (damaged) fs.writeFileSync(ledgerFile, "{");
+					else {
+						fsDefault.readFileSync = ((target: unknown, ...args: unknown[]) => {
+							if (target === ledgerFile) throw Object.assign(new Error("EIO"), { code: "EIO" });
+							return Reflect.apply(read, fsDefault, [target, ...args]);
+						}) as typeof read;
+						syncBuiltinESMExports();
+					}
+					const result = await executor.execute("status", { action: "status", id: "run-broken", view: "turns" }, undefined, undefined, ctx);
+					assert.ok(result.isError);
+					assert.ok(String(result.content[0]?.text).includes(`Child records that could not be read: ${ledgerFile}.`), String(result.content[0]?.text));
+					const reply = JSON.stringify(await overRpc());
+					assert.ok(reply.includes(`Child records that could not be read: ${ledgerFile}.`), reply);
+				} finally { fsDefault.readFileSync = read; syncBuiltinESMExports(); }
+			}
+		});
+	}));
+
+	it("stops a closed child by its run id from one reading of the ledgers, or says why it cannot", () => withOwnAgentDir(async () => {
+		const daemon = await daemonForTest();
+		daemon.onOpen = readyOnOpen(daemon);
+		await asDaemonProcess(daemon, async () => {
+			const executor = managementExecutor(daemon);
+			const ctx = managementContext(daemon);
+			const stops = {
+				tool: async () => String((await executor.execute("stop", { action: "stop", id: "run-1" }, undefined, undefined, ctx)).content[0]?.text),
+				slash: async () => runWebSlashCommand({} as never, {}, "stop run-1", ctx).catch((error: Error) => error.message),
+			};
+			for (const [caller, stop] of Object.entries(stops)) {
+				// Which reading of the ledger directory fails; the header of an unmarked session then needs its ledger.
+				for (const { failing, unmarked } of [{ failing: 1, unmarked: false }, { failing: 2, unmarked: false }, { failing: 1, unmarked: true }]) {
+					const what = `${caller}, reading ${failing}, unmarked ${unmarked}`;
+					const child = await factoryFor(daemon).create(launch(daemon));
+					await child.dispose();
+					publishWebCompanionState(child.sessionId, undefined);
+					const ledgerDir = webChildLedgerDir();
+					const ledgerFile = path.join(ledgerDir, `${child.sessionId}.json`);
+					if (unmarked) {
+						const [header, ...rest] = fs.readFileSync(child.sessionFile!, "utf8").split("\n");
+						fs.writeFileSync(child.sessionFile!, [JSON.stringify({ ...JSON.parse(header!), piSubagentsChild: undefined }), ...rest].join("\n"));
+					}
+					const readdir = fsDefault.readdirSync;
+					const lstat = fsDefault.lstatSync;
+					let readings = 0;
+					try {
+						fsDefault.readdirSync = ((target: unknown, ...args: unknown[]) => {
+							if (target === ledgerDir && ++readings === failing) throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+							return Reflect.apply(readdir, fsDefault, [target, ...args]);
+						}) as typeof readdir;
+						fsDefault.lstatSync = ((target: unknown, ...args: unknown[]) => {
+							if (unmarked && target === ledgerFile) throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+							return Reflect.apply(lstat, fsDefault, [target, ...args]);
+						}) as typeof lstat;
+						syncBuiltinESMExports();
+						const text = await stop();
+						assert.equal(readings, 1, what);
+						if (failing === 1) {
+							assert.ok(text.includes(`Could not list the child ledgers: ${ledgerDir} (EMFILE)`), `${what}: ${text}`);
+							if (unmarked) assert.ok(text.includes(`Cannot establish whether parent-linked session ${child.sessionId} is a pi-subagents child: `), `${what}: ${text}`);
+							assert.ok(!daemon.requests.some((entry) => entry.url === `/sessions/${child.sessionId}/stop`), what);
+						} else assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${child.sessionId}/stop`), `${what}: ${text}`);
+					} finally { fsDefault.readdirSync = readdir; fsDefault.lstatSync = lstat; syncBuiltinESMExports(); }
+					// The next child of the same run id must be the only one.
+					fs.rmSync(ledgerFile);
+					fs.rmSync(child.sessionFile!);
+				}
+			}
+		});
+	}));
+
+	it("stops a closed child by /subagents-web stop with its current run id and with an earlier one", () => withOwnAgentDir(async () => {
+		const daemon = await daemonForTest();
+		await asDaemonProcess(daemon, async () => {
+			for (const [sessionId, reference] of [["current", "run-current"], ["resumed", "first-run-resumed"]] as const) {
+				closedChild(daemon, sessionId);
+				updateWebChildLedger(sessionId, { runIds: [`first-run-${sessionId}`] });
+				await runWebSlashCommand({} as never, {}, `stop ${reference}`, managementContext(daemon));
+				assert.ok(daemon.requests.some((entry) => entry.url === `/sessions/${sessionId}/stop`), reference);
+				assert.ok(readWebChildLedger(sessionId)?.terminated, reference);
+			}
+		});
+	}));
 
 	it("stops by a healthy ledger even when the parent directory is denied and limits damaged-ledger recovery", async () => {
 		const daemon = await daemonForTest();
@@ -2344,16 +2567,16 @@ describe("PI WEB adapter contract", () => {
 			const request = launch(broken);
 			const file = (request.storage as { sessionFile: string }).sessionFile;
 			registerWebChildFork(file, takeWebFork(preparedFork(broken).forkFile));
-			const write = fsDefault.writeFileSync;
-			fsDefault.writeFileSync = ((target, data, options) => {
-				if (String(target) === prunedForkRecoveryPath(file)) throw new Error("ENOSPC recovery");
-				return write(target, data, options);
-			}) as typeof write;
+			const rename = fsDefault.renameSync;
+			fsDefault.renameSync = ((from, to) => {
+				if (String(to) === prunedForkRecoveryPath(file)) throw new Error("ENOSPC recovery");
+				return rename(from, to);
+			}) as typeof rename;
 			syncBuiltinESMExports();
 			try {
-				await assert.rejects(factoryFor(broken).create(request), /PI WEB hosting: ENOSPC recovery/);
+				await assert.rejects(factoryFor(broken).create(request), /PI WEB hosting: .*\(ENOSPC recovery\)/);
 			} finally {
-				fsDefault.writeFileSync = write;
+				fsDefault.renameSync = rename;
 				syncBuiltinESMExports();
 			}
 			assert.ok(!fs.existsSync(file) && !fs.existsSync(prunedForkRecoveryPath(file)), "no child file is left");
@@ -2615,9 +2838,9 @@ describe("PI WEB adapter contract", () => {
 						const text = resultText(result);
 						assert.equal(result.isError, true);
 						assert.match(text, /ENOSPC Pi write/);
-						if (failure === "fork" || failure === "both") assert.ok(text.includes(`${forkFile}: EIO fork`));
-						if (failure === "recovery" || failure === "both") assert.ok(text.includes(`${recovery}: EIO recovery`));
-						if (failure === "directory") assert.ok(text.includes(`${forksDirOf(daemon)}: EIO directory`));
+						if (failure === "fork" || failure === "both") assert.ok(text.includes(`${forkFile} (EIO fork)`));
+						if (failure === "recovery" || failure === "both") assert.ok(text.includes(`${recovery} (EIO recovery)`));
+						if (failure === "directory") assert.ok(text.includes(`${forksDirOf(daemon)} (EIO directory)`));
 					});
 					assert.ok(attemptedDir);
 					assert.equal(fs.existsSync(forkFile), failure === "fork" || failure === "both");
@@ -2654,9 +2877,9 @@ describe("PI WEB adapter contract", () => {
 					const result = takeWebFork(forkFile);
 					assert.ok("failure" in result);
 					assert.ok(logged.mock.calls.some((call) => String(call.arguments[0]).startsWith("[pi-subagents]") && String(call.arguments[0]).includes(result.failure)), "the failure is logged as well as returned");
-					if (failure === "fork" || failure === "both") assert.ok(result.failure.includes(`${forkFile}: EIO fork`));
-					if (failure === "recovery" || failure === "both") assert.ok(result.failure.includes(`${recovery}: EIO recovery`));
-					if (failure === "directory") assert.ok(result.failure.includes(`${forksDir}: EIO directory`));
+					if (failure === "fork" || failure === "both") assert.ok(result.failure.includes(`${forkFile} (EIO fork)`));
+					if (failure === "recovery" || failure === "both") assert.ok(result.failure.includes(`${recovery} (EIO recovery)`));
+					if (failure === "directory") assert.ok(result.failure.includes(`${forksDir} (EIO directory)`));
 					assert.ok(attemptedDir);
 					assert.equal(fs.existsSync(forkFile), failure === "fork" || failure === "both");
 					assert.equal(fs.existsSync(recovery), failure === "recovery" || failure === "both");
@@ -2729,7 +2952,7 @@ describe("PI WEB adapter contract", () => {
 				try {
 					const result = takeWebFork(forkFile);
 					assert.ok("failure" in result);
-					assert.ok(result.failure.includes(forkFile) && result.failure.includes(`${recovery}: ${code} recovery`), result.failure);
+					assert.ok(result.failure.includes(forkFile) && result.failure.includes(`${recovery} (${code})`), result.failure);
 					assert.ok(fs.existsSync(forkFile) && fs.existsSync(recovery), "this call lost neither the fork nor its recovery");
 				} finally {
 					logged.mock.restore();
@@ -2761,14 +2984,13 @@ describe("PI WEB adapter contract", () => {
 			context.modelRegistry = { getAvailable: () => [model], find: () => model, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }) } as never;
 			return { context, faux, summarize };
 		};
-		/** Fail the n-th read of a recovery that the take of a fork makes (a read without an encoding), remember what it held. */
-		const failingRecoveryReads = (code: string, failing: (path: string, reads: number) => boolean) => {
+		/** Fail the reads of the recovery that the first take of a fork makes (reads without an encoding), remember what it held. */
+		const failingRecoveryReads = (code: string) => {
 			const read = fsDefault.readFileSync;
-			const state = { failed: [] as string[], held: new Map<string, string>(), reads: 0 };
+			const state = { failed: [] as string[], held: new Map<string, string>() };
 			fsDefault.readFileSync = ((file, ...args) => {
 				if (args.length === 0 && String(file).endsWith(".pruned-recovery.json") && String(file).includes("/forks/")) {
-					const recovered = state.reads++;
-					if (failing(String(file), recovered)) {
+					if (String(file) === (state.failed[0] ?? String(file))) {
 						state.failed.push(String(file));
 						state.held.set(String(file), (read as Function)(file, "utf8"));
 						throw Object.assign(new Error(`${code} recovery`), { code });
@@ -2791,7 +3013,7 @@ describe("PI WEB adapter contract", () => {
 					daemon.onOpen = readyOnOpen(daemon);
 					daemon.onPrompt = settleOnPrompt(daemon, "done");
 					const { context, faux, summarize } = pruningParent(daemon);
-					const failing = failingRecoveryReads(code, (_file, reads) => reads === 0);
+					const failing = failingRecoveryReads(code);
 					const config = { forkContext: { mode: "pruned", model: "test/pruner" } };
 					try {
 						await asDaemonProcess(daemon, async () => {
@@ -2799,7 +3021,7 @@ describe("PI WEB adapter contract", () => {
 								.execute("pruned", { agent: "worker", task: "Task: work", context: "fork", async }, undefined, undefined, context);
 							assert.equal(faux.state.callCount, 1, "the fork was really summarized");
 							assert.equal(result.isError, true);
-							assert.ok(failing.state.failed.length === 1 && resultText(result).includes(failing.state.failed[0]!), resultText(result));
+							assert.ok(failing.state.failed.length === 4 && resultText(result).includes(failing.state.failed[0]!), resultText(result));
 						});
 					} finally {
 						failing.restore();
@@ -2908,7 +3130,7 @@ describe("PI WEB adapter contract", () => {
 						const text = resultText(result);
 						assert.equal(result.isError, true);
 						assert.match(text, /EIO open parent/);
-						if (scenario === "cleanup failure") assert.ok(text.includes(`could not remove ${forksDirOf(daemon)}: EIO directory`), text);
+						if (scenario === "cleanup failure") assert.ok(text.includes(`Could not remove the directory: ${forksDirOf(daemon)} (EIO directory)`), text);
 					});
 				} finally {
 					fsDefault.rmdirSync = rmdir;
@@ -2955,7 +3177,7 @@ describe("PI WEB adapter contract", () => {
 		describe("/subagents-web result of a fork child", () => {
 			const message = (id: string, text: string) => JSON.stringify({ type: "message", id, parentId: null, timestamp: "2026-11-08T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text }] } });
 			/** The child's reply to `result` when its file holds `lines` after the header (`POLICY` stands for its own policy line). */
-			const resultOf = async (lines: string[]) => {
+			const resultOf = async (lines: string[], end = "\n") => {
 				const daemon = await daemonForTest();
 				daemon.onOpen = readyOnOpen(daemon);
 				const owner = {};
@@ -2972,8 +3194,8 @@ describe("PI WEB adapter contract", () => {
 					const entry = JSON.parse(policy);
 					const { digest: _digest, schemaVersion: _schema, piVersion: _version, ...body } = entry.data;
 					const ancestor = JSON.stringify({ ...entry, data: createWebChildPolicy({ ...body, runId: "ancestor" }) });
-					fs.writeFileSync(file, `${[own[0]!, ...lines.map((line) => line === "POLICY" ? policy : line === "ANCESTOR" ? ancestor : line)].join("\n")}\n`);
-					reply = await runWebSlashCommand({} as never, owner, `result ${child.sessionId}`, ctx);
+					fs.writeFileSync(file, `${[own[0]!, ...lines.map((line) => line === "POLICY" ? policy : line === "ANCESTOR" ? ancestor : line)].join("\n")}${end}`);
+					reply = await runWebSlashCommand({} as never, owner, `result ${child.sessionId}`, ctx).catch((error: Error) => `failed: ${error.message}`);
 					await child.dispose();
 					publishWebCompanionState(child.sessionId, undefined);
 				});
@@ -2995,6 +3217,17 @@ describe("PI WEB adapter contract", () => {
 				const reply = await resultOf([message("p1", "PARENT ANSWER"), "POLICY", message("c1", "CHILD ANSWER")]);
 				assert.match(reply, /CHILD ANSWER/);
 				assert.ok(!reply.includes("PARENT ANSWER"));
+			});
+			const damagedFailure = /^failed: the session file is damaged, a line that may hold the last answer is not JSON: \S+\.jsonl$/;
+			it("names the damaged file instead of an earlier answer when a line after it is damaged", async () => {
+				const history = ["POLICY", message("c1", "EARLIER ANSWER"), `{"type":"message","id":"c2","message":{"role":"assist`];
+				for (const end of ["\n", ""]) assert.match(await resultOf(history, end), damagedFailure, JSON.stringify(end));
+			});
+			it("shows the answer that follows a damaged line", async () => {
+				assert.match(await resultOf(["POLICY", "{broken", message("c1", "CHILD ANSWER")]), /CHILD ANSWER/);
+			});
+			it("names the damaged file when a line after the policy is damaged and there is no answer", async () => {
+				assert.match(await resultOf([message("p1", "PARENT ANSWER"), "POLICY", "{broken"]), damagedFailure);
 			});
 			it("shows no answer of the parent's history for a child that has not answered yet", async () => {
 				assert.match(await resultOf([message("p1", "PARENT ANSWER"), "POLICY"]), /no saved assistant answer yet/);
@@ -3116,13 +3349,20 @@ describe("PI WEB adapter contract", () => {
 		assert.equal(readWebChildLedger(path.basename(file).split("_")[1]!.replace(/\.jsonl$/, "")), undefined);
 	});
 
-	it("marks the child failed and releases the claim when its session file cannot be prepared", async () => {
+	it("marks the child failed and releases the claim when its session file cannot be prepared", () => withOwnAgentDir(async () => {
 		const daemon = await daemonForTest();
 		const request = launch(daemon, { hooks: [{ name: "structured-output", factory: () => {} }] });
 		const file = (request.storage as { sessionFile: string }).sessionFile;
 		const sessionId = path.basename(file).split("_")[1]!.replace(/\.jsonl$/, "");
-		fs.writeFileSync(path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`), "");
-		await assert.rejects(factoryFor(daemon).create(request), /PI WEB hosting: .*EEXIST/);
+		const link = fsDefault.linkSync;
+		try {
+			fsDefault.linkSync = ((from, to) => {
+				if (String(to) === file) throw Object.assign(new Error("session file denied"), { code: "ENOSPC" });
+				return link(from, to);
+			}) as typeof link;
+			syncBuiltinESMExports();
+			await assert.rejects(factoryFor(daemon).create(request), /PI WEB hosting: .*\(ENOSPC\)/);
+		} finally { fsDefault.linkSync = link; syncBuiltinESMExports(); }
 		assert.deepEqual(daemon.claims.map((entry) => entry.state), ["awaiting", "released"], "PI WEB never learned of the child, so its claim is released");
 		assert.equal(readWebChildLedger(sessionId)?.state, "failed");
 		assert.equal(fs.existsSync(file), false);
@@ -3145,7 +3385,7 @@ describe("PI WEB adapter contract", () => {
 			fs.rmSync(ledgerDir, { force: true });
 			if (hadDir) fs.renameSync(saved, ledgerDir);
 		}
-	});
+	}));
 
 	it("does not abort an asynchronous child that claimed its task while the answer to the prompt is still pending", async () => {
 		const daemon = await daemonForTest();
@@ -3263,6 +3503,81 @@ describe("PI WEB adapter contract", () => {
 			}, (error: Error) => error.message === timedOut(ms));
 			assert.ok(Date.now() - begun < ms + 700, `the call ended at the limit, not with the cleanup (${Date.now() - begun}ms)`);
 		};
+		for (const check of ["first", "second"] as const) {
+			it(`ends a launch at the limit while the ${check} check of the parent's file fails`, async () => {
+				const daemon = await daemonForTest();
+				const parentSessionFile = path.join(daemon.root, "2026-11-09T00-00-00-000Z_slow.jsonl");
+				let persisted = 0;
+				const factory = createWebChildSessionFactory({
+					daemon: createPiWebDaemonForTest(daemon.root, daemon.endpoint),
+					parentSessionFile, parentSessionId: "slow", parentCwd: daemon.root,
+					claim: () => {},
+					persistParent: () => {
+						persisted += 1;
+						fs.writeFileSync(parentSessionFile, `${JSON.stringify({ type: "session", version: 3, id: "slow", cwd: daemon.root })}\n`);
+					},
+				});
+				const request = launch(daemon);
+				const original = fs.statSync;
+				let checks = 0;
+				// The first check fails twice and then finds no file; the second one fails on every attempt.
+				fsDefault.statSync = ((file: fs.PathLike, options?: never) => {
+					if (file === parentSessionFile && (check === "first" ? checks++ < 2 : persisted > 0 && ++checks > 0)) {
+						throw Object.assign(new Error("EIO"), { code: "EIO" });
+					}
+					return original(file, options);
+				}) as typeof fs.statSync;
+				syncBuiltinESMExports();
+				const logged = mock.method(console, "error", () => {});
+				try {
+					await assert.rejects(factory.startAsync(request, { task: "Task: do it", report: limit(5) }), (error: Error) => error.message === timedOut(5));
+					// The abandoned check goes through its ladder of waits.
+					await new Promise((resolve) => setTimeout(resolve, 200));
+					assert.ok(checks >= 2, "the check failed past the limit");
+					assert.equal(persisted, check === "first" ? 0 : 1);
+					assert.equal(readWebChildLedger(sessionIdFor(request)), undefined);
+					assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"));
+				} finally {
+					logged.mock.restore();
+					fsDefault.statSync = original;
+					syncBuiltinESMExports();
+				}
+			});
+		}
+		for (const [kind, start] of Object.entries(starters)) {
+			for (const written of ["ledger", "session file"]) {
+				it(`asks PI WEB for no child when the limit of an ${kind} launch passes while its ${written} is written`, async () => {
+					const daemon = await daemonForTest();
+					daemon.onOpen = readyOnOpen(daemon);
+					const request = launch(daemon);
+					const sessionId = sessionIdFor(request);
+					const { sessionFile } = request.storage as { sessionFile: string };
+					const target = written === "ledger" ? path.join(webChildLedgerDir(), `${sessionId}.json`) : sessionFile;
+					const report = limit(1000);
+					const rename = fsDefault.renameSync;
+					const link = fsDefault.linkSync;
+					let writes = 0;
+					// The write holds the thread past the limit, so no timer can end the launch before the request.
+					const outlast = (to: unknown): void => {
+						if (to === target && writes++ === 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, report.deadlineAt - Date.now() + 10);
+					};
+					try {
+						fsDefault.renameSync = ((from, to) => { outlast(to); rename(from, to); }) as typeof rename;
+						fsDefault.linkSync = ((from, to) => { outlast(to); link(from, to); }) as typeof link;
+						syncBuiltinESMExports();
+						await assert.rejects(start(daemon, request, report), (error: Error) => error.message === timedOut(1000));
+					} finally { fsDefault.renameSync = rename; fsDefault.linkSync = link; syncBuiltinESMExports(); }
+					// A request sent past the limit would reach PI WEB by now.
+					await new Promise((resolve) => setTimeout(resolve, 200));
+					assert.ok(writes > 0, "the limit passed during the write");
+					assert.ok(!daemon.requests.some((entry) => entry.url === "/sessions"), "PI WEB is not asked for the child");
+					assert.equal(readWebChildLedger(sessionId)?.state, "failed");
+					assert.equal(readWebChildLedger(sessionId)?.error, timedOut(1000));
+					assert.equal(fs.existsSync(sessionFile), false);
+					assert.deepEqual(daemon.claims.map((entry) => entry.state), kind === "awaited" ? ["awaiting", "released"] : []);
+				});
+			}
+		}
 		for (const [kind, start] of Object.entries(starters)) {
 			it(`ends an ${kind} launch at the limit while PI WEB is still accepting the child`, async () => {
 				const daemon = await daemonForTest();
@@ -3271,11 +3586,11 @@ describe("PI WEB adapter contract", () => {
 				const request = launch(daemon);
 				const sessionId = sessionIdFor(request);
 				const begun = Date.now();
-				await assert.rejects(start(daemon, request, limit(200)), (error: Error) => error.message === timedOut(200));
+				await assert.rejects(start(daemon, request, limit(600)), (error: Error) => error.message === timedOut(600));
 				assert.ok(Date.now() - begun < 900, `the launch ended at the limit, not with the answer of PI WEB (${Date.now() - begun}ms)`);
 				assert.ok(await stopped(daemon, sessionId), "the child PI WEB may be opening is stopped");
 				assert.equal(readWebChildLedger(sessionId)?.state, "failed");
-				assert.equal(readWebChildLedger(sessionId)?.error, timedOut(200));
+				assert.equal(readWebChildLedger(sessionId)?.error, timedOut(600));
 				assertMarks(daemon, sessionId, kind, "the limit returned its result to the call, also when PI WEB answers later");
 				publishWebCompanionState(sessionId, undefined);
 			});
@@ -3288,10 +3603,10 @@ describe("PI WEB adapter contract", () => {
 				const sessionId = sessionIdFor(request);
 				const begun = Date.now();
 				try {
-					await assert.rejects(start(daemon, request, limit(200)), (error: Error) => error.message === timedOut(200));
+					await assert.rejects(start(daemon, request, limit(600)), (error: Error) => error.message === timedOut(600));
 					assert.ok(Date.now() - begun < 900, `the launch ended at the limit, not with the confirmation (${Date.now() - begun}ms)`);
 					assert.ok(await stopped(daemon, sessionId), "the child that never confirmed is stopped");
-					assert.equal(readWebChildLedger(sessionId)?.error, timedOut(200));
+					assert.equal(readWebChildLedger(sessionId)?.error, timedOut(600));
 					assertMarks(daemon, sessionId, kind, "the limit returned its result to the call");
 				} finally {
 					for (const timer of timers) clearTimeout(timer);
@@ -3306,9 +3621,9 @@ describe("PI WEB adapter contract", () => {
 				const sessionId = sessionIdFor(request);
 				const begun = Date.now();
 				await assert.rejects(async () => {
-					const started = await start(daemon, request, limit(300));
+					const started = await start(daemon, request, limit(600));
 					await started.send();
-				}, (error: Error) => error.message === timedOut(300));
+				}, (error: Error) => error.message === timedOut(600));
 				assert.ok(Date.now() - begun < 1000, `the call ended at the limit, not with the answer to the prompt (${Date.now() - begun}ms)`);
 				assert.ok(await stopped(daemon, sessionId), "the child that never worked is stopped");
 				assertMarks(daemon, sessionId, kind, "the limit returned its result to the call");
@@ -3330,12 +3645,12 @@ describe("PI WEB adapter contract", () => {
 					const begun = Date.now();
 					try {
 						await assert.rejects(async () => {
-							const started = await start(daemon, request, limit(300));
+							const started = await start(daemon, request, limit(600));
 							await started.send();
-						}, (error: Error) => error.message === timedOut(300));
+						}, (error: Error) => error.message === timedOut(600));
 						assert.ok(Date.now() - begun < 1500, `${scenario}: the call ended at the limit, not with the answers to the cleanup (${Date.now() - begun}ms)`);
 						assert.equal(readWebChildLedger(sessionId)?.state, "failed", scenario);
-						assert.equal(readWebChildLedger(sessionId)?.error, timedOut(300), scenario);
+						assert.equal(readWebChildLedger(sessionId)?.error, timedOut(600), scenario);
 						assert.ok(await stopped(daemon, sessionId), `${scenario}: the child is still stopped`);
 					} finally {
 						for (const timer of timers) clearTimeout(timer);
@@ -3351,7 +3666,7 @@ describe("PI WEB adapter contract", () => {
 				const request = launch(daemon);
 				const sessionId = sessionIdFor(request);
 				try {
-					await endedByLimitQuickly(daemon, start, request, 300);
+					await endedByLimitQuickly(daemon, start, request, 600);
 					assert.equal(readWebChildLedger(sessionId)?.state, "failed");
 					assert.ok(await stopped(daemon, sessionId), "the child is still stopped, in the background");
 					assertMarks(daemon, sessionId, kind, "the limit returned its result to the call");
@@ -3369,7 +3684,7 @@ describe("PI WEB adapter contract", () => {
 				const request = launch(daemon);
 				const sessionId = sessionIdFor(request);
 				try {
-					await endedByLimitQuickly(daemon, start, request, 300);
+					await endedByLimitQuickly(daemon, start, request, 600);
 					assert.ok(await stopped(daemon, sessionId), "the child is stopped");
 					assert.ok(await logWaited(logged, sessionId, "abort", 1), "the failed abort is logged");
 					assert.match(cleanupLog(logged, sessionId, "abort")[0]!, /abort refused by PI WEB/);
@@ -3388,7 +3703,7 @@ describe("PI WEB adapter contract", () => {
 				const request = launch(daemon);
 				const sessionId = sessionIdFor(request);
 				try {
-					await endedByLimitQuickly(daemon, start, request, 300);
+					await endedByLimitQuickly(daemon, start, request, 600);
 					assert.ok(await logWaited(logged, sessionId, "stop", 1), "the refused stop is logged");
 					assert.match(cleanupLog(logged, sessionId, "stop")[0]!, /stop refused by PI WEB/);
 					assert.equal(cleanupLog(logged, sessionId, "abort").length, 0, "the successful abort is not logged");
@@ -3406,7 +3721,7 @@ describe("PI WEB adapter contract", () => {
 				const request = launch(daemon);
 				const sessionId = sessionIdFor(request);
 				try {
-					await endedByLimitQuickly(daemon, start, request, 300);
+					await endedByLimitQuickly(daemon, start, request, 600);
 					assert.ok(await logWaited(logged, sessionId, "stop", 1), "the stop that lost its connection is logged");
 					assert.equal(cleanupLog(logged, sessionId, "abort").length, 0, "the successful abort is not logged");
 				} finally {
@@ -3423,7 +3738,7 @@ describe("PI WEB adapter contract", () => {
 				const request = launch(daemon);
 				const sessionId = sessionIdFor(request);
 				try {
-					await endedByLimitQuickly(daemon, start, request, 200);
+					await endedByLimitQuickly(daemon, start, request, 600);
 					assert.ok(await stopped(daemon, sessionId), "the child PI WEB may be opening is stopped at the limit");
 					for (let attempt = 0; attempt < 200 && daemon.requests.filter((entry) => entry.url === `/sessions/${sessionId}/stop`).length < 2; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
 					assert.equal(daemon.requests.filter((entry) => entry.url === `/sessions/${sessionId}/stop`).length, 2, "the child accepted after the limit is stopped again");
@@ -3443,7 +3758,7 @@ describe("PI WEB adapter contract", () => {
 				daemon.onPrompt = (sessionId) => setImmediate(() => settle(sessionId, requestId, "completed"));
 				const request = launch(daemon);
 				const sessionId = sessionIdFor(request);
-				const started = await start(daemon, request, limit(400));
+				const started = await start(daemon, request, limit(600));
 				try {
 					await started.send();
 					assert.deepEqual(daemon.requests.filter((entry) => entry.url.endsWith("/abort") || entry.url.endsWith("/stop")), [], "the accepted task is not cancelled by the limit");
@@ -3550,7 +3865,8 @@ describe("PI WEB adapter contract", () => {
 		} finally { stop(); }
 	});
 
-	it("status, steer, interrupt and bg_wait reach an asynchronous child through its ledger", async () => {
+	// Earlier tests leave damaged ledgers in the shared directory, and replies name them.
+	it("status, steer, interrupt and bg_wait reach an asynchronous child through its ledger", () => withOwnAgentDir(async () => {
 		const daemon = await daemonForTest();
 		daemon.onOpen = readyOnOpen(daemon);
 		daemon.onPrompt = (sessionId, body) => setImmediate(() => { claim(sessionId, body.text); });
@@ -3589,7 +3905,7 @@ describe("PI WEB adapter contract", () => {
 			assert.equal(String(waited.content[0]?.text), "bg_wait does not wait for PI WEB children. Call yield_to_subsessions alone and last at the join point; their completion notices wake you.");
 		});
 		publishWebCompanionState(started.sessionId, undefined);
-	});
+	}));
 
 	it("stops an asynchronous child whose task was not accepted and reports why", async () => {
 		const daemon = await daemonForTest();

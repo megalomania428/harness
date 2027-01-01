@@ -16,6 +16,7 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, WebSocket } from "undici";
+import { existingRealPath, FileFailure, filePass, isMissingFile, readJsonFile, runFile } from "../shared/durable-files.ts";
 
 export const PI_WEB_SESSION_ENV = "PI_WEB_SESSION";
 export const PI_WEB_OWNER_MARKER = "sessiond-owner.json";
@@ -78,25 +79,34 @@ export function piWebDataDir(env: NodeJS.ProcessEnv = process.env, cwd = process
 
 /** Field 22 of `/proc/<pid>/stat`, exactly as pi-web records it in the owner marker. */
 export function readProcessStartTime(pid: number): string | undefined {
+	const file = `/proc/${String(pid)}/stat`;
+	let stat: string;
 	try {
-		const stat = fs.readFileSync(`/proc/${String(pid)}/stat`, "utf8");
-		const closeParen = stat.lastIndexOf(")");
-		if (closeParen === -1) return undefined;
-		return stat.slice(closeParen + 2).split(" ")[19];
-	} catch {
-		return undefined;
+		stat = runFile("read the start time of the process", file, () => {
+			try {
+				return fs.readFileSync(file, "utf8");
+			} catch (error) {
+				// The process ended between the open and the read.
+				if ((error as NodeJS.ErrnoException).code === "ESRCH") return "";
+				throw error;
+			}
+		});
+	} catch (error) {
+		// No such process, or no /proc as on macOS.
+		if (isMissingFile(error)) return undefined;
+		throw error;
 	}
+	const closeParen = stat.lastIndexOf(")");
+	if (closeParen === -1) return undefined;
+	return stat.slice(closeParen + 2).split(" ")[19];
 }
 
+/** The marker, undefined when there is none; throws when it is damaged or cannot be read. */
 function readOwnerMarker(dataDir: string): OwnerMarker | undefined {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(fs.readFileSync(path.join(dataDir, PI_WEB_OWNER_MARKER), "utf8"));
-	} catch {
-		return undefined;
-	}
-	if (!parsed || typeof parsed !== "object") return undefined;
-	const record = parsed as Record<string, unknown>;
+	return readJsonFile("read the PI WEB owner marker", path.join(dataDir, PI_WEB_OWNER_MARKER), ownerMarkerOf);
+}
+
+function ownerMarkerOf(record: Record<string, unknown>): OwnerMarker | undefined {
 	if (typeof record.pid !== "number" || typeof record.endpoint !== "string") return undefined;
 	if (record.processStartTime !== undefined && typeof record.processStartTime !== "string") return undefined;
 	return { pid: record.pid, endpoint: record.endpoint, ...(typeof record.processStartTime === "string" ? { processStartTime: record.processStartTime } : {}) };
@@ -277,21 +287,13 @@ let detected: { key: string; daemon: PiWebDaemon | undefined } | undefined;
 /** True when `entry` resolves to `dist/server/sessiond.js` of an installed pi-web package. */
 export function isPiWebSessiondEntrypoint(entry: string | undefined = process.argv[1]): boolean {
 	if (!entry) return false;
-	let real: string;
-	try {
-		real = fs.realpathSync(entry);
-	} catch {
-		return false;
-	}
+	const real = existingRealPath(entry);
+	if (real === undefined) return false;
 	const server = path.dirname(real);
 	const dist = path.dirname(server);
 	if (path.basename(real) !== "sessiond.js" || path.basename(server) !== "server" || path.basename(dist) !== "dist") return false;
-	try {
-		const name = (JSON.parse(fs.readFileSync(path.join(path.dirname(dist), "package.json"), "utf8")) as { name?: unknown }).name;
-		return typeof name === "string" && /(?:^|\/)pi-web$/.test(name);
-	} catch {
-		return false;
-	}
+	const manifest = readJsonFile("read the package manifest", path.join(path.dirname(dist), "package.json"), (value) => value);
+	return typeof manifest?.name === "string" && /(?:^|\/)pi-web$/.test(manifest.name);
 }
 
 /**
@@ -301,13 +303,25 @@ export function isPiWebSessiondEntrypoint(entry: string | undefined = process.ar
  */
 export function detectPiWebDaemon(env: NodeJS.ProcessEnv = process.env, entry: string | undefined = process.argv[1]): PiWebDaemon | undefined {
 	if (env[PI_WEB_SESSION_ENV] !== "1") return undefined;
+	// A pass: every tool call asks several times, so a file that keeps failing waits and is logged once.
+	return filePass(() => detectOwnDaemon(env, entry));
+}
+
+function detectOwnDaemon(env: NodeJS.ProcessEnv, entry: string | undefined): PiWebDaemon | undefined {
 	const dataDir = piWebDataDir(env);
-	const marker = readOwnerMarker(dataDir);
-	const ownStart = readProcessStartTime(process.pid);
-	const owned = marker !== undefined && marker.pid === process.pid && (marker.processStartTime === undefined || marker.processStartTime === ownStart);
-	if (!owned) {
+	let marker: OwnerMarker | undefined;
+	let problem = "";
+	try {
+		marker = readOwnerMarker(dataDir);
+	} catch (error) {
+		if (!(error instanceof FileFailure)) throw error;
+		problem = ` (${error.message})`;
+	}
+	const owned = marker !== undefined && marker.pid === process.pid
+		&& (marker.processStartTime === undefined || marker.processStartTime === readProcessStartTime(process.pid));
+	if (!marker || !owned) {
 		if (isPiWebSessiondEntrypoint(entry)) {
-			throw new Error(`This process is a PI WEB session daemon, but its owner marker ${path.join(dataDir, PI_WEB_OWNER_MARKER)} is missing, unreadable or names another process; pi-subagents does not run children in-process here.`);
+			throw new Error(`This process is a PI WEB session daemon, but its owner marker ${path.join(dataDir, PI_WEB_OWNER_MARKER)} is missing, unreadable or names another process${problem}; pi-subagents does not run children in-process here.`);
 		}
 		return undefined;
 	}

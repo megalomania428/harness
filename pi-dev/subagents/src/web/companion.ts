@@ -28,11 +28,12 @@ import { MISSING_STRUCTURED_ACCEPTANCE_REPORT_ERROR, MISSING_STRUCTURED_OUTPUT_C
 import { effectiveToolTimeoutMs, formatToolTimeoutMessage, toolTimeoutCallKey } from "../runs/shared/tool-timeout.ts";
 import { setSupervisorRequestObserver } from "../intercom/native-supervisor-channel.ts";
 import { acceptChildWatchdogEvent } from "../watchdog/child-status.ts";
+import { FileFailure, filePass, isDamagedFile } from "../shared/durable-files.ts";
 import { getFinalOutput } from "../shared/utils.ts";
 import type { AcceptanceLedger, ResolvedAcceptanceConfig, ResolvedToolBudget } from "../shared/types.ts";
 import { detectPiWebDaemon, PI_WEB_SUPPORTED_PI_VERSION, piWebErrorText, type PiWebDaemon } from "./daemon.ts";
-import { applyWebChildLaunchIdentity, deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, WEB_CHILD_POLICY_TYPE, type WebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "./policy.ts";
-import { callerOwnedRunTakenBy, readCallerOwnedRuns, recordCallerOwnedResult, recordCallerOwnedTaken } from "./caller-completions.ts";
+import { applyWebChildLaunchIdentity, deserializeChildRuntimeConfig, findWebChildPolicyEntry, hasWebChildLedger, loadWebChildLedger, readWebSessionHeader, updateWebChildLedger, verifyWebChildPolicy, webChildContractDigest, WEB_CHILD_POLICY_TYPE, type WebChildLedger, type WebChildPolicy, type WebChildRequestResult } from "./policy.ts";
+import { callerOwnedRunTakenBy, recordCallerOwnedTaken, recordCallerOwnedTurnResult } from "./caller-completions.ts";
 import { createWebChildActivityTracker, readWebChildActivity, webChildActivityTracker, type WebChildActivityTracker } from "./activity.ts";
 import { renderWebChildSystemPrompt } from "./prompt.ts";
 import type { BuildSystemPromptOptions } from "./system-prompt.ts";
@@ -90,10 +91,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// A session whose files cannot be read is not a child by that alone: a failing ledger directory would lock every ordinary
+// session of the daemon. The failure is logged; other errors come from a stale context.
 function hasChildHeader(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
 	try {
-		const file = ctx.sessionManager.getSessionFile();
-		return file !== undefined && readWebSessionHeader(file)?.piSubagentsChild === true;
+		const file: unknown = ctx.sessionManager.getSessionFile();
+		return typeof file === "string" && readWebSessionHeader(file)?.piSubagentsChild === true;
 	} catch { return false; }
 }
 
@@ -107,7 +110,8 @@ function hasChildPolicyEntry(ctx: Pick<ExtensionContext, "sessionManager">): boo
 
 /** True when the session carries a pi-subagents child identity. */
 export function isWebChildSession(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
-	return hasChildPolicyEntry(ctx) || hasChildLedger(ctx) || hasChildHeader(ctx);
+	// A pass: every tool call asks several times, so a file that keeps failing waits and is logged once.
+	return filePass(() => hasChildPolicyEntry(ctx) || hasChildLedger(ctx) || hasChildHeader(ctx));
 }
 
 interface CompanionClaim {
@@ -290,19 +294,22 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		}
 		return current.failure === undefined;
 	};
+	/** Failed file operations are logged where they fail, once until they change. */
+	const logActivityFailure = (what: string, error: unknown): void => {
+		if (!(error instanceof FileFailure)) logFailure(what, error);
+	};
 	const activity = (sessionId: string): WebChildActivityTracker => webChildActivityTracker(sessionId, () => createWebChildActivityTracker({
 		read: (id) => {
 			try {
 				return readWebChildActivity(id);
 			} catch (error) {
-				// A failed read is retried; a damaged file keeps nothing to continue.
-				if (typeof (error as NodeJS.ErrnoException).code === "string") throw error;
-				logFailure("could not read the recorded activity of the child", error);
+				// A failed read is retried; a damaged file, which is logged, keeps nothing to continue.
+				if (!isDamagedFile(error)) throw error;
 				return undefined;
 			}
 		},
-		onReadError: (error) => logFailure("could not read the recorded activity of the child", error),
-		onWriteError: (error) => logFailure("could not record the activity of the child", error),
+		onReadError: (error) => logActivityFailure("could not read the recorded activity of the child", error),
+		onWriteError: (error) => logActivityFailure("could not record the activity of the child", error),
 	}));
 	const forward = (event: WebChildEvent): void => {
 		if (!run) return;
@@ -315,13 +322,13 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 	 * Returns the lock reason when the update was not recorded.
 	 */
 	const recordLedger = (current: CompanionRun, update: Partial<Omit<WebChildLedger, "schemaVersion" | "sessionId">>): string | undefined => {
-		let problem: string;
 		try {
-			if (updateWebChildLedger(current.sessionId, update)) return undefined;
-			problem = "the ledger is missing or damaged";
+			return updateWebChildLedger(current.sessionId, update) ? undefined : loseLedger(current, "the ledger is missing");
 		} catch (error) {
-			problem = error instanceof Error ? error.message : String(error);
+			return loseLedger(current, error instanceof Error ? error.message : String(error));
 		}
+	};
+	const loseLedger = (current: CompanionRun, problem: string): string => {
 		const reason = `the pi-subagents ledger of this child cannot be updated: ${problem}`;
 		fail(current, reason);
 		if (current.runOpen) abortRun(current, current.ctx, reason);
@@ -369,7 +376,11 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		// the request closes with; an output or structured output failure fails it.
 		const launchId = current.policy?.asyncReport?.launchRequestId;
 		let launchResult: WebChildRequestResult | undefined;
-		if (launchId !== undefined && requestIds.includes(launchId) && readWebChildLedger(current.sessionId)?.launchResult?.requestId !== launchId) {
+		const recorded = launchId !== undefined && requestIds.includes(launchId) ? loadWebChildLedger(current.sessionId) : undefined;
+		// Without a readable ledger nobody knows whether the result is frozen already: the ledger takes none then, and
+		// the record of a caller-owned run keeps its first one.
+		const unreadable = recorded && "error" in recorded && !recorded.missing ? recorded.error : undefined;
+		if (launchId !== undefined && recorded && !("ledger" in recorded && recorded.ledger.launchResult?.requestId === launchId)) {
 			const draft = current.launchDraft?.requestId === launchId ? current.launchDraft : { requestId: launchId };
 			const computed = outcome === "completed" ? draft.structuredOutputError ?? (draft.outputFatal === true ? draft.outputSaveError : undefined) : undefined;
 			if (computed !== undefined) {
@@ -383,13 +394,13 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 		const ownRunId = current.policy?.runId;
 		if (launchResult && ownRunId) {
 			try {
-				if (readCallerOwnedRuns(current.sessionId).includes(ownRunId)) recordCallerOwnedResult(current.sessionId, ownRunId, launchResult);
+				recordCallerOwnedTurnResult(current.sessionId, ownRunId, launchResult);
 			} catch (resultError) {
 				resultProblem = `the result of caller-owned run ${ownRunId} could not be recorded: ${resultError instanceof Error ? resultError.message : String(resultError)}`;
 				logFailure(resultProblem, resultError);
 			}
 		}
-		const ledgerProblem = recordLedger(current, {
+		const ledgerProblem = unreadable !== undefined ? loseLedger(current, unreadable) : recordLedger(current, {
 			state: current.runOpen && claims.every((claim) => !claim.started)
 				? "running" : outcome === "completed" ? "settled" : outcome,
 			...(error ? { error } : {}),
@@ -1160,14 +1171,17 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			const messages = messagesFrom(requestFrom);
 			const answer = getFinalOutput(messagesFrom(runFrom));
 			const text = stripAcceptanceReport(answer);
-			const ledger = readWebChildLedger(current.sessionId);
+			const loaded = loadWebChildLedger(current.sessionId);
+			const ledger = "ledger" in loaded ? loaded.ledger : undefined;
+			// The answer stands without the ledger; structured output and acceptance, which need it, fail with the reason.
+			const unread = "error" in loaded && !loaded.missing ? loaded.error : undefined;
 			const captured = ledger?.structuredOutput;
 			const structured = captured !== undefined && Date.parse(captured.at) >= stats.startedAt ? captured : undefined;
 			const structuredConfig = (policy.runtime.config as { structuredOutput?: { schema?: unknown; acceptanceReport?: "required" | "optional" } }).structuredOutput;
 			let structuredOutputError: string | undefined;
 			let structuredAcceptanceReportError: string | undefined;
 			if (structuredConfig?.schema !== undefined && outcome === "completed") {
-				if (structured === undefined) structuredOutputError = MISSING_STRUCTURED_OUTPUT_CALL_ERROR;
+				if (structured === undefined) structuredOutputError = unread ?? MISSING_STRUCTURED_OUTPUT_CALL_ERROR;
 				else if (structuredConfig.acceptanceReport === "required" && structured.acceptanceReport === undefined) structuredAcceptanceReportError = MISSING_STRUCTURED_ACCEPTANCE_REPORT_ERROR;
 			}
 			let fullOutput = text;
@@ -1176,7 +1190,9 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 			let savedPath: string | undefined;
 			let fatalError = false;
 			if (report.outputPath && outcome === "completed" && structuredOutputError === undefined) {
-				if (!carriesLaunch && fullOutput.trim() === "" && !(hasSingleOutputChangedSinceSnapshot(report.outputPath, stats.outputSnapshot) ?? false)) {
+				const changed = hasSingleOutputChangedSinceSnapshot(report.outputPath, stats.outputSnapshot);
+				if (!carriesLaunch && fullOutput.trim() === "" && changed !== true) {
+					if (changed === undefined) saveError = "the output file could not be checked";
 					// An empty answer of a request without the task keeps the file; the claim of its path still holds.
 					if (report.outputClaimPath && resolveSingleOutputClaimPath(report.outputPath) !== report.outputClaimPath) {
 						saveError = "Output path changed after it was claimed.";
@@ -1184,7 +1200,7 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 					}
 				} else {
 					// A file the child wrote itself stays its output; only an untouched one gets the answer.
-					const untouched = hasSingleOutputChangedSinceSnapshot(report.outputPath, stats.outputSnapshot) === false;
+					const untouched = changed === false;
 					const saved = resolveSingleOutput(report.outputPath, fullOutput, stats.outputSnapshot, report.outputClaimPath);
 					saveError = saved.saveError;
 					savedPath = saved.savedPath;
@@ -1198,7 +1214,7 @@ export function registerWebChildCompanion(pi: ExtensionAPI): void {
 				const json = JSON.stringify(structured.value) ?? "null";
 				lines.push(`Structured output: ${json.length > STRUCTURED_REPORT_MAX_CHARS ? `${json.slice(0, STRUCTURED_REPORT_MAX_CHARS)}… (truncated)` : json}`);
 			}
-			const judgedAcceptance = await acceptanceResult(current, report, outcome, answer, messages, structured?.acceptanceReport, structuredAcceptanceReportError, savedPath !== undefined, ledger?.watchdog?.event);
+			const judgedAcceptance = await acceptanceResult(current, report, outcome, answer, messages, structured?.acceptanceReport, structuredAcceptanceReportError ?? unread, savedPath !== undefined, ledger?.watchdog?.event);
 			acceptanceLine = judgedAcceptance.line;
 			if (draft) {
 				draft.finalOutput = fullOutput;

@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { DamagedFile, isDamagedFile, isMissingFile, runFileAsync } from "../shared/durable-files.ts";
+import { createWholeFile, DamagedFile, isDamagedFile, isMissingFile, removeFileEventually, runFileAsync } from "../shared/durable-files.ts";
 import { piWebErrorText, type PiWebDaemon, type PiWebResponse } from "./daemon.ts";
 import { allocateWebChildSessionFile, SESSION_VERSION } from "./policy.ts";
 
@@ -79,19 +79,8 @@ function preparePeerSessionFile(input: {
     },
   ];
   const content = `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
-  const sessionDir = path.dirname(sessionFile);
-  const name = `.${path.basename(sessionFile)}.${process.pid}.tmp`;
-  const temporary = path.join(sessionDir, name);
-  fs.mkdirSync(sessionDir, { recursive: true });
-  try {
-    fs.writeFileSync(temporary, content, { flag: "wx" });
-    if (fs.existsSync(sessionFile)) {
-      throw new Error(`Peer session file already exists: ${sessionFile}`);
-    }
-    fs.renameSync(temporary, sessionFile);
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    throw error;
+  if (!createWholeFile("write the peer session file", sessionFile, content)) {
+    throw new Error(`Peer session file already exists: ${sessionFile}`);
   }
 }
 
@@ -180,7 +169,7 @@ export async function openWebPeerSession(input: {
   }
   if (accepted.status >= 400 && accepted.status < 500) {
     // Only an explicit refusal proves PI WEB did not open the file.
-    fs.rmSync(sessionFile, { force: true });
+    removeFileEventually(sessionFile);
     const reason = piWebErrorText(accepted);
     throw new Error(`PI WEB could not open the peer session: ${reason}`);
   }

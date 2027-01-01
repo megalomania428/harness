@@ -43,8 +43,18 @@ class NoHardLinks extends Error {
 const LEFTOVER_RETRY_MS = 5_000;
 const MEMORY_KEY = "pi-subagents.durable-files.v1";
 
+/** How a file that is written whole is written. */
+export interface WholeFileOptions {
+	/** Only the owner may read the file and a directory made for it; otherwise the umask decides. */
+	ownerOnly?: boolean;
+	/** False for a file whose loss at a power cut costs nothing: it is replaced whole all the same. */
+	flush?: boolean;
+}
+
 interface FileMemory {
 	passes: number;
+	/** The next wait of the ladder that the files of one `sharedWaits` block take together. */
+	sharedWait?: number;
 	/** The code each operation on a file failed with last, until it succeeds or the file is gone. */
 	failing: Map<string, string>;
 	/** The operations that found their file damaged, until they find it whole or gone. */
@@ -97,6 +107,21 @@ export function filePass<T>(run: () => T): T {
 	}
 }
 
+/**
+ * Let all files `run` touches wait one ladder together: a listing of many failing files stops the process for 85 ms
+ * in all, not for each file.
+ */
+export function sharedWaits<T>(run: () => T): T {
+	const state = memory();
+	const outer = state.sharedWait;
+	state.sharedWait ??= 0;
+	try {
+		return run();
+	} finally {
+		if (outer === undefined) state.sharedWait = undefined;
+	}
+}
+
 /** Log a failure to `what` with `file` and return it as an error to throw. */
 export function fileFailure(what: string, file: string, error: unknown): FileFailure {
 	if (error instanceof FileFailure) return error;
@@ -144,7 +169,10 @@ export function runFile<T>(what: string, file: string, operation: () => T): T {
 			forgetFailure(key);
 			return result;
 		} catch (error) {
-			waitForFileSystemRetry(nextDelay(what, file, error, errorCode(error) === known ? undefined : RETRY_DELAYS_MS[attempt]));
+			const state = memory();
+			const retryable = RETRYABLE_CODES.has(errorCode(error)) && errorCode(error) !== known;
+			const step = retryable && state.sharedWait !== undefined ? state.sharedWait++ : attempt;
+			waitForFileSystemRetry(nextDelay(what, file, error, retryable ? RETRY_DELAYS_MS[step] : undefined));
 		}
 	}
 }
@@ -190,6 +218,17 @@ export function fileGone(file: string): boolean {
 	return fileMtimeMs(file) === undefined;
 }
 
+/** `fileGone` for asynchronous callers. */
+export async function fileGoneAsync(file: string): Promise<boolean> {
+	try {
+		await runFileAsync("check the file", file, () => fs.statSync(file));
+		return false;
+	} catch (error) {
+		if (!(error instanceof FileFailure) && isMissingFile(error)) return true;
+		throw error;
+	}
+}
+
 /** The path of `file` without symbolic links, undefined when it is missing. */
 export function existingRealPath(file: string): string | undefined {
 	return unlessMissing(() => runFile("resolve the path", file, () => fs.realpathSync(file)));
@@ -199,6 +238,17 @@ export function existingRealPath(file: string): string | undefined {
 export function removeFile(file: string): true {
 	runFile("remove the file", file, () => fs.rmSync(file, { force: true }));
 	return true;
+}
+
+/** Remove `dir` unless it holds something. */
+export function removeEmptyDirectory(dir: string): void {
+	unlessMissing(() => runFile("remove the directory", dir, () => {
+		try {
+			fs.rmdirSync(dir);
+		} catch (error) {
+			if (!["ENOTEMPTY", "EEXIST"].includes(errorCode(error))) throw error;
+		}
+	}));
 }
 
 /**
@@ -286,11 +336,11 @@ function syncDirectoriesAbove(file: string): void {
 	}
 }
 
-/** Write `value` into the open file `fd`, flush and close it. */
-function writeFlushed(fd: number, value: object): void {
+/** Write `content` into the open file `fd` and close it. */
+function writeAndClose(fd: number, content: string | Uint8Array, flush: boolean): void {
 	try {
-		fs.writeFileSync(fd, JSON.stringify(value, null, 2), "utf-8");
-		fs.fsyncSync(fd);
+		fs.writeFileSync(fd, content);
+		if (flush) fs.fsyncSync(fd);
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -307,20 +357,21 @@ export function withDirectory<T>(write: () => T): T {
 	}
 }
 
-function publish(what: string, file: string, value: object, place: (temp: string) => boolean): boolean {
+function publish(what: string, file: string, content: string | Uint8Array, options: WholeFileOptions, place: (temp: string) => boolean): boolean {
+	const { ownerOnly = false, flush = true } = options;
 	const dir = path.dirname(file);
 	const temp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
 	let created = false;
 	try {
 		const placed = withDirectory(() => runFile(what, file, () => {
-			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-			const fd = fs.openSync(temp, "w", 0o600);
+			fs.mkdirSync(dir, { recursive: true, ...(ownerOnly ? { mode: 0o700 } : {}) });
+			const fd = fs.openSync(temp, "w", ownerOnly ? 0o600 : 0o666);
 			created = true;
-			writeFlushed(fd, value);
+			writeAndClose(fd, content, flush);
 			return place(temp);
 		}));
 		// Other processes see the file by now, so a directory that could not be flushed undoes nothing.
-		if (placed) syncDirectoriesAbove(file);
+		if (placed && flush) sharedWaits(() => syncDirectoriesAbove(file));
 		return placed;
 	} catch (error) {
 		// A directory that keeps vanishing fails the write too.
@@ -330,17 +381,17 @@ function publish(what: string, file: string, value: object, place: (temp: string
 	}
 }
 
-/** Write `file` whole and flushed, replacing an earlier one: for files with one writer. */
-export function writeJsonDurably(what: string, file: string, value: object): void {
-	publish(what, file, value, (temp) => {
+/** Write `file` whole, replacing an earlier one: for files with one writer. */
+export function replaceWholeFile(what: string, file: string, content: string | Uint8Array, options: WholeFileOptions = {}): void {
+	publish(what, file, content, options, (temp) => {
 		fs.renameSync(temp, file);
 		return true;
 	});
 }
 
-/** Create `file` whole and flushed unless it exists; false when another writer came first. */
-export function createJsonDurably(what: string, file: string, value: object): boolean {
-	return publish(what, file, value, (temp) => {
+/** Create `file` whole unless it exists; false when another writer came first. */
+export function createWholeFile(what: string, file: string, content: string | Uint8Array, options: WholeFileOptions = {}): boolean {
+	return publish(what, file, content, options, (temp) => {
 		try {
 			// A hard link never replaces an existing file, unlike a rename.
 			fs.linkSync(temp, file);
@@ -351,4 +402,14 @@ export function createJsonDurably(what: string, file: string, value: object): bo
 			throw NO_HARD_LINK_CODES.has(code) ? new NoHardLinks(code, error) : error;
 		}
 	});
+}
+
+/** `replaceWholeFile` for a JSON file private to its owner. */
+export function writeJsonDurably(what: string, file: string, value: object): void {
+	replaceWholeFile(what, file, JSON.stringify(value, null, 2), { ownerOnly: true });
+}
+
+/** `createWholeFile` for a JSON file private to its owner. */
+export function createJsonDurably(what: string, file: string, value: object): boolean {
+	return createWholeFile(what, file, JSON.stringify(value, null, 2), { ownerOnly: true });
 }

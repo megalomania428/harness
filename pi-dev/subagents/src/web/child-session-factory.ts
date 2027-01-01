@@ -14,11 +14,11 @@
  * A terminal stop is a separate, explicit operation.
  */
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { captureStagedIndexBaseline } from "../runs/shared/acceptance.ts";
 import type { ChildSession, ChildSessionEvent, ChildSessionFactory, ChildSessionLaunch } from "../runs/shared/child-session.ts";
+import { fileGone, fileGoneAsync, removeFile, replaceWholeFile } from "../shared/durable-files.ts";
 import { prunedForkRecoveryPath } from "../shared/pruned-fork.ts";
 import { piWebErrorText, type PiWebDaemon } from "./daemon.ts";
 import {
@@ -206,6 +206,8 @@ interface LaunchGuard {
 	readonly signal: AbortSignal;
 	/** Ends the wait for `work` at the limit without waiting for it. */
 	race<T>(work: Promise<T>): Promise<T>;
+	/** Throws once the limit passed by the clock, also while synchronous work has held its timer back. */
+	check(): void;
 	clear(): void;
 }
 
@@ -216,22 +218,30 @@ function createLaunchGuard(report: WebChildReportInput): LaunchGuard {
 	let expire!: (error: Error) => void;
 	const expired = new Promise<never>((_resolve, reject) => { expire = reject; });
 	expired.catch(() => undefined);
+	let limit: { at: number; end: () => void } | undefined;
 	if (report.timeoutMs !== undefined && report.deadlineAt !== undefined) {
 		const text = `Subagent timed out after ${report.timeoutMs}ms.`;
-		timer = setTimeout(() => {
+		const end = (): void => {
+			clearTimeout(timer);
 			timer = undefined;
 			message = text;
 			const error = new Error(text);
 			controller.abort(error);
 			expire(error);
-		}, Math.max(0, report.deadlineAt - Date.now()));
+		};
+		timer = setTimeout(end, Math.max(0, report.deadlineAt - Date.now()));
 		timer.unref?.();
+		limit = { at: report.deadlineAt, end };
 	}
 	return {
 		get message() { return message; },
 		expired,
 		signal: controller.signal,
 		race: (work) => Promise.race([work, expired]),
+		check: () => {
+			if (!controller.signal.aborted && limit && Date.now() >= limit.at) limit.end();
+			controller.signal.throwIfAborted();
+		},
 		clear: () => {
 			if (timer) clearTimeout(timer);
 			timer = undefined;
@@ -402,8 +412,11 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		const launchError = webLaunchError(launch, options.parentCwd);
 		if (launchError) throw new Error(`PI WEB hosting: ${launchError}.`);
 		// A parent whose code launches before any answer of its model has no file yet: it is written out first.
-		if (!fs.existsSync(options.parentSessionFile)) options.persistParent?.();
-		if (!fs.existsSync(options.parentSessionFile)) {
+		if (await guard.race(fileGoneAsync(options.parentSessionFile))) {
+			guard.check();
+			options.persistParent?.();
+		}
+		if (await guard.race(fileGoneAsync(options.parentSessionFile))) {
 			throw new Error(`PI WEB hosting: the parent session file ${options.parentSessionFile} does not exist yet, so the child cannot be listed under it.`);
 		}
 		const runtime = await guard.race(daemon.runtime());
@@ -417,6 +430,9 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		// recognizes it by id and not by what the ledger lacks after a restart.
 		const launchRequestId = randomUUID();
 		const asyncReport = createWebChildAsyncReport({ ...start.report, launchRequestId });
+		// Waits out a failing file system here: nothing may wait between the checks below and the writes they allow,
+		// or another launch or a stop slips in between.
+		await guard.race(fileGoneAsync(sessionFile));
 		const loaded = loadWebChildLedger(sessionId);
 		if ("error" in loaded && !loaded.missing) {
 			throw new Error(`PI WEB hosting: refusing to replace the child ledger: ${loaded.error}`);
@@ -425,7 +441,7 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		if (existing?.terminated) throw new Error(`PI WEB hosting: child ${sessionId} was stopped (${existing.terminated.reason}).`);
 		// A launch in the session of an existing child (resume) runs under the contract the child restored;
 		// only the run id and the report are the new launch's. The companion takes the new policy with the task.
-		const createdFile = !fs.existsSync(sessionFile);
+		const createdFile = fileGone(sessionFile);
 		let revived: WebChildPolicy | undefined;
 		if (!createdFile) {
 			if (!existing || existing.sessionFile !== sessionFile || existing.parentSessionFile !== options.parentSessionFile) {
@@ -447,6 +463,8 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 		const policy = revived ?? webPolicyForLaunch(launch, options, asyncReport);
 		const label = webChildLabel(policy.agent, policy.runId);
 		const name = launch.runtime.sessionName ?? policy.agent;
+		// The checks above are synchronous and may outlast the limit: nothing of the launch is written past it.
+		guard.check();
 		if (asyncStart?.callerOwned) {
 			if (!options.callerOwnedPending) throw new Error("PI WEB hosting: this parent cannot watch caller-owned runs.");
 			// Each caller-owned resume records the child quiet again, so a record PI WEB never got – also one the parent's
@@ -534,9 +552,11 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 				prepareWebChildSessionFile({ allocation, parentSessionFile: options.parentSessionFile, cwd, name, policy, ...(fork ? { inherited: fork.entries } : {}) });
 				wroteFile = true;
 				// The child takes over the pruning recovery of its fork, private to its owner as the fork's was.
-				if (fork?.recovery) fs.writeFileSync(prunedForkRecoveryPath(sessionFile), fork.recovery, { mode: 0o600 });
+				if (fork?.recovery) replaceWholeFile("write the fork recovery", prunedForkRecoveryPath(sessionFile), fork.recovery, { ownerOnly: true });
 				// PI WEB opens the ready file as a session of the daemon, so the child is
 				// listed under its parent at once, as a tracked child.
+				// The durable writes above may outlast the limit: no child is asked for past it.
+				guard.check();
 				const requested = daemon.request("POST", "/sessions", {
 					cwd,
 					sessionFile,
@@ -578,12 +598,13 @@ export function createWebChildSessionFactory(options: WebChildSessionFactoryOpti
 			if (!sessionRequested || refused) {
 				// A file PI WEB never accepted goes, with the pruning recovery it took over; what stays is named in the error.
 				if (refused || wroteFile) {
+					// Not left to the cleanup timer: a retried launch writes a file of the same name.
 					const leftovers: string[] = [];
 					for (const file of [sessionFile, prunedForkRecoveryPath(sessionFile)]) {
 						try {
-							fs.rmSync(file, { force: true });
+							removeFile(file);
 						} catch (removeError) {
-							leftovers.push(`${file}: ${removeError instanceof Error ? removeError.message : String(removeError)}`);
+							leftovers.push(removeError instanceof Error ? removeError.message : String(removeError));
 						}
 					}
 					if (leftovers.length > 0) failure = `${message}; the file PI WEB did not accept stays: ${leftovers.join("; ")}`;

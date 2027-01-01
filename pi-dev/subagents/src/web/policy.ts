@@ -15,6 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ChildRuntimeConfig } from "../runs/shared/child-runtime-config.ts";
+import { createWholeFile, isMissingFile, removeEmptyDirectory, removeFile, replaceWholeFile, reportDamagedFile, runFile, sharedWaits } from "../shared/durable-files.ts";
 import { prunedForkRecoveryPath } from "../shared/pruned-fork.ts";
 import type { AcceptanceRole } from "../shared/types.ts";
 import { getAgentDir } from "../shared/utils.ts";
@@ -329,18 +330,35 @@ export function applyWebChildLaunchIdentity(config: Record<string, unknown>, pol
 	if (isPlainRecord(config.childWatchdog) && config.childWatchdog.runId !== undefined) config.childWatchdog.runId = policy.runId;
 }
 
+/**
+ * The entries of a session file. A damaged line is logged and left out, or given as `damagedEntry` in its place;
+ * the last one may still be being written and is not logged.
+ */
+export function readWebSessionEntries(file: string, damagedEntry?: unknown): unknown[] {
+	const lines = runFile("read the session file", file, () => fs.readFileSync(file, "utf8")).split("\n");
+	let damaged = 0;
+	const entries = lines.flatMap((line, index) => {
+		if (!line.trim()) return [];
+		try {
+			return [JSON.parse(line) as unknown];
+		} catch {
+			if (index < lines.length - 1) damaged += 1;
+			return damagedEntry === undefined ? [] : [damagedEntry];
+		}
+	});
+	reportDamagedFile("read every line of the session file", file, damaged > 0 ? `${damaged} lines are not JSON` : undefined);
+	return entries;
+}
+
 /** The verified policy its ledger names, read from the child's session file; throws why there is none. */
 export function readWebChildPolicy(ledger: WebChildLedger): WebChildPolicy {
-	let text: string;
+	let entries: unknown[];
 	try {
-		text = fs.readFileSync(ledger.sessionFile, "utf8");
+		entries = readWebSessionEntries(ledger.sessionFile);
 	} catch (error) {
 		throw new Error(`the session file of child ${ledger.sessionId} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	for (const line of text.split("\n")) {
-		if (!line.trim()) continue;
-		let entry: unknown;
-		try { entry = JSON.parse(line); } catch { continue; }
+	for (const entry of entries) {
 		const data = findWebChildPolicyEntry([entry], ledger.digest);
 		if (data === undefined) continue;
 		const verified = verifyWebChildPolicy(data);
@@ -399,17 +417,7 @@ export function prepareWebChildSessionFile(input: { allocation: WebChildSessionA
 		{ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: input.policy, id: policyId, parentId: infoId, timestamp },
 	];
 	const content = `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
-	const sessionDir = path.dirname(sessionFile);
-	const temporary = path.join(sessionDir, `.${path.basename(sessionFile)}.${process.pid}.tmp`);
-	fs.mkdirSync(sessionDir, { recursive: true });
-	try {
-		fs.writeFileSync(temporary, content, { flag: "wx" });
-		if (fs.existsSync(sessionFile)) throw new Error(`Child session file already exists: ${sessionFile}`);
-		fs.renameSync(temporary, sessionFile);
-	} catch (error) {
-		fs.rmSync(temporary, { force: true });
-		throw error;
-	}
+	if (!createWholeFile("write the child session file", sessionFile, content)) throw new Error(`Child session file already exists: ${sessionFile}`);
 }
 
 /** The history of a PI WEB child forked from its parent, or why the child cannot have it. */
@@ -447,9 +455,9 @@ export function takeWebFork(forkFile: string): WebChildFork {
 		const entries = readWebForkEntries(forkFile);
 		let recovery: Buffer | undefined;
 		try {
-			recovery = fs.readFileSync(recoveryFile);
+			recovery = runFile("read the fork recovery", recoveryFile, () => fs.readFileSync(recoveryFile));
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			if (!isMissingFile(error)) {
 				throw new Error(`unread recovery stays at ${recoveryFile}: ${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
@@ -467,7 +475,8 @@ export function takeWebFork(forkFile: string): WebChildFork {
 
 /** The entries of a prepared fork after its header: the parent's branch up to its leaf. */
 function readWebForkEntries(forkFile: string): Record<string, unknown>[] {
-	const lines = fs.readFileSync(forkFile, "utf8").split("\n").filter((line) => line.trim());
+	const text = runFile("read the fork", forkFile, () => fs.readFileSync(forkFile, "utf8"));
+	const lines = text.split("\n").filter((line) => line.trim());
 	const [header, ...entries] = lines.map((line) => JSON.parse(line) as unknown);
 	if ((header as { type?: unknown } | null)?.type !== "session") throw new Error(`the fork file ${forkFile} does not start with a session header`);
 	if (!entries.every((entry): entry is Record<string, unknown> => typeof (entry as { id?: unknown } | null)?.id === "string")) {
@@ -479,20 +488,16 @@ function readWebForkEntries(forkFile: string): Record<string, unknown>[] {
 /** Remove a fork file, its pruning recovery and the forks directory once it is empty; other forks of the parent keep it. */
 export function removeWebForkFiles(forkFile: string): void {
 	const failures: string[] = [];
-	for (const file of [forkFile, prunedForkRecoveryPath(forkFile)]) {
+	const steps = [
+		() => removeFile(forkFile),
+		() => removeFile(prunedForkRecoveryPath(forkFile)),
+		() => removeEmptyDirectory(path.dirname(forkFile)),
+	];
+	for (const step of steps) {
 		try {
-			fs.rmSync(file, { force: true });
+			step();
 		} catch (error) {
-			failures.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
-	const dir = path.dirname(forkFile);
-	try {
-		fs.rmdirSync(dir);
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
-			failures.push(`${dir}: ${error instanceof Error ? error.message : String(error)}`);
+			failures.push(error instanceof Error ? error.message : String(error));
 		}
 	}
 	if (failures.length) throw new Error(failures.join("; "));
@@ -555,8 +560,8 @@ function ledgerPath(sessionId: string): string {
 	return path.join(webChildLedgerDir(), `${sessionId}.json`);
 }
 
-/** The ledger of a child, or why there is none usable. */
-export function loadWebChildLedger(sessionId: string): { ledger: WebChildLedger } | { error: string; missing?: boolean } {
+/** The ledger of a child, or why there is none usable; one that exists but cannot be used is logged. */
+export function loadWebChildLedger(sessionId: string): { ledger: WebChildLedger } | { error: string; missing?: boolean; damaged?: boolean } {
 	let target: string;
 	try {
 		target = ledgerPath(sessionId);
@@ -565,19 +570,23 @@ export function loadWebChildLedger(sessionId: string): { ledger: WebChildLedger 
 	}
 	let text: string;
 	try {
-		text = fs.readFileSync(target, "utf8");
+		text = runFile("read the child ledger", target, () => fs.readFileSync(target, "utf8"));
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		return { missing: code === "ENOENT", error: code === "ENOENT" ? `the child has no pi-subagents ledger (${target})` : `the pi-subagents ledger ${target} cannot be read: ${(error as Error).message}` };
+		if (isMissingFile(error)) return { missing: true, error: `the child has no pi-subagents ledger (${target})` };
+		return { error: `the pi-subagents ledger ${target} cannot be read: ${error instanceof Error ? error.message : String(error)}` };
 	}
+	const damaged = (problem: string): { error: string; damaged: boolean } => {
+		reportDamagedFile("use the child ledger", target, problem);
+		return { error: `the pi-subagents ledger ${target} ${problem}`, damaged: true };
+	};
 	let parsed: Partial<WebChildLedger>;
 	try {
 		parsed = JSON.parse(text) as Partial<WebChildLedger>;
 	} catch {
-		return { error: `the pi-subagents ledger ${target} is not valid JSON` };
+		return damaged("is not valid JSON");
 	}
 	if (parsed?.schemaVersion !== 1 || parsed.sessionId !== sessionId || typeof parsed.digest !== "string") {
-		return { error: `the pi-subagents ledger ${target} does not describe this child` };
+		return damaged("does not describe this child");
 	}
 	// A damaged ledger may have lost its tombstone, so anything but the full
 	// shape written by this package is unusable.
@@ -591,84 +600,87 @@ export function loadWebChildLedger(sessionId: string): { ledger: WebChildLedger 
 		|| (parsed.toolBudgetUsed !== undefined && !(Number.isSafeInteger(parsed.toolBudgetUsed) && parsed.toolBudgetUsed >= 0))
 		|| (parsed.runIds !== undefined && !(Array.isArray(parsed.runIds) && parsed.runIds.every((id) => typeof id === "string")))
 	) {
-		return { error: `the pi-subagents ledger ${target} is incomplete or damaged` };
+		return damaged("is incomplete or damaged");
 	}
+	reportDamagedFile("use the child ledger", target, undefined);
 	return { ledger: parsed as WebChildLedger };
 }
 
-/** Read a bounded header prefix, never the session's message history. */
-export function readWebSessionHeader(file: string): Record<string, unknown> | undefined {
-	let fd: number | undefined;
+/** The first line of a file, undefined when it is longer than 64 KiB. */
+function readFirstLine(file: string): string | undefined {
+	const fd = fs.openSync(file, "r");
 	try {
-		fd = fs.openSync(file, "r");
 		const buffer = Buffer.alloc(1024);
 		const chunks: Buffer[] = [];
 		for (let total = 0; total < 65536; total += buffer.length) {
 			const count = fs.readSync(fd, buffer, 0, buffer.length, null);
 			const newline = buffer.subarray(0, count).indexOf(10);
 			chunks.push(Buffer.from(buffer.subarray(0, newline < 0 ? count : newline)));
-			if (newline >= 0 || count === 0) {
-				const header: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-				return header && typeof header === "object"
-					? header as Record<string, unknown> : undefined;
-			}
+			if (newline >= 0 || count === 0) return Buffer.concat(chunks).toString("utf8");
 		}
-	} catch { /* no trustworthy header */ }
-	finally {
-		if (fd !== undefined) {
-			try { fs.closeSync(fd); } catch { /* header recovery is best effort */ }
-		}
+		return undefined;
+	} finally {
+		fs.closeSync(fd);
 	}
-	return undefined;
 }
 
-export function hasWebChildLedger(sessionId: string): boolean {
-	try { fs.lstatSync(ledgerPath(sessionId)); return true; }
-	catch { return false; }
-}
-
-export function readWebChildLedger(sessionId: string): WebChildLedger | undefined {
-	const loaded = loadWebChildLedger(sessionId);
-	return "ledger" in loaded ? loaded.ledger : undefined;
-}
-
-export function writeWebChildLedger(ledger: WebChildLedger): void {
-	const target = ledgerPath(ledger.sessionId);
-	fs.mkdirSync(path.dirname(target), { recursive: true });
-	const temporary = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	// The ledger carries terminal stops: flush the file and the rename, so a
-	// crash cannot bring back an older version without the tombstone.
+/**
+ * Read a bounded header prefix, never the session's message history. Undefined for a missing file and, logged, for one
+ * without a header; throws when the file cannot be read.
+ */
+export function readWebSessionHeader(file: string): Record<string, unknown> | undefined {
+	let line: string | undefined;
 	try {
-		const fd = fs.openSync(temporary, "w");
-		try {
-			fs.writeFileSync(fd, `${JSON.stringify(ledger, null, 2)}\n`);
-			fs.fsyncSync(fd);
-		} finally {
-			fs.closeSync(fd);
-		}
-		fs.renameSync(temporary, target);
+		line = runFile("read the session header", file, () => readFirstLine(file));
 	} catch (error) {
-		try { fs.rmSync(temporary, { force: true }); } catch { /* preserve the write error */ }
+		if (isMissingFile(error)) return undefined;
 		throw error;
 	}
-	syncDirectory(path.dirname(target));
+	let header: unknown;
+	try {
+		header = line === undefined ? undefined : JSON.parse(line);
+	} catch {
+		header = undefined;
+	}
+	const found = header && typeof header === "object" ? header as Record<string, unknown> : undefined;
+	reportDamagedFile("use the session header", file, found ? undefined : "no header in the first line");
+	return found;
 }
 
-/** Errors of platforms that cannot open or flush a directory at all. */
-const DIRECTORY_SYNC_UNSUPPORTED = new Set(["EISDIR", "EINVAL", "ENOTSUP", "EPERM", "EBADF"]);
-
-function syncDirectory(dir: string): void {
-	let fd: number | undefined;
+/** Whether the child has a ledger, readable or not; throws when that cannot be told. */
+export function hasWebChildLedger(sessionId: string): boolean {
+	const target = ledgerPath(sessionId);
 	try {
-		fd = fs.openSync(dir, "r");
-		fs.fsyncSync(fd);
+		runFile("check the child ledger", target, () => fs.lstatSync(target));
+		return true;
 	} catch (error) {
-		// Where a directory cannot be flushed the file itself is; a failing flush
-		// (EIO and the like) may lose the rename and is a failed write.
-		if (!DIRECTORY_SYNC_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
-	} finally {
-		if (fd !== undefined) fs.closeSync(fd);
+		if (isMissingFile(error)) return false;
+		throw error;
 	}
+}
+
+/** Why the ledger of a child cannot be used; a damaged one stays so, an unreadable one may be read later. */
+export class WebChildLedgerError extends Error {
+	readonly damaged: boolean;
+
+	constructor(message: string, damaged: boolean) {
+		super(message);
+		this.name = "WebChildLedgerError";
+		this.damaged = damaged;
+	}
+}
+
+/** The ledger of a child, undefined when there is none; throws `WebChildLedgerError` for one that cannot be used. */
+export function readWebChildLedger(sessionId: string): WebChildLedger | undefined {
+	const loaded = loadWebChildLedger(sessionId);
+	if ("ledger" in loaded) return loaded.ledger;
+	if (loaded.missing) return undefined;
+	throw new WebChildLedgerError(loaded.error, loaded.damaged === true);
+}
+
+/** The ledger carries terminal stops: it is flushed, so a crash cannot bring back an older one without the tombstone. */
+export function writeWebChildLedger(ledger: WebChildLedger): void {
+	replaceWholeFile("write the child ledger", ledgerPath(ledger.sessionId), `${JSON.stringify(ledger, null, 2)}\n`);
 }
 
 /** Record the terminal stop of a child; a stop that cannot be recorded throws. */
@@ -690,24 +702,42 @@ export function updateWebChildLedger(sessionId: string, update: Partial<Omit<Web
 	return next;
 }
 
-export function listWebChildLedgers(parentSessionFile?: string, problems?: string[]): WebChildLedger[] {
-	let names: string[];
-	try {
-		names = fs.readdirSync(webChildLedgerDir());
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") problems?.push(`Cannot list PI WEB child ledgers: ${String(error)}`);
-		return [];
-	}
-	return names
-		.filter((name) => name.endsWith(".json"))
-		.map((name) => {
-			const loaded = loadWebChildLedger(name.slice(0, -".json".length));
-			if ("ledger" in loaded) return loaded.ledger;
-			problems?.push(loaded.error);
-			return undefined;
-		})
-		.filter((ledger): ledger is WebChildLedger => ledger !== undefined && (parentSessionFile === undefined || ledger.parentSessionFile === parentSessionFile))
-		.sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
+/** A ledger that could not be used; whose child it describes is unknown, as all parents share the directory. */
+export interface WebChildLedgerProblem {
+	sessionId: string;
+	error: string;
+	damaged: boolean;
+}
+
+/** The ledgers of a parent's children, with those that could not be used in `problems`; throws when the directory cannot be listed. */
+export function listWebChildLedgers(parentSessionFile?: string, problems?: WebChildLedgerProblem[]): WebChildLedger[] {
+	const dir = webChildLedgerDir();
+	return sharedWaits(() => {
+		let names: string[];
+		try {
+			names = runFile("list the child ledgers", dir, () => fs.readdirSync(dir));
+		} catch (error) {
+			if (isMissingFile(error)) return [];
+			throw error;
+		}
+		return names
+			.filter((name) => name.endsWith(".json"))
+			.flatMap((name) => {
+				const sessionId = name.slice(0, -".json".length);
+				const loaded = loadWebChildLedger(sessionId);
+				if ("ledger" in loaded) return [loaded.ledger];
+				if (!loaded.missing) problems?.push({ sessionId, error: loaded.error, damaged: loaded.damaged === true });
+				return [];
+			})
+			.filter((ledger) => parentSessionFile === undefined || ledger.parentSessionFile === parentSessionFile)
+			.sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
+	});
+}
+
+/** What an answer that found no child, or lists the children, adds about ledgers that could not be used; empty without any. */
+export function unreadLedgersNote(problems: readonly WebChildLedgerProblem[]): string {
+	const files = problems.map((problem) => path.join(webChildLedgerDir(), `${problem.sessionId}.json`));
+	return files.length > 0 ? ` Child records that could not be read: ${files.join(", ")}.` : "";
 }
 
 /** The children `reference` names: by session id or any run id of the child, otherwise by a session id prefix. */
@@ -716,4 +746,25 @@ export function matchWebChildLedgers(ledgers: readonly WebChildLedger[], referen
 	if (!value) return [];
 	const exact = ledgers.filter((ledger) => ledger.sessionId === value || ledger.runId === value || ledger.runIds?.includes(value) === true);
 	return exact.length > 0 ? exact : ledgers.filter((ledger) => ledger.sessionId.startsWith(value));
+}
+
+/** The children of a parent `reference` names; throws when it names a child whose ledger cannot be used. */
+export function findWebChildLedgers(parentSessionFile: string | null | undefined, reference: string): { matches: WebChildLedger[]; problems: WebChildLedgerProblem[] } {
+	const problems: WebChildLedgerProblem[] = [];
+	const matches = parentSessionFile ? matchWebChildLedgers(listWebChildLedgers(parentSessionFile, problems), reference) : [];
+	const value = reference.trim();
+	const named = matches.length === 0 && value ? problems.find((problem) => problem.sessionId.startsWith(value)) : undefined;
+	if (named) throw new Error(named.error);
+	return { matches, problems };
+}
+
+/** Run `resolve` for a reference that names no child; its error also names the ledgers that could not be used. */
+export function resolveBesideWebChildren<T>(problems: readonly WebChildLedgerProblem[], resolve: () => T): T {
+	try {
+		return resolve();
+	} catch (error) {
+		const note = unreadLedgersNote(problems);
+		if (!note) throw error;
+		throw new Error(`${error instanceof Error ? error.message : String(error)}${note}`, { cause: error });
+	}
 }

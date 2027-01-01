@@ -502,7 +502,7 @@ describe("PI WEB child activity", () => {
       );
       assert.throws(
         () => readWebChildActivity("child-1"),
-        /Damaged activity file of child child-1/,
+        /child-1\.activity \(damaged: unexpected content\)/,
       );
       assert.throws(() => webChildActivityFile("../child"), /Invalid child session id/);
     });

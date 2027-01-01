@@ -12,47 +12,38 @@
  * per run the child took, remembering the delivery in its own session, so a reloaded or
  * reopened parent emits what it missed.
  */
-import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { acceptanceFailureMessage } from "../runs/shared/acceptance.ts";
+import { FileFailure, fileFailure, filePass, isDamagedFile, readJsonFile, replaceWholeFile, sharedWaits } from "../shared/durable-files.ts";
 import { SUBAGENT_ASYNC_COMPLETE_EVENT, type AcceptanceLedger } from "../shared/types.ts";
 import { readProcessStartTime } from "./daemon.ts";
-import { listWebChildLedgers, readWebChildLedger, webChildLedgerDir, type WebChildLedger, type WebChildRequestResult } from "./policy.ts";
+import { listWebChildLedgers, readWebChildLedger, webChildLedgerDir, WebChildLedgerError, type WebChildLedger, type WebChildLedgerProblem, type WebChildRequestResult } from "./policy.ts";
 
 /** Custom entry of the parent session that records a delivered completion: `{ version: 1, runId, sessionId }`. */
 export const CALLER_COMPLETION_ENTRY_TYPE = "pi-subagents.caller-completion";
 const POLL_MS = 1000;
+const KEPT_RESULTS_KEY = "pi-subagents.kept-caller-results.v1";
+
+/** One timed check: a file that keeps failing is tried once and stays silent, and new failures share one ladder. */
+const pass = (run: () => void): void => filePass(() => sharedWaits(run));
 
 function callerOwnedFile(sessionId: string, suffix: "caller-runs" | "caller-results"): string {
 	if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sessionId)) throw new Error(`Invalid child session id '${sessionId}'.`);
 	return path.join(webChildLedgerDir(), `${sessionId}.${suffix}`);
 }
 
-/** The parsed file, or undefined when there is none; a damaged file throws. */
-function readCallerOwnedFile(file: string): Record<string, unknown> | undefined {
-	let raw: string;
-	try {
-		raw = fs.readFileSync(file, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
-	}
-	const parsed: unknown = JSON.parse(raw);
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (parsed as { version?: unknown }).version !== 1) throw new Error(`Damaged caller-owned record ${file}.`);
-	return parsed as Record<string, unknown>;
+/** The record `accept` makes of the file, or undefined when there is none; a damaged file throws. */
+function readCallerOwnedFile<T>(file: string, accept: (record: Record<string, unknown>) => T | undefined): T | undefined {
+	return readJsonFile("read the caller-owned record", file, (record) => record.version === 1 ? accept(record) : undefined);
 }
 
 function writeCallerOwnedFile(file: string, data: Record<string, unknown>): void {
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	const temporary = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	try {
-		fs.writeFileSync(temporary, `${JSON.stringify({ version: 1, ...data }, null, 2)}\n`);
-		fs.renameSync(temporary, file);
-	} catch (error) {
-		try { fs.rmSync(temporary, { force: true }); } catch { /* preserve the write error */ }
-		throw error;
-	}
+	replaceWholeFile("write the caller-owned record", file, `${JSON.stringify({ version: 1, ...data }, null, 2)}\n`);
+}
+
+/** Log what a check could not do; a failed file operation is logged already, once until it changes. */
+function logFailedCheck(message: string, error: unknown): void {
+	if (!(error instanceof FileFailure || error instanceof WebChildLedgerError)) console.error(`[pi-subagents] ${message}:`, error);
 }
 
 /** The process that sends the task of a caller-owned run; its start time tells it from a later process with the same pid. */
@@ -72,14 +63,16 @@ export interface CallerOwnedRunsRecord {
 }
 
 export function readCallerOwnedRunsRecord(sessionId: string): CallerOwnedRunsRecord {
-	const record = readCallerOwnedFile(callerOwnedFile(sessionId, "caller-runs"));
-	if (!record) return { runs: [], sending: {}, refused: [] };
-	const { runs, sending, refused } = record as { runs?: unknown; sending?: unknown; refused?: unknown };
+	return readCallerOwnedFile(callerOwnedFile(sessionId, "caller-runs"), callerOwnedRunsOf) ?? { runs: [], sending: {}, refused: [] };
+}
+
+function callerOwnedRunsOf(record: Record<string, unknown>): CallerOwnedRunsRecord | undefined {
+	const { runs, sending, refused } = record;
 	const isIds = (value: unknown): value is string[] => Array.isArray(value) && value.every((runId) => typeof runId === "string");
 	if (!isIds(runs) || !isIds(refused) || !refused.every((runId) => runs.includes(runId))
 		|| !sending || typeof sending !== "object" || Array.isArray(sending)
 		|| !Object.entries(sending).every(([runId, sender]) => runs.includes(runId) && Number.isInteger((sender as Partial<CallerOwnedRunSender> | null)?.pid))) {
-		throw new Error(`Damaged caller-owned runs of child ${sessionId}.`);
+		return undefined;
 	}
 	return { runs, sending: sending as Record<string, CallerOwnedRunSender>, refused };
 }
@@ -102,9 +95,14 @@ export function callerOwnedRunTakenBy(policy: { runId?: string; asyncReport?: { 
  * is skipped, as no later check reads it better.
  */
 export function listChildLedgersForRestore(parentSessionFile: string): { ledgers: WebChildLedger[]; retry: boolean } {
-	const problems: string[] = [];
-	const ledgers = listWebChildLedgers(parentSessionFile, problems);
-	return { ledgers, retry: problems.some((problem) => problem.startsWith("Cannot list PI WEB child ledgers") || problem.includes(" cannot be read: ")) };
+	const problems: WebChildLedgerProblem[] = [];
+	try {
+		const ledgers = listWebChildLedgers(parentSessionFile, problems);
+		return { ledgers, retry: problems.some((problem) => !problem.damaged) };
+	} catch (error) {
+		if (!(error instanceof FileFailure)) throw error;
+		return { ledgers: [], retry: true };
+	}
 }
 
 function writeCallerOwnedRunsRecord(sessionId: string, record: CallerOwnedRunsRecord): void {
@@ -159,12 +157,14 @@ export interface CallerOwnedResultsRecord {
 }
 
 export function readCallerOwnedResults(sessionId: string): CallerOwnedResultsRecord {
-	const record = readCallerOwnedFile(callerOwnedFile(sessionId, "caller-results"));
-	if (!record) return { taken: [], results: {} };
-	const { taken, results } = record as { taken?: unknown; results?: unknown };
+	return readCallerOwnedFile(callerOwnedFile(sessionId, "caller-results"), callerOwnedResultsOf) ?? { taken: [], results: {} };
+}
+
+function callerOwnedResultsOf(record: Record<string, unknown>): CallerOwnedResultsRecord | undefined {
+	const { taken, results } = record;
 	if (!Array.isArray(taken) || !taken.every((runId) => typeof runId === "string")
 		|| !results || typeof results !== "object" || Array.isArray(results)) {
-		throw new Error(`Damaged caller-owned results of child ${sessionId}.`);
+		return undefined;
 	}
 	return { taken, results: results as Record<string, WebChildRequestResult> };
 }
@@ -181,6 +181,79 @@ export function recordCallerOwnedResult(sessionId: string, runId: string, result
 	const record = readCallerOwnedResults(sessionId);
 	if (!record.taken.includes(runId) || record.results[runId] !== undefined) return;
 	writeCallerOwnedFile(callerOwnedFile(sessionId, "caller-results"), { taken: record.taken, results: { ...record.results, [runId]: result } });
+}
+
+interface KeptResult {
+	sessionId: string;
+	runId: string;
+	result: WebChildRequestResult;
+}
+
+interface KeptResults {
+	/** By child session and run id: the results of turns that could not be written yet. */
+	results: Map<string, KeptResult>;
+	timer?: ReturnType<typeof setInterval>;
+}
+
+/** One per process: Pi evaluates the extension again for each session, and a result must outlive its child's. */
+function keptResults(): KeptResults {
+	const slot = globalThis as Record<PropertyKey, unknown>;
+	const key = Symbol.for(KEPT_RESULTS_KEY);
+	slot[key] ??= { results: new Map() } satisfies KeptResults;
+	return slot[key] as KeptResults;
+}
+
+function keptKey(sessionId: string, runId: string): string {
+	return `${sessionId}\0${runId}`;
+}
+
+function writeTurnResult({ sessionId, runId, result }: KeptResult): void {
+	if (readCallerOwnedRuns(sessionId).includes(runId)) recordCallerOwnedResult(sessionId, runId, result);
+}
+
+/** A damaged record, which is logged, stays so; any other failed file operation may pass. */
+function mayWriteLater(error: unknown): boolean {
+	return error instanceof FileFailure && !isDamagedFile(error);
+}
+
+function writeKeptResults(): void {
+	const kept = keptResults();
+	pass(() => {
+		for (const [key, turn] of kept.results) {
+			try {
+				writeTurnResult(turn);
+			} catch (error) {
+				if (mayWriteLater(error)) continue;
+				logFailedCheck(`Could not record the result of caller-owned run ${turn.runId} of child ${turn.sessionId}`, error);
+			}
+			kept.results.delete(key);
+		}
+	});
+	if (kept.results.size > 0) return;
+	clearInterval(kept.timer);
+	kept.timer = undefined;
+}
+
+/**
+ * Record the result of a turn for a run of the child if the run is caller-owned. When the records cannot be read or
+ * written, it throws and keeps the result in memory, written again on a timer of its own until it is.
+ */
+export function recordCallerOwnedTurnResult(sessionId: string, runId: string, result: WebChildRequestResult): void {
+	const kept = keptResults();
+	const key = keptKey(sessionId, runId);
+	// The first result of a run stays, also while it waits to be written.
+	const turn = kept.results.get(key) ?? { sessionId, runId, result };
+	try {
+		writeTurnResult(turn);
+		kept.results.delete(key);
+	} catch (error) {
+		if (mayWriteLater(error)) {
+			kept.results.set(key, turn);
+			kept.timer ??= setInterval(writeKeptResults, POLL_MS);
+			kept.timer.unref?.();
+		}
+		throw error;
+	}
 }
 
 export interface CallerOwnedWebCompletionHost {
@@ -228,11 +301,19 @@ export function deliveredCallerCompletions(entries: readonly unknown[]): Set<str
 	return delivered;
 }
 
+/** What stands for the ledger of a child whose own is damaged: its companion refuses to work on and records nothing more. */
+export interface DamagedChildLedger {
+	sessionId: string;
+	agent: "unknown";
+	/** Why the ledger cannot be used, with its path. */
+	damaged: string;
+}
+
 /**
  * The `subagent:async-complete` payload of `runId`, a run the child took, once it ended, otherwise undefined. `results`
  * is read after `ledger`: the companion records the result of a run before the ledger moves on to a later run.
  */
-export function callerCompletionPayload(ledger: WebChildLedger, results: Record<string, WebChildRequestResult>, runId: string, parentSessionId: string): Record<string, unknown> | undefined {
+export function callerCompletionPayload(ledger: WebChildLedger | DamagedChildLedger, results: Record<string, WebChildRequestResult>, runId: string, parentSessionId: string): Record<string, unknown> | undefined {
 	const base = {
 		id: runId,
 		runId,
@@ -244,10 +325,14 @@ export function callerCompletionPayload(ledger: WebChildLedger, results: Record<
 		webHosted: true,
 		triggerTurn: false,
 		childSessionId: ledger.sessionId,
-		sessionFile: ledger.sessionFile,
+		...("damaged" in ledger ? {} : { sessionFile: ledger.sessionFile }),
 	};
 	const result = results[runId];
 	if (!result) {
+		if ("damaged" in ledger) {
+			const summary = `The outcome of run ${runId} is unknown: ${ledger.damaged}.`;
+			return { ...base, success: false, state: "unknown", exitCode: 1, summary, results: [{ agent: ledger.agent, success: false, state: "unknown", output: "", error: summary }] };
+		}
 		if (ledger.terminated) {
 			const summary = `The child was stopped: ${ledger.terminated.reason}`;
 			return { ...base, success: false, state: "stopped", stopped: true, exitCode: 1, summary, results: [{ agent: ledger.agent, success: false, state: "stopped", output: "", error: summary }] };
@@ -307,6 +392,14 @@ export function createCallerOwnedWebCompletions(host: CallerOwnedWebCompletionHo
 		if (timer !== undefined) timers.clearInterval(timer);
 		timer = undefined;
 	};
+	const ledgerOrDamage = (sessionId: string): WebChildLedger | DamagedChildLedger | undefined => {
+		try {
+			return readLedger(sessionId);
+		} catch (error) {
+			if (!(error instanceof WebChildLedgerError && error.damaged)) throw error;
+			return { sessionId, agent: "unknown", damaged: error.message };
+		}
+	};
 	/** The run stays the calling code's; only the watch for its completion ends. */
 	const letGo = (runId: string): void => { watched.delete(runId); };
 	const recordEnd = (sessionId: string, runId: string, refused: boolean): boolean => {
@@ -314,7 +407,7 @@ export function createCallerOwnedWebCompletions(host: CallerOwnedWebCompletionHo
 			writeEnd(sessionId, runId, refused);
 			return true;
 		} catch (error) {
-			console.error(`[pi-subagents] Could not record the end of the launch of caller-owned run ${runId} of child ${sessionId}:`, error);
+			logFailedCheck(`Could not record the end of the launch of caller-owned run ${runId} of child ${sessionId}`, error);
 			return false;
 		}
 	};
@@ -334,7 +427,7 @@ export function createCallerOwnedWebCompletions(host: CallerOwnedWebCompletionHo
 				}
 				unlisted = found.retry;
 			} catch (error) {
-				console.error("[pi-subagents] Could not list the PI WEB children of this parent:", error);
+				logFailedCheck("Could not list the PI WEB children of this parent", error);
 			}
 		}
 		for (const sessionId of [...unread]) {
@@ -342,7 +435,7 @@ export function createCallerOwnedWebCompletions(host: CallerOwnedWebCompletionHo
 			try {
 				runs = readRuns(sessionId).runs;
 			} catch (error) {
-				console.error(`[pi-subagents] Could not read the caller-owned runs of child ${sessionId}:`, error);
+				logFailedCheck(`Could not read the caller-owned runs of child ${sessionId}`, error);
 				continue;
 			}
 			unread.delete(sessionId);
@@ -359,19 +452,22 @@ export function createCallerOwnedWebCompletions(host: CallerOwnedWebCompletionHo
 			host.appendEntry(CALLER_COMPLETION_ENTRY_TYPE, { version: 1, runId, sessionId });
 			return true;
 		} catch (error) {
-			console.error(`[pi-subagents] Could not record the delivered completion of run ${runId}:`, error);
+			fileFailure(`record the delivered completion of run ${runId}`, host.parentSessionFile, error);
 			return false;
 		}
 	};
-	const tick = (): void => {
+	const tick = (): void => pass(check);
+	const check = (): void => {
 		if (unlisted || unread.size > 0) readUnread();
 		for (const [runId, sessionId] of [...unmarked]) if (recordDelivery(runId, sessionId)) unmarked.delete(runId);
 		for (const [runId, end] of [...ends]) if (recordEnd(end.sessionId, runId, end.refused)) ends.delete(runId);
 		for (const [runId, sessionId] of [...watched]) {
+			// A result still waiting to be written is the outcome: nothing is said about the run before its record holds it.
+			if (keptResults().results.has(keptKey(sessionId, runId))) continue;
 			let payload: Record<string, unknown> | undefined;
 			try {
 				const runs = readRuns(sessionId);
-				const ledger = readLedger(sessionId);
+				const ledger = ledgerOrDamage(sessionId);
 				const results = readResults(sessionId);
 				if (!results.taken.includes(runId)) {
 					// A run taken back before its task was never sent.
@@ -382,12 +478,12 @@ export function createCallerOwnedWebCompletions(host: CallerOwnedWebCompletionHo
 					const sender = runs.sending[runId];
 					// The child never runs a refused launch, a stopped child takes nothing, and the task of a launch
 					// whose process is gone went with it: PI WEB keeps a task only in the process that hosts the child.
-					if (runs.refused.includes(runId) || ledger?.terminated || (sender !== undefined && !isAlive(sender))) letGo(runId);
+					if (runs.refused.includes(runId) || (ledger && "terminated" in ledger && ledger.terminated) || (sender !== undefined && !isAlive(sender))) letGo(runId);
 					continue;
 				}
 				payload = ledger ? callerCompletionPayload(ledger, results.results, runId, host.parentSessionId) : undefined;
 			} catch (error) {
-				console.error(`[pi-subagents] Could not read the records of caller-owned child ${sessionId}:`, error);
+				logFailedCheck(`Could not read the records of caller-owned child ${sessionId}`, error);
 			}
 			if (!payload) continue;
 			watched.delete(runId);
@@ -423,7 +519,7 @@ export function createCallerOwnedWebCompletions(host: CallerOwnedWebCompletionHo
 	};
 	if (options.restore) {
 		unlisted = true;
-		readUnread();
+		pass(readUnread);
 		if (watched.size > 0 || unlisted || unread.size > 0) startTimer();
 	}
 	return {

@@ -7,7 +7,7 @@ import { discoverAgents, findBlockingAgentDiagnostic, formatUnknownAgentError, r
 import { getArtifactsDir, getProjectArtifactPackagingWarning, getProjectSubagentsDir } from "../../shared/artifacts.ts";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
 import { createCapacityResilientJsonWriter } from "../../shared/capacity-resilient-json.ts";
-import { FileFailure, isMissingFile, runFileAsync } from "../../shared/durable-files.ts";
+import { FileFailure, isMissingFile, removeEmptyDirectory, runFileAsync } from "../../shared/durable-files.ts";
 import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
 import { resolveEffectiveThinking, toModelInfo, type ModelInfo } from "../../shared/model-info.ts";
 import {
@@ -70,8 +70,8 @@ import { hasWebChildCompanionForRun } from "../../web/registry.ts";
 import { readCallerOwnedRuns } from "../../web/caller-completions.ts";
 import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, openWebPeerSessionFor, piWebDaemonForLaunch, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
 import { isWebChildSession } from "../../web/companion.ts";
-import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatus, webChildTurns } from "../../web/slash.ts";
-import { listWebChildLedgers, matchWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
+import { abortWebChildTurn, continueWebChild, resolveLedger, unreadWebChildrenNote, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatus, webChildTurns } from "../../web/slash.ts";
+import { findWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, resolveBesideWebChildren, takeWebFork, type WebChildFork } from "../../web/policy.ts";
 import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
 import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
 import { usageBudgetExceededMessage, usageBudgetState, validateUsageBudgetConfig } from "../shared/usage-budget.ts";
@@ -3762,13 +3762,15 @@ function resolveWorkflowChildOutputPath(input: {
 	if (typeof input.params.resume === "string" && (!hasExplicitOutput || rawOutput === true || rawOutput === "true")) {
 		if (!input.state) return { path: undefined, inherited: false };
 		// A PI WEB child writes the output file of its stored launch again.
-		const webChildren = input.parentSessionFile ? matchWebChildLedgers(listWebChildLedgers(input.parentSessionFile), input.params.resume) : [];
+		const reference = input.params.resume.trim();
+		const { matches: webChildren, problems } = findWebChildLedgers(input.parentSessionFile, reference);
 		if (webChildren.length === 1) return { path: readWebChildPolicy(webChildren[0]!).asyncReport?.outputPath, inherited: false };
 		const index = input.params.index;
-		const target = resolveResumeTarget({
-			id: input.params.resume.trim(),
+		const state = input.state;
+		const target = resolveBesideWebChildren(problems, () => resolveResumeTarget({
+			id: reference,
 			...(typeof index === "number" && Number.isInteger(index) ? { index } : {}),
-		}, input.state);
+		}, state));
 		return { path: "recoveryDescriptor" in target ? target.recoveryDescriptor?.outputPath : undefined, inherited: false };
 	}
 	const childCwd = resolveWorkflowChildLocalCwd(input);
@@ -4761,13 +4763,13 @@ function resolveWorkflowResume(
 	const state = deps.state;
 	if (typeof reference === "string") {
 		// A PI WEB child of this parent, by its session id or any run id: one child, one session, its run ids the lineage.
-		const webChildren = parentSessionFile ? matchWebChildLedgers(listWebChildLedgers(parentSessionFile), reference) : [];
+		const { matches: webChildren, problems } = findWebChildLedgers(parentSessionFile, reference);
 		if (webChildren.length > 1) throw new Error(`'${reference.trim()}' matches several PI WEB children: ${webChildren.map((child) => child.sessionId).join(", ")}.`);
 		if (webChildren.length === 1) {
 			const child = webChildren[0]!;
 			return { runId: child.runId, runIds: [...(child.runIds ?? []), child.runId] };
 		}
-		const target = resolveRequestedResumeTarget({ id: reference.trim(), ...(index !== undefined ? { index } : {}) }, deps, parentSessionFile);
+		const target = resolveBesideWebChildren(problems, () => resolveRequestedResumeTarget({ id: reference.trim(), ...(index !== undefined ? { index } : {}) }, deps, parentSessionFile));
 		// Live routing stays with action=resume and does not claim retained lineage.
 		if (target.kind !== "revive") return reference.trim();
 		const runId = target.runId;
@@ -6823,8 +6825,16 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						return withBudget({ content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } });
 					}
 				}
+				// In PI WEB an id that found no run may name a child whose ledger cannot be read.
+				const withUnread = (result: AgentToolResult<Details>): AgentToolResult<Details> => {
+					const unread = targetRunId && result.isError && webForegroundByDefault(ctx) ? unreadWebChildrenNote(ctx) : "";
+					return unread
+						? { ...result, content: result.content.map((item, index) => index === 0 && item.type === "text" ? { ...item, text: `${item.text}${unread}` } : item) }
+						: result;
+				};
 				if (paramsWithResolvedCwd.view === "fleet" || paramsWithResolvedCwd.view === "transcript" || paramsWithResolvedCwd.view === "turns") {
-					return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
+					const viewed = inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) }));
+					return withBudget(paramsWithResolvedCwd.view === "turns" ? withUnread(viewed) : viewed);
 				}
 				const inPiWebParent = webForegroundByDefault(ctx);
 				if (targetRunId) {
@@ -6854,7 +6864,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}
 				const inspected = inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) }));
 				if (inPiWebParent && !targetRunId && !hasDirectoryTarget) {
-					const childLines = await webChildrenStatusLines(ctx).catch(() => []);
+					const childLines = await webChildrenStatusLines(ctx).catch((error: unknown) => [`the children could not be listed: ${error instanceof Error ? error.message : String(error)}`]);
 					if (childLines.length > 0) {
 						return withBudget({
 							...inspected,
@@ -6864,7 +6874,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						});
 					}
 				}
-				return withBudget(inspected);
+				return withBudget(withUnread(inspected));
 			}
 			if (action === "resume") {
 				const webRefusal = webLaunchRefusal(ctx, { action, async: false, chain: false, tasks: false, worktree: false, cwd: ctx.cwd });
@@ -7210,7 +7220,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					}
 				}
 				return {
-					content: [{ type: "text", text: "No interrupt-capable run found in this session." }],
+					content: [{ type: "text", text: `No interrupt-capable run found in this session.${targetRunId && webForegroundByDefault(ctx) ? unreadWebChildrenNote(ctx) : ""}` }],
 					isError: true,
 					details: { mode: "management", results: [] },
 				};
@@ -7395,12 +7405,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				} catch (error) {
 					if (sessionDir) {
 						try {
-							fs.rmdirSync(sessionDir);
+							removeEmptyDirectory(sessionDir);
 						} catch (cleanupError) {
-							const code = (cleanupError as NodeJS.ErrnoException).code;
-							if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") {
-								throw new Error(`${error instanceof Error ? error.message : String(error)}; could not remove ${sessionDir}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
-							}
+							throw new Error(`${error instanceof Error ? error.message : String(error)}; ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
 						}
 					}
 					throw error;

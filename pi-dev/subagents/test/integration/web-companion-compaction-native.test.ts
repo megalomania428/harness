@@ -10,7 +10,8 @@
  * --import ./test/support/native-peer-loader.mjs.
  */
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fsDefault, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,7 @@ import { resolveEffectiveAcceptance } from "../../src/runs/shared/acceptance.ts"
 import { MISSING_STRUCTURED_OUTPUT_CALL_ERROR } from "../../src/runs/shared/structured-output.ts";
 import { resolveSingleOutputClaimPath } from "../../src/runs/shared/single-output.ts";
 import { registerWebChildCompanion } from "../../src/web/companion.ts";
+import { addCallerOwnedRun, createCallerOwnedWebCompletions, readCallerOwnedResults } from "../../src/web/caller-completions.ts";
 import {
 	allocateWebChildSessionFile,
 	createWebChildAsyncReport,
@@ -29,6 +31,7 @@ import {
 	prepareWebChildSessionFile,
 	readWebChildLedger,
 	serializeChildRuntimeConfig,
+	webChildLedgerDir,
 	writeWebChildLedger,
 } from "../../src/web/policy.ts";
 import { addWebChildPendingRequest, webChildChannel, webChildRequestText, type WebChildEvent } from "../../src/web/registry.ts";
@@ -662,6 +665,53 @@ it("carries a request through a compaction into its continuation turn and closes
 				assert.equal(fs.existsSync(unclaimed), false, "nothing is written to a path that is no longer the claimed one");
 			} finally { await claimlessChild.dispose(); }
 		});
+		for (const failing of [["json"], ["json", "caller-results"], ["caller-runs"], ["written results"], ["json", "caller-runs", "caller-results"], ["damaged"]]) {
+			await t.test(`the outcome of a caller-owned run outlives a failing ${failing.join(" and ")} at the end of its turn`, async () => {
+				const allocation = prepare({ launchRequestId: "caller" });
+				addCallerOwnedRun(allocation.sessionId, "native-compaction");
+				const file = (suffix: string) => path.join(webChildLedgerDir(), `${allocation.sessionId}.${suffix}`);
+				const read = fsDefault.readFileSync;
+				const rename = fsDefault.renameSync;
+				const fail = () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); };
+				const restore = () => { fsDefault.readFileSync = read; fsDefault.renameSync = rename; syncBuiltinESMExports(); };
+				// Registered after the companion: the records fail between the end of the run and the close of its request.
+				const child = await open(allocation.sessionFile, { late: [{ name: "failing-records", factory: (pi) => {
+					pi.on("agent_settled", () => {
+						if (failing.includes("damaged")) fs.writeFileSync(file("json"), "{");
+						fsDefault.readFileSync = ((target: unknown, ...args: unknown[]) => failing.some((suffix) => target === file(suffix))
+							? fail() : Reflect.apply(read, fsDefault, [target, ...args])) as typeof read;
+						fsDefault.renameSync = ((from: fs.PathLike, to: fs.PathLike) => failing.includes("written results") && to === file("caller-results")
+							? fail() : rename(from, to)) as typeof rename;
+						syncBuiltinESMExports();
+					});
+				} }] });
+				const emitted: Array<{ runId?: string; success?: boolean; state?: string; summary?: string }> = [];
+				const completions = createCallerOwnedWebCompletions({
+					parentSessionFile: path.join(sessionDir, "parent.jsonl"), parentSessionId: "parent", delivered: [], appendEntry: () => {},
+					events: { emit: (_event, data) => { emitted.push(data as (typeof emitted)[number]); } },
+				});
+				try {
+					const { outcomes } = await run(child, allocation.sessionId, "caller", "Task: a caller-owned request");
+					await until("the request to close", () => outcomes.has("caller"));
+					completions.watch(allocation.sessionId, "native-compaction");
+					await child.dispose();
+					// Longer than the retry of the result: it fails again and stays kept.
+					await new Promise((resolve) => setTimeout(resolve, 1200));
+					completions.tick();
+					if (!failing.includes("damaged")) assert.deepEqual(emitted, [], "nothing is said while the records fail");
+					restore();
+					await until("the completion", () => { completions.tick(); return emitted.length > 0; });
+					completions.tick();
+					assert.deepEqual(emitted.map((entry) => [entry.runId, entry.success, entry.state]), [["native-compaction", true, "complete"]]);
+					assert.match(emitted[0]!.summary ?? "", /WORKER_DONE for Task: a caller-owned request/);
+					assert.match(readCallerOwnedResults(allocation.sessionId).results["native-compaction"]?.finalOutput ?? "", /WORKER_DONE/);
+				} finally {
+					restore();
+					completions.dispose();
+					await child.dispose();
+				}
+			});
+		}
 		await t.test("toolTimeoutMs aborts a turn of the launch request and of a later request with the tool's own reason, and exempts contact_supervisor", async () => {
 			const allocation = prepare({ launchRequestId: "tool-launch", toolTimeoutMs: 300 }, { tools: ["abort_fixture", "contact_supervisor"] });
 			const child = await open(allocation.sessionFile, { early: [holdTools(["abort_fixture", "contact_supervisor"])] });
