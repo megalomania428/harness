@@ -19,7 +19,7 @@ The checks of a package are the jobs of its recipe. `bulge deps` downloads the r
 - `pre` – `scripts/check.sh`:
   1. `npm ci`;
   2. `npm run typecheck` – `tsc` without output files;
-  3. `npm test` – `node --test` over `test/*.test.ts`;
+  3. `npm test` – `node --test` over `test/*.test.ts`, then the check that every test named in `test/rules.json` has passed;
   4. `npm run lint` – `ts-standard`.
 - `pre-integration` – `scripts/integration.sh`: `npm ci`, then `test/integration/*.test.ts` on a terminal Pi in the RPC mode with the provider stub of `test/integration/fixtures/`.
   - Pi and `pi-subagents` of `bulge deps` are installed into one temporary prefix.
@@ -176,7 +176,11 @@ The stages of the regulation are developed by parallel runs, the tasks 040–210
 - Shared files only take additions: the stage line of `src/stages/registry.ts`, sections of `README.md` and of this file, `words` of `.megalinter/.cspell.json`. A conflict keeps both additions.
 - A task may add a hook, a subcommand or a state field to `src/core/` and `src/extension.ts` without changing their behavior; conflicting additions keep both.
 - A task asks the user instead of changing the behavior of the core, `src/templates/common/` with the spec form inserts of `common/variants/`, or the dependencies in `package.json`.
-- A stage changes `trace.json` only in the rules whose targets lie in its directory.
+- A task that adds, changes or drops a rule of the regulation does the same in `test/rules.json` and in the marks of the templates, see «Role templates» in the README of the package.
+  - The mark of a list item is a line of its own right after the text of the item, with the indent of that text and before the nested items. The mark of a paragraph is a line before it, between blank lines.
+  - A new rule takes the next number; a dropped one moves to `dropped` with a reason and the date, and its number is never reused.
+  - When two runs take the same number, the one merged later gives its rules the next free numbers, in the table and in the marks.
+  - A renamed or removed test or scenario is updated in the rules that name it.
 - `inspection` hands `inspect`, `precedents` and `consult` of its architect to `RESEARCH` of `src/stages/inspection/research.ts`; task 050 and the end-to-end task add their handlers there.
 - Stage 3 hands its actions to the same table.
 
@@ -184,6 +188,6 @@ The stages of the regulation are developed by parallel runs, the tasks 040–210
 
 - TypeScript is checked by `ts-standard` and `tsc` of the package; lines are up to 90 characters, indented with two spaces.
 - Comments and documentation are in US English. A comment explains why, not what the code does.
-- Role templates under `pi-dev/mega-slam/src/templates/` and the rule texts of its `trace.json` are in Russian, like the skill they come from.
+- Role templates under `pi-dev/mega-slam/src/templates/` and the rule texts of its `test/rules.json` are in Russian, like the skill they come from.
 - The main Git branch is `master`.
 - Words unknown to cspell in new file names go to `words` in `.megalinter/.cspell.json`; words in file content go to a `cspell:ignore` comment in that file.

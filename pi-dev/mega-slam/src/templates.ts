@@ -186,8 +186,7 @@ export async function templateFields (
 ): Promise<string[]> {
   return fieldsOf(await expandTop({ ...options, data: {} }))
 }
-// The files an assignment is assembled from, relative to the root with / separators,
-// the form of the template targets in trace.json.
+// The files an assignment is assembled from, relative to the root with / separators.
 export async function templateFiles (
   options: Omit<RenderOptions, 'data'>
 ): Promise<string[]> {

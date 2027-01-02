@@ -108,6 +108,13 @@ void test('REVISE counts as APPROVED once its CRIT and WARN are closed', () => {
   assert.equal(quorum(crit).ok, false)
   assert.equal(plan(crit, 'decided', 0, []).step.kind, 'recheck')
 })
+void test('half of the approvals is no quorum', () => {
+  const half = host([])
+  half.reviewers[0].verdict = undefined
+  assert.deepEqual(quorum(half), { working: 2, approved: 1, open: [], ok: false })
+  half.reviewers[0].verdict = 'APPROVED'
+  assert.equal(quorum(half).ok, true)
+})
 void test('a lowered CRIT waits for its author', () => {
   const rejected = remark('CRIT', 'rejected', { decision: 'reject', severity: 'WARN' })
   rejected.severity = 'WARN'
@@ -268,10 +275,13 @@ void test('a recheck takes the fields its stage names', async () => {
     recheck: { stage: 'execution', name: 'reviewer-final-recheck' },
     recheckData: ['reports']
   }
-  const final = host([remark('WARN', 'accepted', {})])
+  const other = { ...remark('WARN', 'open'), id: 'review-2-01-lead.md:1', author: 'lead' }
+  const final = host([remark('WARN', 'accepted', {}), other])
   final.base = { ...final.base, reports: '`/run/report-executor-01.md`' }
-  await startRecheck(fakeContext(sent), final, final.db.remarks,
+  const done = await startRecheck(fakeContext(sent), final, [final.db.remarks[0]],
     '/run/diff-02-round.patch', config)
+  assert.equal(done.host.cycle.steps, final.cycle.steps + 1)
+  assert.equal(sent[0].data.review_path, '/run/review-2-01-worker.md')
   assert.deepEqual(Object.keys(sent[0].data).sort(),
     ['changes_path', 'recheck_path', 'remarks', 'reports', 'review_path'])
   assert.equal(sent[0].data.reports, '`/run/report-executor-01.md`')
@@ -284,7 +294,17 @@ void test('an earlier remark comes with its property and scope', async () => {
   const line = 'повтор теряет данные; свойство: данные сохраняются; область: любой повтор'
   assert.ok(sent[0].data.remarks.includes(line))
   const repeat = fullRoundState(fixed, '/run/spec-v02-changes.diff').repeat
-  assert.ok(repeat?.remarks.includes(line))
+  assert.ok(repeat?.remarks.includes(`${line}; решение: accept – верно`))
+})
+void test('a second recheck of a round writes its own file', async () => {
+  const sent: RequestSpec[] = []
+  const fixed = host([remark('WARN', 'accepted', {})])
+  const first = await startRecheck(fakeContext(sent), fixed, fixed.db.remarks,
+    '/run/spec-v02-changes.diff', CONFIG)
+  await startRecheck(fakeContext(sent), first.host, fixed.db.remarks,
+    '/run/spec-v03-changes.diff', CONFIG)
+  assert.deepEqual(sent.map((spec) => spec.data.recheck_path),
+    ['/run/recheck-2-01-01-worker.md', '/run/recheck-2-01-02-worker.md'])
 })
 // A decision of the given kind by a later turn of the architect.
 function decided (

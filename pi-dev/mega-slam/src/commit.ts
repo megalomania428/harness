@@ -7,7 +7,7 @@ const RUN_PATH_RE = /^([^/]+\/){2}([^/]+\/)?[0-9]{8}-[0-9]{2}-[a-z0-9-]+$/
 // Components that would lead the path out of its place in the specs repository.
 const DOT_PARTS = new Set(['.', '..'])
 export interface CommitRunDirOptions {
-  // The specs repository: SPECS_REPO or /workspace/vscode/raven/man4llm by default.
+  // The specs repository: SPECS_REPO or /workspace/vscode/agent/man4llm by default.
   specsRepo?: string
 }
 function pathspec (paths: readonly string[]): string[] {

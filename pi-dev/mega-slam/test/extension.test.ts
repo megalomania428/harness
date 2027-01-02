@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import { mock, test } from 'node:test'
 import { SessionManager, type ExtensionAPI } from '@earendil-works/pi-coding-agent'
@@ -347,67 +347,140 @@ void test('a reply between a shutdown and the next start goes to the reopened ru
       session.stop()
     }
   })
+interface Rig {
+  specsRepo: string
+  // The registered tools and the texts told to the human.
+  tools: string[]
+  told: string[]
+  // The directory of the run the session is bound to, empty without a run.
+  runDir: () => string
+  // Removes a capability of pi-subagents.
+  lack: (capability: string) => void
+  start: (task: string) => Promise<void>
+  fire: (event: string, content?: object) => Promise<unknown>
+}
+// A session without a run, driven by the command and the events of Pi; SPECS_REPO is
+// relative to the process.
+async function startRig (otherTools: string[] = ['ask_user']): Promise<Rig> {
+  type Handler = (event: unknown, ctx: unknown) => unknown
+  type Run = (args: string, ctx: unknown) => Promise<void>
+  const built = await buildRun()
+  const { specsRepo } = built.state
+  const handlers = new Map<string, Handler>()
+  const commands = new Map<string, Run>()
+  const tools: string[] = []
+  const told: string[] = []
+  let runDir = ''
+  const events = fakeBus()
+  events.on(REGISTER_EVENT, (request) => {
+    const registration = { dispose: () => undefined }
+    ;(request as { result?: unknown }).result = { ok: true, registration }
+  })
+  const reply = await built.subagents.ping() as { capabilities: Record<string, unknown> }
+  let capabilities = reply.capabilities
+  events.on(RPC_REQUEST, (raw) => {
+    const { requestId } = raw as { requestId: string }
+    events.emit(`${RPC_REPLY}${requestId}`, { success: true, data: { capabilities } })
+  })
+  megaSlam({
+    events,
+    registerProvider: () => undefined,
+    registerCommand: (name: string, options: { handler: Run }) => {
+      commands.set(name, options.handler)
+    },
+    registerTool: (tool: { name: string }) => { tools.push(tool.name) },
+    getAllTools: () => otherTools.map((name) => ({ name })),
+    getThinkingLevel: () => 'low',
+    on: (name: string, handler: Handler) => { handlers.set(name, handler) },
+    setModel: async () => true,
+    appendEntry: (_type: string, data: { runDir: string }) => { runDir = data.runDir }
+  } as unknown as ExtensionAPI)
+  const names = ['relative', '']
+  const never = async (): Promise<undefined> => await new Promise(() => undefined)
+  const ctx = {
+    cwd: built.mainDir,
+    hasUI: true,
+    ui: {
+      notify: (text: string) => { told.push(text) },
+      select: never,
+      input: async () => names.shift() ?? await never()
+    },
+    model: { provider: 'fake', id: 'worker' },
+    modelRegistry: { find: () => NULL, hasConfiguredAuth: () => true },
+    sessionManager: {
+      getEntries: () => [],
+      getSessionId: () => 'session-start',
+      appendMessage: () => undefined
+    }
+  }
+  return {
+    specsRepo,
+    tools,
+    told,
+    runDir: () => runDir,
+    lack: (capability) => {
+      capabilities = { ...reply.capabilities, [capability]: undefined }
+    },
+    start: async (task) => {
+      await withEnv({ SPECS_REPO: relative(process.cwd(), specsRepo) }, async () => {
+        await commands.get('mega-slam')?.(task, ctx)
+      })
+    },
+    fire: async (event, content = { reason: 'startup' }) =>
+      handlers.get(event)?.(content, ctx)
+  }
+}
 void test('a run started under a relative SPECS_REPO is bound by its full path',
   async () => {
-    type Handler = (event: unknown, ctx: unknown) => unknown
-    type Run = (args: string, ctx: unknown) => Promise<void>
-    const built = await buildRun()
-    const handlers = new Map<string, Handler>()
-    const commands = new Map<string, Run>()
-    let runDir = ''
-    const events = fakeBus()
-    events.on(REGISTER_EVENT, (request) => {
-      const registration = { dispose: () => undefined }
-      ;(request as { result?: unknown }).result = { ok: true, registration }
-    })
-    const capabilities = await built.subagents.ping()
-    events.on(RPC_REQUEST, (raw) => {
-      const { requestId } = raw as { requestId: string }
-      events.emit(`${RPC_REPLY}${requestId}`, { success: true, data: capabilities })
-    })
-    megaSlam({
-      events,
-      registerProvider: () => undefined,
-      registerCommand: (name: string, options: { handler: Run }) => {
-        commands.set(name, options.handler)
-      },
-      registerTool: () => undefined,
-      getAllTools: () => [{ name: 'ask_user' }],
-      getThinkingLevel: () => 'low',
-      on: (name: string, handler: Handler) => { handlers.set(name, handler) },
-      setModel: async () => true,
-      appendEntry: (_type: string, data: { runDir: string }) => { runDir = data.runDir }
-    } as unknown as ExtensionAPI)
-    const names = ['relative', '']
-    const never = async (): Promise<undefined> => await new Promise(() => undefined)
-    const told: string[] = []
-    const ctx = {
-      cwd: built.mainDir,
-      hasUI: true,
-      ui: {
-        notify: (text: string) => { told.push(text) },
-        select: never,
-        input: async () => names.shift() ?? await never()
-      },
-      model: { provider: 'fake', id: 'worker' },
-      modelRegistry: { find: () => NULL, hasConfiguredAuth: () => true },
-      sessionManager: {
-        getEntries: () => [],
-        getSessionId: () => 'session-start',
-        appendMessage: () => undefined
-      }
-    }
+    const rig = await startRig()
     try {
-      const specsRepo = relative(process.cwd(), built.state.specsRepo)
-      await withEnv({ SPECS_REPO: specsRepo }, async () => {
-        await commands.get('mega-slam')?.('задача без плана', ctx)
-      })
-      assert.ok(isAbsolute(runDir), told.join('; '))
-      assert.equal((await loadState(runDir)).specsRepo, built.state.specsRepo)
+      await rig.start('задача без плана')
+      assert.ok(isAbsolute(rig.runDir()), rig.told.join('; '))
+      assert.equal((await loadState(rig.runDir())).specsRepo, rig.specsRepo)
     } finally {
-      await handlers.get('session_shutdown')?.({}, ctx)
+      await rig.fire('session_shutdown')
     }
   })
+void test('a start writes task.md and ledger.md', async () => {
+  const rig = await startRig()
+  try {
+    await rig.start('задача без плана')
+    const task = await readFile(join(rig.runDir(), 'task.md'), 'utf8')
+    assert.ok(task.includes('задача без плана'))
+    const ledger = await readFile(join(rig.runDir(), 'ledger.md'), 'utf8')
+    assert.ok(ledger.startsWith('# mega-slam – задача без плана\n\n- '))
+  } finally {
+    await rig.fire('session_shutdown')
+  }
+})
+void test('a start is refused without a capability of pi-subagents', async () => {
+  const rig = await startRig()
+  for (const capability of ['callerOwnedRuns', 'supervisorReply', 'statusActivity',
+    'statusTurns', 'peerOpen', 'peerMessages', 'peerAsks', 'peerLifecycle']) {
+    rig.lack(capability)
+    await rig.start('задача без плана')
+    assert.equal(rig.runDir(), '', capability)
+    assert.ok(rig.told.pop()?.includes('нужен pi-subagents'), capability)
+  }
+  await rig.fire('session_shutdown')
+})
+void test('typed text and an opened session start no run', async () => {
+  const rig = await startRig()
+  await rig.fire('session_start')
+  const typed = { text: 'задача без плана', source: 'interactive' }
+  assert.deepEqual(await rig.fire('input', typed), { action: 'continue' })
+  assert.equal(rig.runDir(), '')
+  assert.deepEqual(rig.told, [])
+  await rig.fire('session_shutdown')
+})
+void test('the own ask_user tool is registered only without another', async () => {
+  for (const [others, own] of [[['ask_user'], []], [[], ['ask_user']]]) {
+    const rig = await startRig(others)
+    await rig.fire('session_start')
+    assert.deepEqual(rig.tools.filter((name) => name === 'ask_user'), own)
+    await rig.fire('session_shutdown')
+  }
+})
 void test('a refused ledger line of a stray turn is told to the human', async () => {
   const session = await reopenedSession()
   try {

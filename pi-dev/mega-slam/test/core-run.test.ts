@@ -14,7 +14,7 @@ import type { Stage, StageRegistry } from '../src/core/stage.ts'
 import { loadState, saveState, statePath, type RunState } from '../src/core/state.ts'
 import { setupStage } from '../src/stages/setup/index.ts'
 import { idleWatch } from '../src/watch/index.ts'
-import { failFs, git, withEnv } from './helpers.ts'
+import { failFs, git, withEnv, write } from './helpers.ts'
 import {
   buildRun, json, MODEL, validSetup, WORKER, type BuiltRun
 } from './run-builder.ts'
@@ -142,6 +142,33 @@ void test('an answer out of schema goes back to its session up to a limit', asyn
   await settle(controller)
   assert.equal(controller.snapshot.next?.id, 'spec-review')
   controller.close()
+})
+void test('a dirty main work tree needs the consent of the human', async () => {
+  const built = await buildRun()
+  await write(join(built.mainDir, 'left.txt'), 'left\n')
+  await withEnv({ WT_ROOT: join(built.root, 'worktrees') }, async () => {
+    const controller = built.controller(STAGES)
+    controller.start()
+    built.ui.script.push('Подтвердить')
+    await controller.begin({})
+    await settle(controller)
+    built.subagents.complete(built.subagents.lastRun(), json(validSetup()))
+    await settle(controller)
+    // A plain comparison with undefined would narrow the later reads to never.
+    assert.equal(typeof controller.snapshot.worktree, 'undefined')
+    assert.equal(controller.snapshot.prompts.length, 1)
+    built.ui.script.push('1. Создать worktree от HEAD без этих изменений')
+    await controller.showPrompts()
+    await settle(controller)
+    const worktree = controller.snapshot.worktree
+    assert.ok(worktree !== undefined)
+    assert.ok(!existsSync(join(worktree.wtDir, 'left.txt')))
+    const ledger = await readFile(join(built.runDir, 'ledger.md'), 'utf8')
+    assert.ok(ledger.includes('согласие человека: worktree от HEAD'))
+    assert.ok(ledger.includes(`worktree ${worktree.wtDir}, ветка ${worktree.branch}, ` +
+      `HEAD ${git(built.mainDir, 'rev-parse', 'HEAD')}, DIRTY=1`))
+    controller.close()
+  })
 })
 void test('questions of an agent reach the human, answers its session', async () => {
   const { built, controller } = await stubRun()

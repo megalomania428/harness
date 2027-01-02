@@ -252,9 +252,35 @@ void test('accept starts the final review on the closed base of stage 2', async 
   const remarks = await readFile(join(run.built.runDir, 'remarks-4-01.md'), 'utf8')
   assert.ok(remarks.includes(id))
   assert.ok(!remarks.includes('СТАРОЕ-ЗАМЕЧАНИЕ'))
-  await architect(run, [accept(id)], await fixOrder(run))
+  const valve = 'src/a.ts, дыра, запуски 01 и 02'
+  await architect(run, [{ ...accept(id), severity: 'CRIT' }],
+    { ...await fixOrder(run), valve })
+  const events = await ledger(run)
+  assert.match(events, /тяжесть WARN → CRIT\).*; причина: верно/)
+  assert.ok(events.includes(`клапан – ${valve}`))
   assert.equal(final(run).db.remarks.find((item) => item.id === id)?.criterion, 2)
   assert.equal(status(run, OLD), 'settled')
+  run.controller.close()
+})
+void test('the final review gets the contract files of the run', async () => {
+  const names = ['task.md', 'decisions.md', 'autonomous-decisions.md', 'criteria.md',
+    'deferred.md']
+  const run = await start(undefined, undefined, async (runDir) => {
+    for (const name of names) await write(join(runDir, name), 'текст\n')
+  })
+  for (const name of names) {
+    assert.ok(lastText(run).includes(`\`${join(run.built.runDir, name)}\``), name)
+  }
+  run.controller.close()
+})
+void test('the academy asks every expert before the first answer', async () => {
+  const run = await start(['worker', 'lead'])
+  await approve(run)
+  assert.deepEqual(final(run).reviewers.map((item) => item.purpose),
+    ['execution:final-expert:02:worker', 'execution:final-expert:02:lead'])
+  for (const name of ['worker', 'lead']) {
+    assert.ok(working(run, `expert/${MODELS[name]}`), name)
+  }
   run.controller.close()
 })
 void test('the academy follows the quorum of the reviewers in files of its own',
@@ -270,6 +296,14 @@ void test('the academy follows the quorum of the reviewers in files of its own',
     assert.ok(lastText(run).includes('Академия: проверка итога'))
     assert.ok(lastText(run).includes(
       join(run.built.runDir, 'plan-expert-4-02-lead.md')))
+    const reviewer = run.built.subagents.calls
+      .find((call) => call.text.includes('# Финальное ревью'))?.text ?? ''
+    const files = (text: string): string | undefined =>
+      /Файлы для проверки[^:]*: (.*)\. Остальные/.exec(text)?.[1]
+    assert.ok(lastText(run).includes(
+      `весь diff от \`T0\` – \`${join(run.built.runDir, 'diff-01.patch')}\``))
+    assert.ok(files(reviewer) !== undefined)
+    assert.equal(files(lastText(run)), files(reviewer))
     await member(run, 'expert', 'lead', `REVISE\n${remark('CRIT', 'дыра')}`)
     const collected = final(run)
     assert.equal(collected.academy, 'done')
@@ -352,6 +386,13 @@ void test('a rejected INFO of the academy holds nothing', async () => {
   await architect(run, [reject(CRIT_ID)])
   assert.equal(data(run).step, 'full-check')
   assert.equal(final(run).cycle.consults, 0)
+  run.controller.close()
+})
+void test('an accepted INFO of the academy needs no recheck', async () => {
+  const run = await academy('INFO')
+  await fix(run, [accept(CRIT_ID)], '02')
+  assert.deepEqual(members(run), [])
+  assert.equal(data(run).step, 'full-check')
   run.controller.close()
 })
 // The architect rejects the CRIT of the academy and confirms it after the reviewers

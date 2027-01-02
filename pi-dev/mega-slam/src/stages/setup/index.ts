@@ -2,7 +2,8 @@
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/fs.ts'
 import {
-  availableModels, modelProblem, parseModelArgument, type ModelCatalog, type ModelChoice
+  availableModels, modelArgument, modelProblem, parseModelArgument, type ModelCatalog,
+  type ModelChoice
 } from '../../core/models.ts'
 import { SYLLABLE_RE } from '../../core/names.ts'
 import type { Answers } from '../../core/questions.ts'
@@ -38,7 +39,7 @@ export const ACTIONS = {
   idle: 'Изменить порог простоя',
   remark: 'Вернуть модератору с замечанием'
 } as const
-function sessionChoice (ctx: StageContext): ModelChoice {
+function sessionChoice (ctx: Pick<StageContext, 'state'>): ModelChoice {
   const choice = parseModelArgument(ctx.state.sessionModel)
   if (choice === undefined) throw new Error(`bad session model ${ctx.state.sessionModel}`)
   return choice
@@ -183,7 +184,7 @@ async function confirmForm (
       if (remark === undefined || remark === '') continue
       return { action: 'remark', remark }
     }
-    const changed = await edit(ui.ui, action, config)
+    const changed = await edit(ui.ui, action, config, catalog, sessionChoice(ctx))
     if (changed === undefined) continue
     // An edit may fix one problem at a time, so the form keeps it and shows what is left.
     Object.assign(config, changed)
@@ -212,16 +213,54 @@ async function confirmed (
   return await makeWorktree(ctx, config, false)
 }
 type Ui = NonNullable<FormContext['ui']>['ui']
+const SONNETS = ['anthropic/claude-sonnet-5-5', 'anthropic/claude-sonnet-5-6']
+const OPUSES = ['anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-6']
+const TYPED_LIST = 'Ввести список строкой'
+// The lists of models a role may get by one choice, by the label of the choice; none for
+// a role without a menu. Which of two Sonnets to replace only the human knows.
+function offers (
+  catalog: ModelCatalog, role: ModelRole, models: readonly ModelChoice[],
+  session: ModelChoice
+): Map<string, ModelChoice[]> {
+  const own = models.filter((model) => SONNETS.includes(model.id))
+  const choices = role === 'architect'
+    ? [session, ...OPUSES.map((id) => ({ ...session, id }))]
+    : own.length === 1 ? SONNETS.map((id) => ({ ...own[0], id })) : []
+  return new Map(choices
+    .filter((choice) => modelProblem(catalog, choice) === undefined)
+    .map((choice): [string, ModelChoice[]] => {
+      const label = modelArgument(choice)
+      const list = role === 'architect'
+        ? [choice]
+        : models.map((item) => item === own[0] ? choice : item)
+      return [label, list]
+    }))
+}
+async function pickModels (
+  ui: Ui, role: ModelRole, models: readonly ModelChoice[], catalog: ModelCatalog,
+  session: ModelChoice
+): Promise<ModelChoice[] | undefined> {
+  const lists = offers(catalog, role, models, session)
+  if (lists.size > 0) {
+    const title = role === 'architect'
+      ? `Модель роли architect, модель сессии – ${modelArgument(session)}`
+      : `Модель Sonnet роли ${role}`
+    const picked = await ui.select(title, [...lists.keys(), TYPED_LIST])
+    if (picked === undefined) return undefined
+    if (picked !== TYPED_LIST) return lists.get(picked)
+  }
+  const text = await ui.input(`Модели роли ${role} через запятую`, 'provider/id:уровень')
+  return text === undefined ? undefined : parseModelList(text)
+}
 async function edit (
-  ui: Ui, action: string, config: SetupConfig
+  ui: Ui, action: string, config: SetupConfig, catalog: ModelCatalog,
+  session: ModelChoice
 ): Promise<SetupConfig | undefined> {
   const next: SetupConfig = structuredClone(config)
   if (action === ACTIONS.models) {
     const role = await ui.select('Роль', [...MODEL_ROLES]) as ModelRole | undefined
     if (role === undefined) return undefined
-    const text = await ui.input(`Модели роли ${role} через запятую`,
-      'provider/id:уровень')
-    const models = text === undefined ? undefined : parseModelList(text)
+    const models = await pickModels(ui, role, config.models[role], catalog, session)
     if (models === undefined) return undefined
     next.models[role] = models
   } else if (action === ACTIONS.variant) {
