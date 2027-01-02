@@ -1,6 +1,6 @@
 {
   "name": "@raven428/mega-slam",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run regulation of the mega-slam refinement pipeline for Pi",
   "keywords": [
     "pi-package"

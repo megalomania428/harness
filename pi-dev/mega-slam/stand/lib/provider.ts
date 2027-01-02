@@ -14,6 +14,7 @@ import {
   createAssistantMessageEventStream, type AssistantMessage
 } from '@earendil-works/pi-ai'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import { QUESTIONS } from './questions.ts'
 type Dynamic =
   | 'reviewer' | 'architect' | 'cycle-reviewer' | 'cycle-architect'
   | 'relim-reviewer' | 'relim-architect' | 'relim-amend' | 'executor' | 'fixer'
@@ -86,16 +87,6 @@ function match (text: string, pattern: string): RegExpExecArray {
 const specNext = (file: string): unknown =>
   ({ action: 'spec', spec_path: file, sha256: sha256Of(file) })
 const bash = (command: string): Step => ({ tool: { name: 'bash', args: { command } } })
-export const QUESTIONS = {
-  questions: [
-    {
-      id: 'q1',
-      question: 'Какой путь выбрать?',
-      options: [{ value: 'a', label: 'Путь А' }, { value: 'b', label: 'Путь Б' }]
-    },
-    { id: 'q2', question: 'Что ещё учесть?' }
-  ]
-}
 function writeQuestions (user: string): string {
   const file = pathIn(user, /[Рр]аунд вопросов пользователю(?::| –) `([^`]+)`/)
   writeFileSync(file, `# Вопросы\n\n${fence(QUESTIONS)}\n`)

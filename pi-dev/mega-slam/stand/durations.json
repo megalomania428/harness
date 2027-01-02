@@ -3,7 +3,7 @@
   "coordinator/10-attach.web.test.ts": 16,
   "coordinator/11-attach-foreign.web.test.ts": 15,
   "coordinator/12-attach-closed.web.test.ts": 18,
-  "coordinator/13-tool.web.test.ts": 15,
+  "coordinator/13-tool.web.test.ts": 14,
   "coordinator/14-tool-refused.web.test.ts": 17,
   "coordinator/15-actions.web.test.ts": 20,
   "coordinator/16-actions-closed.web.test.ts": 20,

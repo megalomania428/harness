@@ -414,14 +414,41 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 
 ## Stand
 
-The stand runs whole regulation runs on Pi, `pi-subagents` and pi-web of the releases `scripts/releases.sh` names, with the provider stub `stand/lib/provider.ts`. Every scenario `stand/<area>/<name>.<driver>.test.ts` runs in its own container of the image `node-builder` with tmux, `MS_STAND_JOBS` of them at once, 4 by default. It runs only on `coder@coding` and in CI.
+The stand runs whole regulation runs on the tarball of the package, installed into one npm prefix with the Pi, `pi-subagents` and pi-web that `build.yaml` names, with the provider stub `stand/lib/provider.ts`. From the work tree it takes only `stand/`, `scripts/` and `package.json`. It runs only on `coder@coding` and in CI.
 
-- The whole stand: `scripts/stand.sh`.
-- A group: `scripts/stand.sh core`, or several directories and files at once.
-- One scenario: `scripts/stand.sh core/05-questions.web.test.ts`.
-- A batch of the CI matrix: `scripts/stand.sh --batch 2/3`; `--record` writes the durations of the passed scenarios into `stand/durations.json`.
+Every scenario `stand/<area>/<name>.<driver>.test.ts` runs in its own container of the image `node-builder` with tmux, `MS_STAND_JOBS` of them at once, 4 by default.
 
-`MS_IMAGE`, `MS_CACHE_DIR`, `MS_PI_URL` and `MS_SUBAGENTS_URL` work as for `scripts/integration.sh`, `MS_WEB_URL` replaces pi-web. `MS_STAND_TIMEOUT` limits one scenario, 900 s by default. `MS_STAND_DIR` names a new directory that keeps the prefix and the logs; otherwise a temporary one is removed at the end.
+- `bulge` of `golang/` runs the whole stand as three jobs, from the root of the repository. `bulge pack` prints the path of the tarball and is repeated after every change of `src/`:
+
+  ```bash
+  export BULGE_PACKAGE=mega-slam
+  bulge deps && bulge pack && (
+    failed=0
+    for target in post post-stand-2 post-stand-3; do
+      BULGE_TARGET="${target}" bulge test || failed=1
+    done
+    exit "${failed}"
+  )
+  ```
+
+- Chosen scenarios run by the script itself, which takes the directory of `bulge deps` and that path:
+
+  ```bash
+  export BULGE_DEPS_DIR=.bulge/deps/mega-slam
+  export BULGE_TARBALL='<path>'
+  pi-dev/mega-slam/scripts/stand.sh core
+  ```
+
+Arguments of the script select the scenarios:
+
+- The whole stand: no arguments.
+- A group: `core`, or several directories and files at once.
+- One scenario: `core/05-questions.web.test.ts`.
+- A batch of the CI matrix: `--batch 2/3`; `--record` writes the durations of the passed scenarios into `stand/durations.json`.
+
+Without the tarball or one of `pi.tgz`, `subagents.tgz` and `web.tgz` the stand stops with code 2. `BULGE_CACHE_DIR` names the cache, `~/.cache/bulge` by default, with the npm cache in its `npm/`. `MS_IMAGE` replaces `ghcr.io/megalomania428/node-builder:latest`, the image under tmux.
+
+`MS_STAND_TIMEOUT` limits one scenario, 900 s by default. `MS_STAND_DIR` names a new directory that keeps the prefix and the logs; otherwise a temporary one is removed at the end. On a signal the stand removes its containers first, for 25 seconds at most.
 
 The directory of the stand, `MS_STAND_DIR` or the temporary one, takes at most 67 characters of letters, digits and `._/+-`: the socket of pi-web lies up to 40 bytes deeper within the 107 of a Unix socket path. A run of more than 100 scenarios takes one character less for each digit of its last index past two and stops with code 2 after the prepare step otherwise. `MS_STAND_JOBS` takes a positive integer. Otherwise the stand stops with code 2.
 
@@ -431,13 +458,23 @@ A scenario file holds its body or calls a body several scenarios share in `helpe
 
 ## Build, tests and linters
 
-The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi. `scripts/check.sh` runs every check in the image `ghcr.io/megalomania428/node-builder:latest`, see `AGENTS.md` in the repository root.
+The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi.
 
-- `npm run typecheck` – `tsc -p tsconfig.json`;
-- `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
-- `scripts/integration.sh` – `node --test` of `test/integration/` on the Pi and `pi-subagents` of their releases with the provider stub; `npm run test:integration` alone lacks their paths;
-- `scripts/stand.sh` – the stand, see «Stand» above;
-- `npm run lint` – `ts-standard`;
-- `npm pack` – the tarball, named by `scripts/check.sh` as the release or draft asset, see the root `README.md`.
+`build.yaml` is the recipe of the package for `bulge`: the image, the releases of Pi, `pi-subagents` and pi-web it is tested on, and the test jobs.
+
+- `scripts/check.sh`, the job `pre` – `npm ci`, then the type check, the tests and the linter below;
+  - `npm run typecheck` – `tsc -p tsconfig.json`;
+  - `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
+  - `npm run lint` – `ts-standard`;
+- `scripts/integration.sh`, the job `pre-integration` – `node --test` of `test/integration/` on Pi and `pi-subagents` of `bulge deps` with the provider stub; `npm run test:integration` alone lacks their paths;
+- `scripts/stand.sh`, the jobs `post`, `post-stand-2` and `post-stand-3` – the stand, see «Stand» above;
+- `bulge pack` – the tarball, named as the release or draft asset, see the root `README.md`.
+- The jobs `pre` and `pre-integration` run in the image on the work tree, after `bulge deps`:
+
+  ```bash
+  BULGE_PACKAGE=mega-slam bulge deps
+  BULGE_PACKAGE=mega-slam BULGE_TARGET=pre bulge test
+  BULGE_PACKAGE=mega-slam BULGE_TARGET=pre-integration bulge test
+  ```
 
 The library runs `git` and `flock`; the diffs of attachments come from the `diff` package.
