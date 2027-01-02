@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cspell:ignore ABRT Acquire Containerfile containerfile endgroup mktemp
+# cspell:ignore ABRT Acquire containerfile endgroup mktemp
 # cspell:ignore pipefail Retries sessiond subagents userns XXXXXX
 # Runs the stand of the package: the scenarios of stand/ on the tarball BULGE_TARBALL with
 # the dependencies of BULGE_DEPS_DIR. Arguments and variables: "Stand" in README.md.
@@ -104,22 +104,11 @@ fi
 label=mega-slam-stand-${GITHUB_RUN_ID:-$$}-${RANDOM}
 echo "stand: ${work}, containers ${label}-*"
 names=("${label}-prepare" "${label}-record")
-# The removal repeats until it succeeds with no podman client left: a signal may come
-# before a client has created its container. bulge kills the step 30 s after the signal.
-# Containers that may remain fail the run.
+# bulge kills the step 30 s after the signal. Containers that may remain fail the run.
 cleanup() {
-  local end=$((SECONDS + 25)) left clients clean=0
+  local clean=0
   trap '' INT QUIT ABRT TERM
-  while left=$((end - SECONDS)) && [[ ${left} -gt 0 ]]; do
-    clients=$(jobs -rp)
-    if timeout --signal=KILL "${left}" \
-      podman rm --force --ignore --time 0 "${names[@]}" >/dev/null 2>&1 &&
-      [[ -z ${clients} ]]; then
-      clean=1
-      break
-    fi
-    sleep 0.2
-  done
+  remove_containers "$((SECONDS + 25))" "${names[@]}" && clean=1
   [[ -n ${MS_STAND_DIR:-} ]] || rm -rf -- "${work}"
   [[ ${clean} -eq 1 ]] && return
   echo "stand: containers ${label}-* may remain" >&2
@@ -128,16 +117,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT QUIT ABRT TERM
 
-pull() {
-  local attempt
-  for attempt in 1 2 3 4; do
-    podman pull --quiet "${image}" >/dev/null && return 0
-    [[ ${attempt} -lt 4 ]] && sleep 5
-  done
-  podman image exists "${image}"
-}
-# tmux is built into the stand image, so no scenario goes to the Debian mirror. As a file
-# of the tree the Containerfile would pass for a product image with the image linters.
+# tmux is built into the stand image, so no scenario goes to the Debian mirror.
 containerfile="FROM ${image}
 RUN apt-get update -o Acquire::Retries=3 && apt-get install -y \\
   --no-install-recommends -o Acquire::Retries=3 tmux && apt-get clean && \\
@@ -145,12 +125,8 @@ RUN apt-get update -o Acquire::Retries=3 && apt-get install -y \\
 "
 hash=$(printf '%s' "${containerfile}" | sha256sum) || exit 1
 tag=localhost/mega-slam-stand:${hash:0:12} # DevSkim: ignore DS162092
-build() {
-  mkdir -p "${work}/image" && printf '%s' "${containerfile}" >"${work}/Containerfile" &&
-    podman build --quiet -t "${tag}" -f "${work}/Containerfile" "${work}/image" >/dev/null
-}
-run_step pull pull
-run_step image build
+run_step pull pull_image "${image}"
+run_step image build_image "${tag}" "${containerfile}" "${work}"
 
 # No container sees src/ and node_modules of the work tree.
 common=(--rm --init --userns=keep-id -v "${here}/stand:${here}/stand"
@@ -159,27 +135,9 @@ common=(--rm --init --userns=keep-id -v "${here}/stand:${here}/stand"
   -v "${npm_cache}:${npm_cache}" -v "${work}:${work}" -w "${here}"
   -e MS_STAND_WORK="${work}" -e MS_STAND_JOBS="${parallel}"
   -e npm_config_cache="${npm_cache}/npm")
-run_container() {
-  local time_limit=$1 name=$2 code=0
-  shift 2
-  # The function runs in the background. The trap keeps its shell alive after a signal
-  # to remove a container that the client has created meanwhile.
-  trap : INT QUIT ABRT TERM
-  # --foreground keeps the client in the group of the script: a signal to it reaches both.
-  timeout --foreground --kill-after=30 "${time_limit}" \
-    podman run --name "${name}" "${common[@]}" "$@" || code=$?
-  # A hung removal ends in 20 s: the cleanup at the exit repeats it by the name.
-  timeout --signal=KILL 20 podman rm --force --ignore --time 0 "${name}" >/dev/null 2>&1
-  return "${code}"
-}
-# A signal interrupts wait at once, while a foreground command delays the trap.
-await_container() {
-  run_container "$@" &
-  wait "$!"
-}
 mkdir -p "${work}/home" "${work}/runs" "${work}/logs" || exit 1
 args=(--batch "${batch}" "${selectors[@]}")
-run_step prepare await_container 0 "${label}-prepare" --network=host \
+run_step prepare await_container 0 "${label}-prepare" "${common[@]}" --network=host \
   -v "${deps}:${deps}:ro" -v "${tarball}:${tarball}:ro" -e MS_STAND_INSIDE=prepare \
   -e BULGE_DEPS_DIR="${deps}" -e BULGE_TARBALL="${tarball}" \
   -e HOME="${work}/home" -e TMPDIR="${work}/home" "${tag}" \
@@ -212,7 +170,7 @@ launch() {
   mkdir -p "${home}"
   start=$(date +%s)
   # With a loopback alone parallel ports cannot collide and the internet is out of reach.
-  run_container "${limit}" "${label}-${n}" --network=none \
+  run_container "${limit}" "${label}-${n}" "${common[@]}" --network=none \
     -e MS_STAND_INSIDE=scenario -e MS_STAND_PREFIX="${work}/prefix" \
     -e MS_STAND_SCENARIO="${here}/stand/${path}" \
     -e HOME="${home}" -e TMPDIR="${home}" "${tag}" \
@@ -255,7 +213,7 @@ for n in "${!scenarios[@]}"; do
   fi
 done
 if [[ ${record} -eq 1 ]]; then
-  run_step record await_container 0 "${label}-record" --network=none \
+  run_step record await_container 0 "${label}-record" "${common[@]}" --network=none \
     -e MS_STAND_INSIDE=record -e HOME="${work}/home" -e TMPDIR="${work}/home" "${tag}" \
     bash "${here}/scripts/stand.sh"
 fi

@@ -5,7 +5,9 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { commitProject, commitRunDir } from '../src/commit.ts'
 import { InvalidArgumentError, StepFailedError } from '../src/errors.ts'
-import { git, initRepo, tempDir, write } from './helpers.ts'
+import {
+  addSubmodule, git, initRepo, moveSubmodule, tempDir, write
+} from './helpers.ts'
 const root = await tempDir()
 after(async () => { await rm(root, { recursive: true, force: true }) })
 // Signing would fail: commits must not sign whatever the repository asks for.
@@ -88,6 +90,50 @@ void test('the project commit takes paths literally, not as patterns', async () 
   await commitProject(main, 'only the route', ['[id].tsx'])
   assert.deepEqual(committed(main), ['[id].tsx'])
   assert.equal(git(main, 'status', '--porcelain'), ' M i.tsx')
+})
+for (const paths of [[], ['sub']]) {
+  void test(`a lone submodule move is committed, paths: ${paths.length}`, async () => {
+    const main = await initRepo(join(root, `move-${paths.length}`))
+    await addSubmodule(main)
+    await moveSubmodule(main)
+    await commitProject(main, 'move', paths)
+    assert.equal(git(main, 'rev-parse', 'HEAD:sub'),
+      git(join(main, 'sub'), 'rev-parse', 'HEAD'))
+    assert.equal(git(main, 'status', '--porcelain', '--ignore-submodules=none'), '')
+  })
+}
+void test('the project commit takes only the submodules of its paths', async () => {
+  const main = await initRepo(join(root, 'two'))
+  for (const path of ['one', 'two']) {
+    await addSubmodule(main, 'gitmodules', path)
+    await moveSubmodule(main, path)
+  }
+  await commitProject(main, 'only one', ['one'])
+  assert.equal(git(main, 'rev-parse', 'HEAD:one'),
+    git(join(main, 'one'), 'rev-parse', 'HEAD'))
+  assert.equal(git(main, 'rev-parse', 'HEAD:two'), git(main, 'rev-parse', 'HEAD~:two'))
+  assert.equal(git(main, 'rev-parse', ':two'), git(main, 'rev-parse', 'HEAD~:two'))
+})
+void test('a changed file outside the sparse checkout does not stop the commit',
+  async () => {
+    const main = await initRepo(join(root, 'sparse'), { 'in/a': 'a\n', 'out/b': 'b\n' })
+    git(main, 'sparse-checkout', 'set', 'in')
+    await write(join(main, 'out', 'b'), 'changed\n')
+    await write(join(main, 'in', 'a'), 'a 2\n')
+    await commitProject(main, 'inside')
+    assert.deepEqual(committed(main), ['in/a'])
+  })
+
+void test('ignored files in place of a removed submodule stay out', async () => {
+  const main = await initRepo(join(root, 'replaced'), { '.gitignore': '*.secret\n' })
+  await addSubmodule(main)
+  git(main, 'rm', '-q', '--cached', 'sub')
+  await rm(join(main, 'sub'), { recursive: true })
+  await write(join(main, 'sub', 'plain.txt'), 'plain\n')
+  await write(join(main, 'sub', 'a.secret'), 'secret\n')
+  await commitProject(main, 'replace')
+  assert.deepEqual(git(main, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n'),
+    ['.gitignore', '.gitmodules', 'sub/plain.txt'])
 })
 void test('bad messages, paths and work trees are refused', async () => {
   const main = await signingRepo('project2')

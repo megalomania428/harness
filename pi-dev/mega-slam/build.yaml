@@ -23,6 +23,10 @@ tests:
       - name: integration
         steps:
           - bash scripts/integration.sh
+      - name: new-git
+        host: true
+        steps:
+          - bash scripts/new-git.sh
   post:
     host: true
     timeout: 20

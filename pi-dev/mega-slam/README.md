@@ -19,6 +19,9 @@ Files the functions write appear only complete: the content goes to a hidden `.m
 - `snapshotTree` – the tree hash of the work tree state without touching its index, HEAD or refs, and without the configuration of the user and the system (`snapshot.sh`).
   - `snapshot.sh` honours that configuration and inherited `GIT_*` variables such as `GIT_DIR`, which every git call of `snapshotTree` drops, so any of them can make the hashes differ.
   - Without that configuration there is no `safe.directory`, so a work tree of another owner is refused, and no filters such as Git LFS run, so their files enter the tree as they are.
+  - A moved submodule counts whatever its `ignore` in `.gitmodules`, where `snapshot.sh` misses it with `ignore = all` on newer git, such as 2.55.
+  - A plain directory in place of a submodule counts as the old commit of the submodule, and its files do not enter the tree.
+  - A moved submodule outside the sparse checkout whose directory is on disk fails the snapshot with the message of git, and `commitProject` too unless its paths leave the submodule out.
 - `writeReviewBundle` – `git diff --stat` and `git diff -U10` between two trees, computed in a temporary bare repository without any configuration (`review-bundle.sh`).
 - `manifest`, `baseHashes`, `writeReplaceDiff`, `writeChanges` – manifests, base hashes and diffs of spec attachments (`spec-files.sh`).
   - The diffs come from the `diff` package, not from GNU `diff`: three lines of context, only the `---` and `+++` headers and `/dev/null` for a missing side.
@@ -29,6 +32,7 @@ Files the functions write appear only complete: the content goes to a hidden `.m
 - `commitRunDir` and `commitProject` – a commit of only the run directory to the specs repository and the final project commit, unsigned, by the author of the git configuration (`commit-specs.sh`, `commit-project.sh`).
   - `commitRunDir` also refuses `.` and `..` components in the run directory path, which the script lets through.
   - `commitProject` takes paths literally, where the script lets git read `*`, `?` and `[` in them as patterns.
+  - `commitProject` commits a moved submodule whatever its `ignore`, even as the only change.
 
 Errors are `ToolkitError` subclasses with the distinction of the exit codes of the scripts: `InvalidArgumentError` for code 2, `DirtyWorkTreeError` for code 3 and `StepFailedError` for any other failure.
 
@@ -467,14 +471,18 @@ The package ships its TypeScript sources: Pi loads them as they are, so there is
   - `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
   - `npm run lint` – `ts-standard`;
 - `scripts/integration.sh`, the job `pre-integration` – `node --test` of `test/integration/` on Pi and `pi-subagents` of `bulge deps` with the provider stub; `npm run test:integration` alone lacks their paths;
+- `scripts/new-git.sh`, the job `pre-new-git` – `npm ci` and `npm test` with git from Debian sid, while `pre` has the git of `node-builder`;
+  - the script runs on the host, builds its image anew each time and removes it at the end or on a signal;
+  - the job fails when that git is not newer than the one of `node-builder`, and `MS_IMAGE` replaces `node-builder`;
 - `scripts/stand.sh`, the jobs `post`, `post-stand-2` and `post-stand-3` – the stand, see «Stand» above;
 - `bulge pack` – the tarball, named as the release or draft asset, see the root `README.md`.
-- The jobs `pre` and `pre-integration` run in the image on the work tree, after `bulge deps`:
+- The jobs `pre` and `pre-integration` run in the image and `pre-new-git` on the host, all on the work tree after `bulge deps`:
 
   ```bash
   BULGE_PACKAGE=mega-slam bulge deps
   BULGE_PACKAGE=mega-slam BULGE_TARGET=pre bulge test
   BULGE_PACKAGE=mega-slam BULGE_TARGET=pre-integration bulge test
+  BULGE_PACKAGE=mega-slam BULGE_TARGET=pre-new-git bulge test
   ```
 
 The library runs `git` and `flock`; the diffs of attachments come from the `diff` package.

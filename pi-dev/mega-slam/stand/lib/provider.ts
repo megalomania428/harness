@@ -1,4 +1,4 @@
-// cspell:ignore DS137138 inquiry mktemp NOSYSTEM relim subagents toolCall toolUse XXXXXX
+// cspell:ignore DS137138 inquiry relim subagents toolCall toolUse
 // cspell:ignore инспекции Перепроверка ревью Регламент регламента Спека спека спеки
 // cspell:ignore аунд доработчик
 // The provider of the stand: scripted replies for the agents of a regulation run. The
@@ -441,21 +441,14 @@ function finalStep (text: string, kind: string): {
     name: review[2]
   }
 }
-// The tree hash command of the report template, run in the worktree of the project.
-// cspell:disable-next-line
-const TREE = String.raw`sh -c '` + [
-  String.raw`for v in $(env | sed -n "s/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p"); do unset "$v"` +
-    '; done',
-  'export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1',
-  'i=$(mktemp -d "$(git rev-parse --absolute-git-dir)/mega-slam-snapshot-XXXXXX") ' +
-    '|| exit 1',
-  'export GIT_INDEX_FILE=$i/index',
-  'g="git -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null"',
-  '$g read-tree HEAD && $g add -A && $g write-tree',
-  'r=$?',
-  'rm -rf "$i"',
-  "exit $r'"
-].join('; ')
+// The tree hash command of the report template, as the assignment gives it.
+function treeCommand (text: string): string {
+  const found = [...text.matchAll(/печатает команда `([^`]+)`/g)]
+  if (found.length !== 1) {
+    throw new Error(`${found.length} tree hash commands in the assignment, not one`)
+  }
+  return found[0][1]
+}
 // The executor copies the attachments of the spec into the worktree. Kind
 // "no-log-first": the first turn writes a report without logs; the turn after the
 // return of the regulation writes both logs, the second one with the tree hash, and
@@ -478,7 +471,7 @@ function executorStep (text: string, kind: string): { cmd: string, report: strin
   }
   const cmd = `mkdir -p "${logs}" && ` +
     `printf 'stand host\\nstand\\nrc=0\\n' > "${logs}/01-stand.log" && ` +
-    `tree=$(cd "${wt}" && ${TREE}) && ` +
+    `tree=$(${treeCommand(text)}) && ` +
     `printf 'stand host\\ntree=%s\\nrc=0\\n' "$tree" > "${logs}/02-full-check.log" && ` +
     `printf '# report\\n- ${logs}/01-stand.log\\n- ${logs}/02-full-check.log\\n' ` +
     `> "${report}"`
@@ -501,8 +494,7 @@ function fixerStep (text: string): { cmd: string, report: string } {
 function fullCheckStep (text: string): { cmd: string, report: string } {
   const report = match(text, `(${PATH}report-executor-\\d\\d\\.md)`)[1]
   const logs = match(text, `(${PATH}logs-executor-\\d\\d)`)[1]
-  const wt = pathIn(text, /в worktree `([^`]+)`/)
-  const cmd = `mkdir -p "${logs}" && tree=$(cd "${wt}" && ${TREE}) && ` +
+  const cmd = `mkdir -p "${logs}" && tree=$(${treeCommand(text)}) && ` +
     `printf 'stand host\\ntree=%s\\nrc=0\\n' "$tree" > "${logs}/01-full-check.log" && ` +
     `printf '# check report\\n' > "${report}"`
   return { cmd, report }
