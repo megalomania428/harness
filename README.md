@@ -40,6 +40,6 @@ When a pull request changes the `version` of a package, update that package's `T
 - `mega-slam`:
 
   ```bash
-  git checkout master && git pull; TAG4REL='mega-slam-v0.1.0'
+  git checkout master && git pull; TAG4REL='mega-slam-v0.1.1'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
