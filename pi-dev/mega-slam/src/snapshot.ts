@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { StepFailedError } from './errors.ts'
 import {
-  HASH_RE, ISOLATED_CONFIG, cleanEnv, gitText, requireWorkTreeRoot
+  HASH_RE, ISOLATED_CONFIG, addAll, cleanEnv, gitText, requireWorkTreeRoot
 } from './git.ts'
 import { requireAbsoluteDir } from './paths.ts'
 // Git reads the default ignore and attributes files of the user even without a global
@@ -23,7 +23,7 @@ export async function snapshotTree (workTree: string): Promise<string> {
     const env = cleanEnv({ ...ISOLATED_CONFIG, GIT_INDEX_FILE: join(tmp, 'index') })
     const options = { cwd: workTree, env }
     await gitText([...NO_USER_FILES, 'read-tree', 'HEAD'], options)
-    await gitText([...NO_USER_FILES, 'add', '-A'], options)
+    await addAll(options, NO_USER_FILES)
     const hash = await gitText([...NO_USER_FILES, 'write-tree'], options)
     if (!HASH_RE.test(hash)) throw new StepFailedError(`bad tree hash: ${hash}`)
     return hash

@@ -10,6 +10,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
 source "${here}/scripts/common.sh"
 
 cd "${here}" || exit 1
+run_step versions print_versions
 run_step npm-ci npm ci --ignore-scripts --no-audit --no-fund
 run_step typecheck npm run typecheck
 run_step test npm test

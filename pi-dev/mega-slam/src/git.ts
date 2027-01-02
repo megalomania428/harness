@@ -1,4 +1,4 @@
-// cspell:ignore toplevel NOSYSTEM
+// cspell:ignore toplevel NOSYSTEM pathspecs
 import { spawn } from 'node:child_process'
 import { realpath } from 'node:fs/promises'
 import { InvalidArgumentError, StepFailedError } from './errors.ts'
@@ -68,6 +68,22 @@ export async function gitText (
   args: readonly string[], options: GitOptions
 ): Promise<string> {
   return trimOutput((await gitChecked(args, options)).stdout).toString('utf8')
+}
+// Stages the pathspecs, or everything without them. Newer git, such as 2.55, skips in
+// add -A a moved submodule that .gitmodules ignores. Only submodules on disk get -f: a
+// sparse checkout also leaves other paths differing.
+export async function addAll (
+  options: GitOptions, config: readonly string[] = [], paths: readonly string[] = []
+): Promise<void> {
+  await gitText([...config, 'add', '-A', '--', ...paths], options)
+  const skipped = await gitChecked([...config, 'diff-files',
+    '--ignore-submodules=dirty', '--raw', '-z', '--', ...paths], options)
+  // Records are pairs of metadata and path; mode 160000 on both sides is a submodule.
+  const fields = skipped.stdout.toString('utf8').split('\0')
+  const names = fields.filter((_, at) =>
+    at % 2 === 1 && fields[at - 1].startsWith(':160000 160000 '))
+  if (names.length === 0) return
+  await gitText([...config, '--literal-pathspecs', 'add', '-f', '--', ...names], options)
 }
 // Copies the environment without inherited GIT_* variables, which would point git at
 // another repository, index or configuration, and adds the given variables.

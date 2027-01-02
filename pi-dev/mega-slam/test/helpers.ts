@@ -1,6 +1,6 @@
-// cspell:ignore NOSYSTEM
+// cspell:ignore NOSYSTEM pathspecs
 import { execFileSync } from 'node:child_process'
-import fsp, { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
+import fsp, { appendFile, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -32,6 +32,24 @@ export async function initRepo (
   git(dir, 'add', '-A')
   git(dir, 'commit', '-q', '-m', 'initial')
   return dir
+}
+// Commits a submodule with ignore=all, set in .gitmodules or in the config of the
+// repository.
+export async function addSubmodule (
+  workTree: string, where: 'gitmodules' | 'config' = 'gitmodules', path = 'sub'
+): Promise<void> {
+  await initRepo(join(workTree, path), { 'inside.txt': 'one\n' })
+  const ignore = where === 'gitmodules' ? '\tignore = all\n' : ''
+  await appendFile(join(workTree, '.gitmodules'),
+    `[submodule "${path}"]\n\tpath = ${path}\n\turl = ./${path}\n${ignore}`)
+  git(workTree, '--literal-pathspecs', 'add', '.gitmodules', path)
+  git(workTree, 'commit', '-q', '-m', 'add a submodule')
+  if (where === 'config') git(workTree, 'config', `submodule.${path}.ignore`, 'all')
+}
+export async function moveSubmodule (workTree: string, path = 'sub'): Promise<void> {
+  const sub = join(workTree, path)
+  await write(join(sub, 'inside.txt'), 'two\n')
+  git(sub, 'commit', '-q', '-a', '-m', 'move')
 }
 // Runs the body with environment variables set and restores them afterwards.
 export async function withEnv (
