@@ -1,5 +1,6 @@
 // cspell:ignore subagents
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -10,6 +11,7 @@ import type { Question } from '../src/core/questions.ts'
 import type { PeerReply } from '../src/core/rpc.ts'
 import type { ChannelHost, RunController } from '../src/core/run.ts'
 import type { Stage } from '../src/core/stage.ts'
+import type { RunState } from '../src/core/state.ts'
 import { buildRun, type BuildOptions, type BuiltRun } from './run-builder.ts'
 import { holdFs, tempDir, withEnv } from './helpers.ts'
 const QUESTIONS: Question[] = [{
@@ -467,9 +469,13 @@ void test('a refused change cancels nothing beside a question closed meanwhile',
     gateCommands(controller, () => undefined, () => { changing = true })
     const saves: Array<ReturnType<typeof holdFs>> = []
     let written = ''
-    const holdSave = (): ReturnType<typeof holdFs> => {
+    // Closed controllers of earlier tests may still save their runs: only a save of
+    // this run that binds the session is held.
+    const holdSave = (session: string): ReturnType<typeof holdFs> => {
       const hold = holdFs('rename', ([from, to]) => {
-        if (!to.endsWith('state.json')) return false
+        if (to !== join(built.runDir, 'state.json')) return false
+        const saved = JSON.parse(readFileSync(from, 'utf8')) as RunState
+        if (saved.coordinator?.sessionId !== session) return false
         written = from
         return true
       })
@@ -489,12 +495,12 @@ void test('a refused change cancels nothing beside a question closed meanwhile',
       const closed = askOf('Вопросы 1')?.runId ?? ''
       const open = askOf('Вопросы 2')
       assert.ok(open !== undefined)
-      const applied = holdSave()
+      const applied = holdSave('old')
       result.open()
       await until(applied.held)
       const refused = assert.rejects(command('new'), /состояние прогона не записано/)
       await until(() => changing)
-      const change = holdSave()
+      const change = holdSave('new')
       applied.open()
       await until(change.held)
       assert.deepEqual(cancels(), [], 'nothing is cancelled before the save')

@@ -1,13 +1,13 @@
 import { isAbsolute } from 'node:path'
 import { InvalidArgumentError, StepFailedError } from './errors.ts'
-import { gitText, requireWorkTreeRoot, runGit } from './git.ts'
+import { addAll, gitText, requireWorkTreeRoot, runGit } from './git.ts'
 import { envDefault, isRealDirectory, requireAbsoluteDir, stripSlash } from './paths.ts'
 import { DEFAULT_SPECS_REPO } from './run-dir.ts'
 const RUN_PATH_RE = /^([^/]+\/){2}([^/]+\/)?[0-9]{8}-[0-9]{2}-[a-z0-9-]+$/
 // Components that would lead the path out of its place in the specs repository.
 const DOT_PARTS = new Set(['.', '..'])
 export interface CommitRunDirOptions {
-  // The specs repository: SPECS_REPO or /workspace/vscode/raven/man4llm by default.
+  // The specs repository: SPECS_REPO or /workspace/vscode/agent/man4llm by default.
   specsRepo?: string
 }
 function pathspec (paths: readonly string[]): string[] {
@@ -16,7 +16,8 @@ function pathspec (paths: readonly string[]): string[] {
 async function hasStagedChanges (
   cwd: string, paths: readonly string[]
 ): Promise<boolean> {
-  const run = await runGit(['diff', '--cached', '--quiet', ...pathspec(paths)], { cwd })
+  const run = await runGit(['diff', '--cached', '--quiet', '--ignore-submodules=none',
+    ...pathspec(paths)], { cwd })
   if (run.code === 0 || run.code === 1) return run.code === 1
   throw new StepFailedError(`git diff --cached failed in ${cwd}: ${run.stderr.trim()}`)
 }
@@ -72,7 +73,7 @@ export async function commitProject (
   }
   // Paths are taken as they are: [id].tsx is not a pattern that also matches i.tsx.
   const literal = paths.map((path) => `:(literal)${path}`)
-  await gitText(['add', '-A', ...pathspec(literal)], { cwd: workTree })
+  await addAll({ cwd: workTree }, [], literal)
   if (!await hasStagedChanges(workTree, literal)) {
     throw new StepFailedError('nothing to commit')
   }

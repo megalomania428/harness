@@ -5,13 +5,13 @@ import { InvalidArgumentError, StepFailedError } from './errors.ts'
 import { gitText, isMainWorkTree } from './git.ts'
 import { lockDir } from './lock.ts'
 import { envDefault, isDirectory } from './paths.ts'
-export const DEFAULT_SPECS_REPO = '/workspace/vscode/raven/man4llm'
+export const DEFAULT_SPECS_REPO = '/workspace/vscode/agent/man4llm'
 const NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/
 const LAST_NUMBER = 99
 export interface RunDirOptions {
   // Any directory of the main work tree of the project.
   mainDir: string
-  // The specs repository: SPECS_REPO or /workspace/vscode/raven/man4llm by default.
+  // The specs repository: SPECS_REPO or /workspace/vscode/agent/man4llm by default.
   specsRepo?: string
   slug: string
   topic?: string

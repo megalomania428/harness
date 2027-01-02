@@ -1,6 +1,6 @@
 {
   "name": "@raven428/mega-slam",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run regulation of the mega-slam refinement pipeline for Pi",
   "keywords": [
     "pi-package"
@@ -11,7 +11,7 @@
     "src"
   ],
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=24.0.0"
   },
   "repository": {
     "type": "git",
@@ -25,7 +25,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test \"test/*.test.ts\"",
+    "test": "node test/run.ts",
     "test:integration": "node --test \"test/integration/*.test.ts\"",
     "lint": "ts-standard"
   },

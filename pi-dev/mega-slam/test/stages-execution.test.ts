@@ -553,8 +553,10 @@ async function fixBy (run: ExecutionRun, n: number): Promise<void> {
     result: 'fix',
     fix_spec_path: await writeFix(run, n),
     complexity: 'simple',
-    feedback: 'недочёт'
+    feedback: 'недочёт',
+    valve: 'README.md, запуски 01 и 02'
   })
+  assert.ok((await ledger(run.built)).includes('клапан – README.md, запуски 01 и 02'))
 }
 // A run at the check of the first executor run by the architect.
 async function checked (): Promise<ExecutionRun> {

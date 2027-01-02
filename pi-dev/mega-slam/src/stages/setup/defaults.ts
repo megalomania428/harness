@@ -10,9 +10,8 @@ const SOL = 'openai-codex/gpt-6.2-sol'
 const TERRA = 'openai-codex/gpt-6.1-terra'
 const LUNA = 'openai-codex/gpt-6-luna'
 const HAIKU = 'anthropic/claude-haiku-5-5'
-// The roles of SKILL.md of the skill variants at the source commit of trace.json; the
-// variants 03, 05 and 06 share them, 04 runs the executor at high. The two more
-// experts are the choice of the task of the regulation core.
+// The variants 03, 05 and 06 share the roles, 04 runs the executor at high. The two
+// more experts are the choice of the task of the regulation core.
 const ROLES: Omit<Record<ModelRole, ModelChoice[]>, 'architect'> = {
   scout: [choice(SONNET, 'medium'), choice(SOL, 'medium'), choice(TERRA, 'max')],
   reviewer: [choice(LUNA, 'max'), choice(TERRA, 'medium'), choice(HAIKU, 'high'),

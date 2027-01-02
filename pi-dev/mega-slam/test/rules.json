@@ -1,0 +1,4773 @@
+{
+  "$comment": "cspell:ignore CRLF NN академии версионируются доработчик доработчика кейсы коммит коммита коммиты перепроверка перепроверки перепроверку промптом ревью ревьюер ревьюера ревьюерам ревьюеров ревьюером скаут скаутам скауты сниппетами спек спека спеке спеки спекой bytewise доработчиком доработчику коммитер коммитит коммитится неединственное неотслеживаемыми подсессий подсессиям ревьюеру скилла спеку",
+  "rules": [
+    {
+      "id": "R001",
+      "text": "Ответ агента – последний блок json сообщения по схеме задания, до него не больше строки сути",
+      "templates": [
+        {
+          "file": "common/answer.md",
+          "roles": [
+            "moderator",
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R002",
+      "text": "Поля ответа строго по схеме и с абсолютными путями, ответ не по схеме возвращается на исправление",
+      "templates": [
+        {
+          "file": "common/answer.md",
+          "roles": [
+            "moderator",
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R003",
+      "text": "Вопрос человеку агент передаёт последним блоком json с questions, регламент показывает его и записывает ответы в decisions.md",
+      "templates": [
+        {
+          "file": "common/answer.md",
+          "roles": [
+            "moderator",
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R004",
+      "text": "Архитектор спрашивает, сводит факты, пишет спеки, разбирает замечания и проверяет результат чтением, а прогоном управляет регламент",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R005",
+      "text": "Архитектор не правит код проекта и не запускает проверок, тестов, симуляций и прототипов",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R006",
+      "text": "Факты, прецеденты и историю прогонов архитектор сам не ищет, а запрашивает у инспекции",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R007",
+      "text": "Архитектор сам читает только строки из отчётов инспекции для сверки, diff и отчёты ролей",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R008",
+      "text": "Пока пользователь на месте, развилки решает он, после его ухода – архитектор, кроме закрытого списка случаев для вопроса",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection.test.ts",
+          "name": "three research rounds without questions mark the human away"
+        },
+        {
+          "file": "stages-spec-review-limits.test.ts",
+          "name": "the count of rounds without questions crosses the threshold both ways"
+        }
+      ]
+    },
+    {
+      "id": "R009",
+      "text": "Указания и решения пользователя архитектор не отменяет и не сужает, отступает от контракта, только когда иного решения нет",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R010",
+      "text": "Из прецедентов побеждает свежий, при близких датах – прецедент того же проекта",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R011",
+      "text": "Решение против инструкций проекта или на спорном толковании отмечается в ответе и проходит консультацию редакции",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-consult.test.ts",
+          "name": "a consultation asks each reviewer for its own file"
+        },
+        {
+          "file": "stages-spec-review-consult.test.ts",
+          "name": "the arguments go to the architect once every reviewer answered"
+        }
+      ]
+    },
+    {
+      "id": "R012",
+      "text": "Решение без пользователя записывается в autonomous-decisions.md с вопросом и основанием",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R013",
+      "text": "Развилки выстраиваются в дерево: решение порождает зависящие от него",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R014",
+      "text": "В раунд вопросов входят все, чьи предпосылки уже решены, зависимые ждут следующего раунда",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R015",
+      "text": "У вопроса есть номер, варианты с объяснением и рекомендация с причиной и пометкой о прецеденте",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R016",
+      "text": "Раунд вопросов – файл с блоком json в форме ask_user, показывает его и записывает ответы регламент",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection.test.ts",
+          "name": "the architect asks the human and leaves with the checked spec"
+        }
+      ],
+      "stand": [
+        "stand/inspection/architect-1-ask.tui.test.ts",
+        "stand/inspection/architect-2-ask.web.test.ts"
+      ]
+    },
+    {
+      "id": "R017",
+      "text": "Отправленные вопросы не повторяются, кроме целиком пропущенного раунда, а оставленные без ответа остаются открытыми",
+      "templates": [
+        {
+          "file": "common/architect.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R018",
+      "text": "Консультация собирает доводы, а не голоса",
+      "templates": [
+        {
+          "file": "common/consult-rules.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-consult.test.ts",
+          "name": "the arguments go to the architect once every reviewer answered"
+        }
+      ],
+      "stand": ["stand/inspection/architect-3-consult.tui.test.ts"]
+    },
+    {
+      "id": "R019",
+      "text": "Консультант пишет одну строку за решение или против него, по существу и без оценки авторов",
+      "templates": [
+        {
+          "file": "common/consult-rules.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R020",
+      "text": "Довод консультации записывается в файл по пути из задания",
+      "templates": [
+        {
+          "file": "common/consult-rules.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R021",
+      "text": "Файлы проекта лежат только в worktree прогона, свои файлы роли – в каталоге прогона по путям задания",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R022",
+      "text": "Команды проекта явно адресуют worktree или его копию",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R023",
+      "text": "Пути к файлам абсолютные, файлы проекта меняются только внутри worktree",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R024",
+      "text": "Основную рабочую копию и общие копии внешних репозиториев роли не трогают",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R025",
+      "text": "Зависимости ставятся только в worktree, его копиях и разрешённых заданием или проектом каталогах",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R026",
+      "text": "Запуски идут по правилам окружения и проекта, прямые указания пользователя о них действуют дословно и не шире названного",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R027",
+      "text": "Репозитории GitHub изучаются по локальным клонам, больше гигабайта – удалённо",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R028",
+      "text": "Роль работает одна и других агентов не запускает",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R029",
+      "text": "Артефакты передаются путями, из каталога прогона читаются только названные в задании файлы",
+      "templates": [
+        {
+          "file": "common/env.md",
+          "roles": [
+            "architect",
+            "scout",
+            "reviewer",
+            "executor",
+            "fixer",
+            "expert"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "R030",
+      "text": "Исполнитель выполняет одобренную спеку, исправления после финального ревью и полную проверку",
+      "templates": [
+        {
+          "file": "common/executor.md",
+          "roles": ["executor"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "the executor gets the approved spec, its answer a snapshot"
+        }
+      ],
+      "stand": [
+        "stand/execution/final-review-1.tui.test.ts",
+        "stand/execution/final-review-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R031",
+      "text": "Эксперт один раз проверяет весь итог после одобрения редакцией и перепроверяет свои CRIT",
+      "templates": [
+        {
+          "file": "common/expert.md",
+          "roles": ["expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the academy follows the quorum of the reviewers in files of its own"
+        }
+      ]
+    },
+    {
+      "id": "R032",
+      "text": "Эксперт отвечает файлом замечаний, плана или перепроверки и ответом по схеме",
+      "templates": [
+        {
+          "file": "common/expert.md",
+          "roles": ["expert"]
+        }
+      ]
+    },
+    {
+      "id": "R033",
+      "text": "Итог проверяется по task.md, decisions.md и autonomous-decisions.md, а соответствие спеке вторично",
+      "templates": [
+        {
+          "file": "common/final-review.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R034",
+      "text": "Первый полный раунд финального ревью проверяет весь контракт и каждый пункт deferred.md на коде",
+      "templates": [
+        {
+          "file": "common/final-review.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R035",
+      "text": "Отчёт роли открывается после своего прохода по diff и сверяется с diff и логами",
+      "templates": [
+        {
+          "file": "common/final-review.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R036",
+      "text": "На финальном ревью правила тестов – критерии проверки",
+      "templates": [
+        {
+          "file": "common/final-review.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R037",
+      "text": "Доработчик исправляет недоделки исполнителя по спеке исправлений",
+      "templates": [
+        {
+          "file": "common/fixer.md",
+          "roles": ["fixer"]
+        }
+      ]
+    },
+    {
+      "id": "R038",
+      "text": "Модератор предлагает настройку, причины простоя и сообщение коммита, решает и выполняет регламент",
+      "templates": [
+        {
+          "file": "common/moderator.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R039",
+      "text": "Модератор не меняет файлов проекта и прогона и не запускает агентов",
+      "templates": [
+        {
+          "file": "common/moderator.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R040",
+      "text": "Перепроверяются только перечисленные замечания, diff – указатель на исправленное, остальное смотреть можно",
+      "templates": [
+        {
+          "file": "common/recheck-rules.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "a recheck file gives a mark for each listed remark"
+        }
+      ],
+      "stand": [
+        "stand/spec-review/next-step-1-full-round.tui.test.ts",
+        "stand/spec-review/next-step-2-full-round.web.test.ts"
+      ]
+    },
+    {
+      "id": "R041",
+      "text": "В файле перепроверки по строке ADDRESSED или NOT ADDRESSED на замечание, затем новые замечания",
+      "templates": [
+        {
+          "file": "common/recheck-rules.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "a recheck file gives a mark for each listed remark"
+        }
+      ],
+      "stand": [
+        "stand/spec-review/next-step-1-full-round.tui.test.ts",
+        "stand/spec-review/next-step-2-full-round.web.test.ts"
+      ]
+    },
+    {
+      "id": "R042",
+      "text": "Сломанное свойство и новый сценарий внутри его области – NOT ADDRESSED с исходной тяжестью",
+      "templates": [
+        {
+          "file": "common/recheck-rules.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R043",
+      "text": "На понижение или отклонение CRIT автор отвечает ADDRESSED или DISPUTED с контраргументом",
+      "templates": [
+        {
+          "file": "common/recheck-rules.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a lowered CRIT waits for its author"
+        }
+      ]
+    },
+    {
+      "id": "R044",
+      "text": "Отметки и новые замечания перепроверки записываются в файл по пути из задания",
+      "templates": [
+        {
+          "file": "common/recheck-rules.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R045",
+      "text": "Тяжесть сверяется с определением, а не с меткой автора, изменение – с причиной",
+      "templates": [
+        {
+          "file": "common/remark-decisions.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R046",
+      "text": "Каждое замечание принимается или отклоняется с причиной, область сужается один раз и не уже договорённого с пользователем",
+      "templates": [
+        {
+          "file": "common/remark-decisions.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-decisions.test.ts",
+          "name": "a final answer decides every open, accepted and disputed remark"
+        }
+      ]
+    },
+    {
+      "id": "R047",
+      "text": "У принятого замечания есть свойство и область для criteria.md, INFO применяется по усмотрению архитектора",
+      "templates": [
+        {
+          "file": "common/remark-decisions.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "accepted decisions and a new version reach the base and criteria.md"
+        }
+      ],
+      "stand": [
+        "stand/spec-review/decisions-1-accept.tui.test.ts",
+        "stand/spec-review/decisions-2-accept.web.test.ts"
+      ]
+    },
+    {
+      "id": "R048",
+      "text": "Сценарий внутри области свойства – повтор, вне области – самостоятельное замечание, прежняя запись не расширяется",
+      "templates": [
+        {
+          "file": "common/remark-decisions.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R049",
+      "text": "После двух исправлений одного свойства ищется общая причина и исправляется механизм, локальная правка – с обоснованием",
+      "templates": [
+        {
+          "file": "common/remark-decisions.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-limits.test.ts",
+          "name": "the third fix of a property has to name the common cause"
+        }
+      ]
+    },
+    {
+      "id": "R050",
+      "text": "Решение по замечанию, которое отступает от инструкций или опирается на спорное толкование, отмечается для консультации",
+      "templates": [
+        {
+          "file": "common/remark-decisions.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R051",
+      "text": "Решения по замечаниям – accept, reject или done с причиной, у принятого обязательны свойство и область",
+      "templates": [
+        {
+          "file": "common/remark-decisions.md",
+          "roles": ["architect"]
+        }
+      ],
+      "actions": [
+        "spec-review/architect-remarks:accept",
+        "spec-review/architect-remarks:reject",
+        "spec-review/architect-remarks:done",
+        "execution/architect-final:accept",
+        "execution/architect-final:reject",
+        "execution/architect-final:done"
+      ]
+    },
+    {
+      "id": "R052",
+      "text": "Повторному ревью даются изменение, прежние замечания с решениями и обновлённый criteria.md",
+      "templates": [
+        {
+          "file": "common/repeat-rules.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R053",
+      "text": "Повторное ревью сначала отмечает каждое прежнее замечание, затем пишет новые",
+      "templates": [
+        {
+          "file": "common/repeat-rules.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "wrong, unknown, repeated and missing marks become problems"
+        }
+      ]
+    },
+    {
+      "id": "R054",
+      "text": "Новые проблемы ищутся прежде всего в изменённом, полную картину смотреть не запрещено",
+      "templates": [
+        {
+          "file": "common/repeat-rules.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R055",
+      "text": "Повтор отклонённого замечания без нового сценария и довода не выдаётся",
+      "templates": [
+        {
+          "file": "common/repeat-rules.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R056",
+      "text": "Полный отчёт роли называет сделанное, проверки с результатами и путями логов, отклонения и сомнения",
+      "templates": [
+        {
+          "file": "common/report.md",
+          "roles": ["executor", "fixer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "a missing report, an empty one and a missing logs directory"
+        },
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "every contradiction of a turn is listed"
+        }
+      ],
+      "stand": [
+        "stand/execution/report-check-1.tui.test.ts",
+        "stand/execution/report-check-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R057",
+      "text": "Вывод каждой проверки – отдельный лог с хостом, каталогом и командой в первой строке и rc= в последней",
+      "templates": [
+        {
+          "file": "common/report.md",
+          "roles": ["executor", "fixer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "every contradiction of a turn is listed"
+        }
+      ],
+      "stand": ["stand/execution/report-check-1.tui.test.ts"]
+    },
+    {
+      "id": "R058",
+      "text": "Полная проверка пишется отдельным логом, его вторая строка – tree= с хешем дерева до неё",
+      "templates": [
+        {
+          "file": "common/report.md",
+          "roles": ["executor", "fixer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "a full check on another tree or a failed one does not count"
+        },
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "a report with its logs and a full check on the snapshot passes"
+        }
+      ],
+      "stand": [
+        "stand/execution/commit-1.tui.test.ts",
+        "stand/execution/report-check-1.tui.test.ts"
+      ]
+    },
+    {
+      "id": "R059",
+      "text": "Статус исполняющей роли – DONE, DONE_WITH_CONCERNS, NEEDS_CONTEXT или BLOCKED",
+      "templates": [
+        {
+          "file": "common/report.md",
+          "roles": ["executor", "fixer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "only DONE and DONE_WITH_CONCERNS need a log and the attachments"
+        },
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a status other than DONE reaches the architect past a queue"
+        }
+      ],
+      "actions": [
+        "execution/executor-spec:DONE",
+        "execution/executor-spec:DONE_WITH_CONCERNS",
+        "execution/executor-spec:NEEDS_CONTEXT",
+        "execution/executor-spec:BLOCKED",
+        "execution/executor-fix:DONE",
+        "execution/executor-fix:DONE_WITH_CONCERNS",
+        "execution/executor-fix:NEEDS_CONTEXT",
+        "execution/executor-fix:BLOCKED",
+        "execution/executor-check:DONE",
+        "execution/executor-check:DONE_WITH_CONCERNS",
+        "execution/executor-check:NEEDS_CONTEXT",
+        "execution/executor-check:BLOCKED",
+        "execution/fixer-fix:DONE",
+        "execution/fixer-fix:DONE_WITH_CONCERNS",
+        "execution/fixer-fix:NEEDS_CONTEXT",
+        "execution/fixer-fix:BLOCKED"
+      ]
+    },
+    {
+      "id": "R060",
+      "text": "Исполняющая роль отвечает статусом, строкой сути и путём отчёта",
+      "templates": [
+        {
+          "file": "common/report.md",
+          "roles": ["executor", "fixer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "only DONE and DONE_WITH_CONCERNS need a log and the attachments"
+        },
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a status other than DONE reaches the architect past a queue"
+        }
+      ]
+    },
+    {
+      "id": "R061",
+      "text": "Действия архитектора на исследовании – инспекция, прецеденты, вопросы, консультация и готовая спека",
+      "templates": [
+        {
+          "file": "common/research-actions.md",
+          "roles": ["architect"]
+        }
+      ],
+      "actions": [
+        "inspection/architect-start:inspect",
+        "inspection/architect-start:precedents",
+        "inspection/architect-start:ask",
+        "inspection/architect-start:consult",
+        "inspection/architect-start:spec",
+        "inspection/architect-next:inspect",
+        "inspection/architect-next:precedents",
+        "inspection/architect-next:ask",
+        "inspection/architect-next:consult",
+        "inspection/architect-next:spec"
+      ]
+    },
+    {
+      "id": "R062",
+      "text": "Ревью пишется максимально кратко, но достаточно для проверки",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R063",
+      "text": "Автор и модель проверяемого не называются и не оцениваются",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R064",
+      "text": "Ревью ищет ошибки, и у каждого замечания есть сценарий поломки из правдоподобных условий",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R065",
+      "text": "Однотипные случаи одного свойства идут одним замечанием",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R066",
+      "text": "Ревью считает решения из autonomous-decisions.md согласованными наравне с decisions.md",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R067",
+      "text": "Свойства из criteria.md – согласованный контракт: внутри области нарушение, вне области новое замечание",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R068",
+      "text": "Прежние решения и причины отклонения даются ревью одной строкой на замечание",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R069",
+      "text": "Ревью разрешены инструменты чтения и проверки, кроме запрещённых заданием",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R070",
+      "text": "Первая строка файла замечаний – вердикт, REVISE только при CRIT или WARN",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "a review with sections, BOM and CRLF gives its verdict and remarks"
+        },
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "format errors become problems with their lines"
+        },
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "the verdict must agree with the remarks and have its line"
+        }
+      ]
+    },
+    {
+      "id": "R071",
+      "text": "Замечание – одна нумерованная строка с тяжестью, местом, сценарием, свойством и областью",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "a review with sections, BOM and CRLF gives its verdict and remarks"
+        },
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "format errors become problems with their lines"
+        },
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "the verdict must agree with the remarks and have its line"
+        }
+      ]
+    },
+    {
+      "id": "R072",
+      "text": "Тяжесть определена: CRIT ломает существенный сценарий, WARN – неверное поведение или расхождение с контрактом, INFO – остальное",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R073",
+      "text": "Свойство замечания наблюдаемо, область называет входы и условия",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R074",
+      "text": "При APPROVED одна строка называет проверенные сценарии",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "the verdict must agree with the remarks and have its line"
+        }
+      ]
+    },
+    {
+      "id": "R075",
+      "text": "При BLOCKED одна строка называет недостающее",
+      "templates": [
+        {
+          "file": "common/review-protocol.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks-parse.test.ts",
+          "name": "the verdict must agree with the remarks and have its line"
+        }
+      ]
+    },
+    {
+      "id": "R076",
+      "text": "Ревьюер проверяет спеку и итог, перепроверяет свои замечания и даёт доводы на консультациях",
+      "templates": [
+        {
+          "file": "common/reviewer.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R077",
+      "text": "Ревьюер отвечает файлом по пути из задания и ответом по схеме",
+      "templates": [
+        {
+          "file": "common/reviewer.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R078",
+      "text": "Скаут ищет факты, прецеденты и историю прошлых прогонов для вопросов архитектора",
+      "templates": [
+        {
+          "file": "common/scout.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R079",
+      "text": "Скаут ничего не меняет, кроме своего файла фактов, и ничего не запускает",
+      "templates": [
+        {
+          "file": "common/scout.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R080",
+      "text": "Факты записываются со ссылками путь:строка, у «не найдено» указано, где и как искали",
+      "templates": [
+        {
+          "file": "common/scout.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R081",
+      "text": "Нарушение правил формы спеки – замечание по определениям тяжести",
+      "templates": [
+        {
+          "file": "common/spec-form-criteria.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R082",
+      "text": "Прямое указание пользователя о новых тестах или их запрет важнее правил тестов по умолчанию",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R083",
+      "text": "При изменении существующего кода тесты приводятся к новому поведению, новые не пишутся, кроме обязательной регрессии",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R084",
+      "text": "При падении теста сначала ищется причина в коде, проверки не ослабляются и тесты не отключаются",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R085",
+      "text": "Новому коду тесты пишутся по указанию пользователя, для особо сложных случаев и для регрессии",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R086",
+      "text": "Тесты проверяют наблюдаемое поведение, а не текст исходников",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R087",
+      "text": "Ошибка кода продукта, найденная ревью, покрывается тестами всех сценариев, падающими до исправления",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R088",
+      "text": "Тесты этого прогона – не код продукта: тестов на тесты и сохраняемых мутационных проверок нет",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R089",
+      "text": "Замечания к тестам этого прогона – INFO, кроме ложного прохода, ложного падения и отсутствия обязательной регрессии",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R090",
+      "text": "Финальное ревью не требует регрессионных тестов для исправлений самой спеки",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R091",
+      "text": "Отчёт называет причины падений, обоснования изменённых ожиданий и незапущенные проверки",
+      "templates": [
+        {
+          "file": "common/tests.md",
+          "roles": ["architect", "reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R092",
+      "text": "Варианты 03, 05 и 06: код пишет архитектор в спеке и вложениях, меняемые файлы читает не больше нужного",
+      "templates": [
+        {
+          "file": "common/variants/03/architect-role.md",
+          "roles": ["architect"],
+          "variants": ["03", "05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R093",
+      "text": "Вариант 03: спека исправлений описывает недоделки, способ и критерии готовности без готового кода",
+      "templates": [
+        {
+          "file": "common/variants/03/fix-spec.md",
+          "roles": ["architect"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R094",
+      "text": "Варианты 03 и 04: новый файл даётся готовым вложением с правами",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03", "04"]
+        },
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R095",
+      "text": "Варианты 03 и 04: частичная правка – сниппетами до трёх коротких пар, иначе файлом правок с точным и единственным «было»",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03", "04"]
+        },
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R096",
+      "text": "Варианты 03 и 04: полная замена – только по порогу размера и с чтением текущего файла целиком",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03", "04"]
+        },
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R097",
+      "text": "Базу, манифесты и diff полных замен вычисляет регламент, в спеке их не перечисляют",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03", "04"]
+        },
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        },
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "spec-files.test.ts",
+          "name": "the replace diff covers only files that exist in the work tree"
+        },
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a work tree moved since the review starts no executor"
+        },
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "the assignment names the diff of full replacements and spaced paths"
+        }
+      ]
+    },
+    {
+      "id": "R098",
+      "text": "Вложения копируются командой из спеки и не перепечатываются",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03", "04"]
+        },
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        },
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R099",
+      "text": "Каталоги вложений и правок версионируются со спекой, прежние не меняются",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03", "04"]
+        },
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        },
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R100",
+      "text": "Других каталогов и файлов, кроме вложений и правок, к спеке не создаётся",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03", "04"]
+        },
+        {
+          "file": "common/variants/03/spec-attachments.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        },
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R101",
+      "text": "Вариант 03: спека для слабой модели содержит решения, ответы, изменения по файлам и проверки",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-rules.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R102",
+      "text": "Вариант 03: код делится по форме применения, у одного файла одна форма",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-rules.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R103",
+      "text": "Вариант 03: изменения вне worktree описываются в тексте спеки по инструкциям проекта, готовых патчей не прикладывают",
+      "templates": [
+        {
+          "file": "common/variants/03/spec-rules.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R104",
+      "text": "Варианты 03, 05 и 06: дефект, который тесты не поймают, спека покрывает тестом проекта, доказательство падения не нужно",
+      "templates": [
+        {
+          "file": "common/variants/03/tests-spec.md",
+          "roles": ["architect", "reviewer"],
+          "variants": ["03"]
+        },
+        {
+          "file": "common/variants/05/tests-spec.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R105",
+      "text": "Вариант 04: спека задаёт, что сделать и как устроено, реализацию не пишет",
+      "templates": [
+        {
+          "file": "common/variants/04/architect-role.md",
+          "roles": ["architect"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R106",
+      "text": "Вариант 04: меняемые файлы читаются только для мест, объявлений и данных",
+      "templates": [
+        {
+          "file": "common/variants/04/architect-role.md",
+          "roles": ["architect"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R107",
+      "text": "Вариант 04: спека исправлений пишется по правилам формы и называет недоделки, места и команды подтверждения",
+      "templates": [
+        {
+          "file": "common/variants/04/fix-spec.md",
+          "roles": ["architect"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R108",
+      "text": "Варианты 04, 05 и 06: правила формы действуют для спеки и спек исправлений",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        },
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R109",
+      "text": "Вариант 04: спека пишется для исполнителя, который не видел обсуждения",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R110",
+      "text": "Вариант 04: реализацию пишет исполняющая роль, тел функций и примеров логики в спеке нет",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R111",
+      "text": "Вариант 04: на языке проекта в спеке допустимы только объявления и данные",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R112",
+      "text": "Вариант 04: алгоритм излагается шагами словами, без псевдокода",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R113",
+      "text": "Вариант 04: единственное исключение из границы – код клапана",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R114",
+      "text": "Вариант 04: место задаётся файлом и символом, неоднозначное имя уточняется соседним",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R115",
+      "text": "Вариант 04: по каждому месту – назначение, объявления, алгоритм шагами или образец",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R116",
+      "text": "Вариант 04: образец – ссылка на существующий код со словами, что взять",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R117",
+      "text": "Вариант 04: тест-кейсы описываются словами «вход или состояние – результат»",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R118",
+      "text": "Критерии готовности – наблюдаемые свойства результата с областью",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        },
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R119",
+      "text": "Вариант 04: данные даются дословно, крупные – вложениями и правками",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R120",
+      "text": "Вариант 04: место, не закрытое двумя запусками, открывает клапан – готовый код в спеке исправлений",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R121",
+      "text": "Вариант 04: код клапана помечается «вставить как есть» и даётся только для этого места",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R122",
+      "text": "Клапан называется полем valve с местом, замечанием, запусками и причиной, регламент пишет его в журнал",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "accept starts the final review on the closed base of stage 2"
+        },
+        {
+          "file": "stages-execution.test.ts",
+          "name": "return or fix settles a stopped run, then the queue goes"
+        }
+      ]
+    },
+    {
+      "id": "R123",
+      "text": "Вариант 04: вложения и правки – только для объявлений и данных",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R124",
+      "text": "Вариант 04: изменения вне worktree описываются в тексте спеки по инструкциям проекта",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R125",
+      "text": "Вариант 04: тело с логикой в спеке, кроме клапана, – замечание WARN",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R126",
+      "text": "Вариант 04: пункт с двумя прочтениями разного поведения – замечание",
+      "templates": [
+        {
+          "file": "common/variants/04/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R127",
+      "text": "Вариант 04: дефект, который тесты не поймают, спека покрывает тест-кейсом словами",
+      "templates": [
+        {
+          "file": "common/variants/04/tests-spec.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R128",
+      "text": "Вариант 05: место недоделки – файлы и строки",
+      "templates": [
+        {
+          "file": "common/variants/05/fix-place.md",
+          "roles": ["architect"],
+          "variants": ["05"]
+        }
+      ]
+    },
+    {
+      "id": "R129",
+      "text": "Варианты 05 и 06: спека исправлений пишется с кодом по правилам формы",
+      "templates": [
+        {
+          "file": "common/variants/05/fix-spec.md",
+          "roles": ["architect"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R130",
+      "text": "Варианты 05 и 06: спека исправлений называет недоделки и расхождение с требованиями",
+      "templates": [
+        {
+          "file": "common/variants/05/fix-spec.md",
+          "roles": ["architect"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R131",
+      "text": "Варианты 05 и 06: спека исправлений называет команды подтверждения, полная проверка идёт целиком",
+      "templates": [
+        {
+          "file": "common/variants/05/fix-spec.md",
+          "roles": ["architect"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R132",
+      "text": "Вариант 05: место изменения – файл и номера строк текущего состояния",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-place.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05"]
+        }
+      ]
+    },
+    {
+      "id": "R134",
+      "text": "Варианты 05 и 06: спека для слабой модели содержит решения, ответы, код по файлам и проверки",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R135",
+      "text": "Варианты 05 и 06: весь код, включая тесты и исправления, пишет архитектор, роли его применяют",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R136",
+      "text": "Варианты 05 и 06: по каждому файлу – назначение, форма и код, вложения не пересказываются",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R137",
+      "text": "Варианты 05 и 06: у одного файла одна форма",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R138",
+      "text": "Варианты 05 и 06: новый файл даётся готовым вложением с правами",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R139",
+      "text": "Варианты 05 и 06: частичная правка – сниппетами до трёх коротких пар, иначе файлом правок с точным и единственным «было»",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R140",
+      "text": "Варианты 05 и 06: полная замена – только по порогу размера и с чтением текущего файла целиком",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R141",
+      "text": "Варианты 05 и 06: комплект спеки передаётся ролям целиком",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "the assignment names the diff of full replacements and spaced paths"
+        }
+      ]
+    },
+    {
+      "id": "R142",
+      "text": "Варианты 05 и 06: изменения по инструкциям проекта описываются в тексте спеки, готовых патчей не прикладывают",
+      "templates": [
+        {
+          "file": "common/variants/05/spec-rules.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R143",
+      "text": "Вариант 06: место недоделки – файлы и символы",
+      "templates": [
+        {
+          "file": "common/variants/06/fix-place.md",
+          "roles": ["architect"],
+          "variants": ["06"]
+        }
+      ]
+    },
+    {
+      "id": "R144",
+      "text": "Вариант 06: место изменения – файл и символ, номера строк в спеку не переносятся",
+      "templates": [
+        {
+          "file": "common/variants/06/spec-place.md",
+          "roles": ["architect", "reviewer", "executor", "fixer"],
+          "variants": ["06"]
+        }
+      ]
+    },
+    {
+      "id": "R145",
+      "text": "Вердикт, отметки и замечания записываются в файл по формату, первая строка – вердикт",
+      "templates": [
+        {
+          "file": "common/verdict.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "a refused remarks file goes back to the same session"
+        }
+      ]
+    },
+    {
+      "id": "R146",
+      "text": "Ответ ревью повторяет вердикт первой строки файла и называет путь к нему",
+      "templates": [
+        {
+          "file": "common/verdict.md",
+          "roles": ["reviewer", "expert"]
+        }
+      ],
+      "actions": [
+        "spec-review/reviewer-review:APPROVED",
+        "spec-review/reviewer-review:REVISE",
+        "spec-review/reviewer-review:BLOCKED",
+        "spec-review/reviewer-repeat:APPROVED",
+        "spec-review/reviewer-repeat:REVISE",
+        "spec-review/reviewer-repeat:BLOCKED",
+        "execution/reviewer-final:APPROVED",
+        "execution/reviewer-final:REVISE",
+        "execution/reviewer-final:BLOCKED",
+        "execution/reviewer-final-repeat:APPROVED",
+        "execution/reviewer-final-repeat:REVISE",
+        "execution/reviewer-final-repeat:BLOCKED",
+        "execution/expert-final:APPROVED",
+        "execution/expert-final:REVISE",
+        "execution/expert-final:BLOCKED"
+      ]
+    },
+    {
+      "id": "R147",
+      "text": "Долгий прогон запускается отдельно от ожидания",
+      "templates": [
+        {
+          "file": "common/wait.md",
+          "roles": ["reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R148",
+      "text": "Скрипт долгого прогона пишет rc= после каждого шага и создаёт метку в конце",
+      "templates": [
+        {
+          "file": "common/wait.md",
+          "roles": ["reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R149",
+      "text": "Ожидание – цикл опроса с шагом 15 секунд под timeout, без долгого sleep",
+      "templates": [
+        {
+          "file": "common/wait.md",
+          "roles": ["reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R150",
+      "text": "Первое ожидание – не дольше 60 секунд, следующие – не дольше 222",
+      "templates": [
+        {
+          "file": "common/wait.md",
+          "roles": ["reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R151",
+      "text": "Цикл ожидания выходит по метке или ненулевому rc= и печатает хвост лога",
+      "templates": [
+        {
+          "file": "common/wait.md",
+          "roles": ["reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R152",
+      "text": "Выход ожидания по timeout не останавливает прогон и не считается ошибкой",
+      "templates": [
+        {
+          "file": "common/wait.md",
+          "roles": ["reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R153",
+      "text": "Любая внешняя команда идёт под timeout",
+      "templates": [
+        {
+          "file": "common/wait.md",
+          "roles": ["reviewer", "executor", "fixer", "expert"]
+        }
+      ]
+    },
+    {
+      "id": "R154",
+      "text": "Исполняющая роль не создаёт веток и worktree и ничего не коммитит",
+      "templates": [
+        {
+          "file": "common/worker.md",
+          "roles": ["executor", "fixer"]
+        }
+      ]
+    },
+    {
+      "id": "R155",
+      "text": "Архитектору даются отчёт, логи, diff от T0 и раунда и комплект спеки запуска",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ],
+      "stand": [
+        "stand/execution/fix-cycle-1.tui.test.ts",
+        "stand/execution/fix-cycle-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R156",
+      "text": "Регламент до архитектора сверяет отчёт, логи и вложения, проверкам спеки архитектор доверяет",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R157",
+      "text": "На проверке результата и финальном ревью пользователь считается ушедшим",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        },
+        {
+          "file": "execution/architect-final.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R158",
+      "text": "Расхождение отчёта с артефактами возвращает работу той же роли",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R159",
+      "text": "Перед доработчиком оценивается сложность, при сомнении и после неудачи простого выбирается сложный",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ],
+      "stand": [
+        "stand/execution/fix-cycle-1.tui.test.ts",
+        "stand/execution/fix-cycle-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R160",
+      "text": "Жёсткая обратная связь допустима только вместе с конкретными недочётами",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ],
+      "stand": [
+        "stand/execution/fix-cycle-1.tui.test.ts",
+        "stand/execution/fix-cycle-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R161",
+      "text": "Итог проверки результата – accept, fix со сложностью или return с расхождением",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ],
+      "stand": ["stand/execution/fix-cycle-1.tui.test.ts"],
+      "actions": [
+        "execution/architect-check:accept",
+        "execution/architect-check:fix",
+        "execution/architect-check:return"
+      ]
+    },
+    {
+      "id": "R162",
+      "text": "Обратная связь для fix называет недочёты по строке, valve – только с кодом клапана",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R163",
+      "text": "На проверке результата доступны инспекция, прецеденты и вопрос пользователю",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ],
+      "actions": [
+        "execution/architect-check:inspect",
+        "execution/architect-check:precedents",
+        "execution/architect-check:ask"
+      ]
+    },
+    {
+      "id": "R164",
+      "text": "Спорное решение на проверке результата уходит на консультацию редакции",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        }
+      ],
+      "actions": ["execution/architect-check:consult"]
+    },
+    {
+      "id": "R165",
+      "text": "Прогон на проверке результата и финальном ревью поручается исполнителю спекой исправлений",
+      "templates": [
+        {
+          "file": "execution/architect-check.md",
+          "roles": ["architect"]
+        },
+        {
+          "file": "execution/architect-final.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R166",
+      "text": "Архитектору финала даются открытые замечания с прежними решениями, свойства и diff от T0",
+      "templates": [
+        {
+          "file": "execution/architect-final.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R167",
+      "text": "Принятые замечания финала исправляет исполнитель по одной спеке на раунд, с тестами на ошибки продукта",
+      "templates": [
+        {
+          "file": "execution/architect-final.md",
+          "roles": ["architect"]
+        }
+      ],
+      "stand": [
+        "stand/execution/final-review-1.tui.test.ts",
+        "stand/execution/final-review-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R168",
+      "text": "Следующее действие финала – исправление, инспекция, прецеденты, вопрос, консультация или ничего",
+      "templates": [
+        {
+          "file": "execution/architect-final.md",
+          "roles": ["architect"]
+        }
+      ],
+      "actions": [
+        "execution/architect-final:fix",
+        "execution/architect-final:inspect",
+        "execution/architect-final:precedents",
+        "execution/architect-final:ask",
+        "execution/architect-final:consult",
+        "execution/architect-final:none"
+      ]
+    },
+    {
+      "id": "R169",
+      "text": "Полная проверка идёт целиком на текущем состоянии worktree",
+      "templates": [
+        {
+          "file": "execution/executor-check.md",
+          "roles": ["executor"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "a full check changing the tree takes a full round instead"
+        },
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "a full check on another tree or a failed one does not count"
+        }
+      ],
+      "stand": [
+        "stand/execution/commit-1.tui.test.ts",
+        "stand/execution/final-review-1.tui.test.ts"
+      ]
+    },
+    {
+      "id": "R170",
+      "text": "Полная проверка не меняет проект и пишет каждый шаг отдельным логом",
+      "templates": [
+        {
+          "file": "execution/executor-check.md",
+          "roles": ["executor"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-report.test.ts",
+          "name": "a full check on another tree or a failed one does not count"
+        }
+      ],
+      "stand": ["stand/execution/commit-1.tui.test.ts"]
+    },
+    {
+      "id": "R171",
+      "text": "Ошибки финального ревью исправляются с обязательным тестовым покрытием",
+      "templates": [
+        {
+          "file": "execution/executor-fix.md",
+          "roles": ["executor"]
+        }
+      ],
+      "stand": [
+        "stand/execution/final-review-1.tui.test.ts",
+        "stand/execution/final-review-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R172",
+      "text": "Исполнитель выполняет одобренную спеку целиком",
+      "templates": [
+        {
+          "file": "execution/executor-spec.md",
+          "roles": ["executor"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "the executor gets the approved spec, its answer a snapshot"
+        }
+      ],
+      "stand": [
+        "stand/execution/executor-run-1.tui.test.ts",
+        "stand/execution/executor-run-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R173",
+      "text": "Эксперту даются весь diff от T0 и те же файлы, что редакции",
+      "templates": [
+        {
+          "file": "execution/expert-final.md",
+          "roles": ["expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the academy follows the quorum of the reviewers in files of its own"
+        }
+      ],
+      "stand": [
+        "stand/execution/commit-1.tui.test.ts",
+        "stand/execution/final-review-1.tui.test.ts"
+      ]
+    },
+    {
+      "id": "R174",
+      "text": "Академия проверяет итог один раз и целиком",
+      "templates": [
+        {
+          "file": "execution/expert-final.md",
+          "roles": ["expert"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "an amendment after the review: executor, a full round, no academy again"
+        },
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the academy follows the quorum of the reviewers in files of its own"
+        }
+      ],
+      "stand": [
+        "stand/execution/commit-1.tui.test.ts",
+        "stand/execution/final-review-1.tui.test.ts"
+      ]
+    },
+    {
+      "id": "R175",
+      "text": "Эксперт до спек и diff записывает свой список требований и крайних случаев",
+      "templates": [
+        {
+          "file": "execution/expert-final.md",
+          "roles": ["expert"]
+        }
+      ],
+      "stand": [
+        "stand/execution/final-review-1.tui.test.ts",
+        "stand/execution/final-review-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R176",
+      "text": "Эксперту на перепроверку даются его замечания",
+      "templates": [
+        {
+          "file": "execution/expert-recheck.md",
+          "roles": ["expert"]
+        }
+      ]
+    },
+    {
+      "id": "R177",
+      "text": "Перепроверке итога даются изменение, отчёты и логи после прошлой проверки и свойства",
+      "templates": [
+        {
+          "file": "execution/expert-recheck.md",
+          "roles": ["expert"]
+        },
+        {
+          "file": "execution/reviewer-final-recheck.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "stand": [
+        "stand/execution/final-review-1.tui.test.ts",
+        "stand/execution/final-review-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R178",
+      "text": "Эксперт перепроверяет один раз, повторно академию не вызывают",
+      "templates": [
+        {
+          "file": "execution/expert-recheck.md",
+          "roles": ["expert"]
+        }
+      ],
+      "stand": ["stand/execution/final-review-1.tui.test.ts"]
+    },
+    {
+      "id": "R179",
+      "text": "Доработчику даются спека исправлений и замечания архитектора к прошлому запуску",
+      "templates": [
+        {
+          "file": "execution/fixer-fix.md",
+          "roles": ["fixer"]
+        }
+      ],
+      "stand": [
+        "stand/execution/fix-cycle-1.tui.test.ts",
+        "stand/execution/fix-cycle-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R180",
+      "text": "Модератор получает задание и сводку одобренного diff, коммит делает регламент",
+      "templates": [
+        {
+          "file": "execution/moderator-commit.md",
+          "roles": ["moderator"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "the message makes one commit, the outcome lists the decisions"
+        }
+      ],
+      "stand": ["stand/execution/commit-1.tui.test.ts"]
+    },
+    {
+      "id": "R181",
+      "text": "Модератор видит последние коммиты проекта",
+      "templates": [
+        {
+          "file": "execution/moderator-commit.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R182",
+      "text": "Сообщение коммита – одна строка в стиле проекта, без трейлеров и упоминаний моделей",
+      "templates": [
+        {
+          "file": "execution/moderator-commit.md",
+          "roles": ["moderator"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "a bad message goes back three times, then the human gives one"
+        }
+      ]
+    },
+    {
+      "id": "R183",
+      "text": "Консультации по выполненной работе даются спорное решение и файлы для ответа",
+      "templates": [
+        {
+          "file": "execution/reviewer-check-consult.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R184",
+      "text": "Консультации финала даются спорный вопрос и файлы для ответа",
+      "templates": [
+        {
+          "file": "execution/reviewer-final-consult.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R185",
+      "text": "Ревьюеру на перепроверку итога даются перечисленные замечания",
+      "templates": [
+        {
+          "file": "execution/reviewer-final-recheck.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R186",
+      "text": "Повторному финальному ревью даются изменение с прошлого ревью, отчёты и весь diff",
+      "templates": [
+        {
+          "file": "execution/reviewer-final-repeat.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "stand": ["stand/execution/final-review-1.tui.test.ts"]
+    },
+    {
+      "id": "R187",
+      "text": "Повторному финальному ревью даются прежние замечания с решениями",
+      "templates": [
+        {
+          "file": "execution/reviewer-final-repeat.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R188",
+      "text": "Финальному ревью даются diff от T0 и закрытый список файлов",
+      "templates": [
+        {
+          "file": "execution/reviewer-final.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "accept starts the final review on the closed base of stage 2"
+        }
+      ]
+    },
+    {
+      "id": "R189",
+      "text": "Ревьюер до спек и diff выписывает нумерованный список требований и крайних случаев",
+      "templates": [
+        {
+          "file": "execution/reviewer-final.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "stand": [
+        "stand/execution/final-review-1.tui.test.ts",
+        "stand/execution/final-review-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R190",
+      "text": "Вариант 03: diff от T0 читается на соответствие всему запланированному",
+      "templates": [
+        {
+          "file": "execution/variants/03/architect-check-rules.md",
+          "roles": ["architect"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R191",
+      "text": "Вариант 03: код исправлений пишет и проверяет роль, которая выполняет спеку исправлений",
+      "templates": [
+        {
+          "file": "execution/variants/03/executor-fix-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R192",
+      "text": "Вариант 03: вложения и правки этапа выполнения к исправлениям повторно не применяются",
+      "templates": [
+        {
+          "file": "execution/variants/03/executor-fix-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R193",
+      "text": "Вариант 03: исправления подтверждаются командами спеки и полной проверкой целиком",
+      "templates": [
+        {
+          "file": "execution/variants/03/executor-fix-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R194",
+      "text": "Вариант 03: вложения копируются командой, базу до запуска сверяет регламент",
+      "templates": [
+        {
+          "file": "execution/variants/03/executor-spec-apply.md",
+          "roles": ["executor"],
+          "variants": ["03"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a work tree moved since the review starts no executor"
+        }
+      ]
+    },
+    {
+      "id": "R195",
+      "text": "Вариант 03: правки применяются точной заменой, ненайденное или неединственное «было» – BLOCKED",
+      "templates": [
+        {
+          "file": "execution/variants/03/executor-spec-apply.md",
+          "roles": ["executor"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R196",
+      "text": "Вариант 03: после применения выполняются проверки спеки и записываются по правилам отчёта",
+      "templates": [
+        {
+          "file": "execution/variants/03/executor-spec-apply.md",
+          "roles": ["executor"],
+          "variants": ["03"]
+        }
+      ]
+    },
+    {
+      "id": "R197",
+      "text": "Вариант 04: diff от T0 читается по каждому пункту спеки и сверяется с разделом соответствия",
+      "templates": [
+        {
+          "file": "execution/variants/04/architect-check-rules.md",
+          "roles": ["architect"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R198",
+      "text": "Вариант 04: реализация пишется по пунктам спеки, комплекты прежних спек повторно не применяются",
+      "templates": [
+        {
+          "file": "execution/variants/04/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R199",
+      "text": "Вариант 04: объявления, данные и код клапана вставляются дословно",
+      "templates": [
+        {
+          "file": "execution/variants/04/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R200",
+      "text": "Вариант 04: неоднозначность не додумывается, роль возвращает NEEDS_CONTEXT с вариантами прочтения",
+      "templates": [
+        {
+          "file": "execution/variants/04/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R201",
+      "text": "Вариант 04: код клапана, который не встаёт или не собирается, – BLOCKED с местом",
+      "templates": [
+        {
+          "file": "execution/variants/04/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R202",
+      "text": "Вариант 04: отчёт содержит раздел соответствия пунктов, образцов, тест-кейсов и отклонений",
+      "templates": [
+        {
+          "file": "execution/variants/04/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R203",
+      "text": "Варианты 05 и 06: diff от T0 читается на соответствие запланированному и сверяется с разделом соответствия",
+      "templates": [
+        {
+          "file": "execution/variants/05/architect-check-rules.md",
+          "roles": ["architect"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R204",
+      "text": "Варианты 05 и 06: код спеки применяется без перепечатывания, комплекты прежних спек повторно не применяются",
+      "templates": [
+        {
+          "file": "execution/variants/05/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R205",
+      "text": "Варианты 05 и 06: вложения копируются командой из спеки",
+      "templates": [
+        {
+          "file": "execution/variants/05/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R206",
+      "text": "Варианты 05 и 06: правки применяются точной заменой, ненайденное или неединственное «было» – BLOCKED",
+      "templates": [
+        {
+          "file": "execution/variants/05/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R207",
+      "text": "Варианты 05 и 06: отчёт содержит раздел соответствия правок, критериев и отклонений",
+      "templates": [
+        {
+          "file": "execution/variants/05/executor-spec-apply.md",
+          "roles": ["executor", "fixer"],
+          "variants": ["05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R208",
+      "text": "Поправка пользователя доходит до архитектора",
+      "templates": [
+        {
+          "file": "setup/architect-amend.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R209",
+      "text": "После поправки прежние записи контракта остаются, действует новая с отметкой времени",
+      "templates": [
+        {
+          "file": "setup/architect-amend.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R210",
+      "text": "Работающих ревьюеров и исполнителя поправка без решения архитектора не трогает, новая спека снова идёт на ревью",
+      "templates": [
+        {
+          "file": "setup/architect-amend.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R211",
+      "text": "Ответ на поправку – ничего, новая спека, спека исправлений или остановка исполнителя",
+      "templates": [
+        {
+          "file": "setup/architect-amend.md",
+          "roles": ["architect"]
+        }
+      ],
+      "actions": [
+        "setup/architect-amend:none",
+        "setup/architect-amend:spec",
+        "setup/architect-amend:fix",
+        "setup/architect-amend:stop"
+      ]
+    },
+    {
+      "id": "R212",
+      "text": "Модератор предлагает настройку, человек подтверждает или правит её, регламент проверяет",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R213",
+      "text": "Модератор выбирает из моделей, доступных Pi, с их уровнями",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R214",
+      "text": "Типы архитектора – варианты шаблонов",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R215",
+      "text": "Модератор видит настройку по умолчанию",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R216",
+      "text": "Архитектор – одна модель, его тип задаёт форму спеки",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R217",
+      "text": "Скауты работают одновременно, точечные вопросы идут первому",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "every scout gets the inquiry and the summary names each report"
+        },
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "main goes to the first scout; a new topic compacts its session"
+        }
+      ]
+    },
+    {
+      "id": "R218",
+      "text": "В редакции не меньше двух ревьюеров, работают одновременно",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "accept starts the final review on the closed base of stage 2"
+        }
+      ]
+    },
+    {
+      "id": "R219",
+      "text": "Эксперты работают одновременно, один раз и после одобрения редакцией",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the academy follows the quorum of the reviewers in files of its own"
+        }
+      ],
+      "stand": [
+        "stand/execution/final-review-1.tui.test.ts",
+        "stand/execution/final-review-2.web.test.ts"
+      ]
+    },
+    {
+      "id": "R220",
+      "text": "У исполнителя есть запасная модель на случай ошибки лимитов",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a failed executor gives way to the next model, the last pauses"
+        }
+      ]
+    },
+    {
+      "id": "R221",
+      "text": "У доработчика два варианта, у каждого основная и запасная модель",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R222",
+      "text": "Порог простоя – от 3 до 7 минут",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R223",
+      "text": "Ответ модератора содержит тип архитектора, модели ролей с уровнями и порог простоя",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R224",
+      "text": "Слоги worktree короткие, из строчных латинских букв и цифр",
+      "templates": [
+        {
+          "file": "setup/moderator-setup.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R225",
+      "text": "Отчёты инспекции сводятся в один файл фактов со ссылкой на каждый отчёт, регламент это проверяет",
+      "templates": [
+        {
+          "file": "inspection/architect-next.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "every scout gets the inquiry and the summary names each report"
+        }
+      ],
+      "stand": [
+        "stand/inspection/scouts-1-rounds.tui.test.ts",
+        "stand/inspection/scouts-2-rounds.web.test.ts"
+      ]
+    },
+    {
+      "id": "R226",
+      "text": "Ответы пользователя берутся из decisions.md, вопросы без ответа остаются открытыми",
+      "templates": [
+        {
+          "file": "inspection/architect-next.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R227",
+      "text": "Спорное решение после консультации решается по существу доводов и записывается",
+      "templates": [
+        {
+          "file": "inspection/architect-next.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R228",
+      "text": "Архитектору сообщается, на месте ли пользователь",
+      "templates": [
+        {
+          "file": "inspection/architect-next.md",
+          "roles": ["architect"]
+        },
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        },
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R229",
+      "text": "Задание – task.md, решения пользователя пишет регламент, решения без него – архитектор",
+      "templates": [
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R230",
+      "text": "На исследовании проект не меняется, worktree уже подготовлен",
+      "templates": [
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R231",
+      "text": "Исследование заканчивается спекой, когда нет открытых развилок и неявных допущений",
+      "templates": [
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R232",
+      "text": "Факты, прецеденты и историю у пользователя не спрашивают, их ищет инспекция по файлу вопросов",
+      "templates": [
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R233",
+      "text": "Вопросы на полноту идут всем скаутам, точечные – основному",
+      "templates": [
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "every scout gets the inquiry and the summary names each report"
+        },
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "main goes to the first scout; a new topic compacts its session"
+        }
+      ],
+      "stand": ["stand/inspection/scouts-1-rounds.tui.test.ts"],
+      "actions": [
+        "execution/architect-check:all",
+        "execution/architect-check:main",
+        "execution/architect-final:all",
+        "execution/architect-final:main",
+        "inspection/architect-next:all",
+        "inspection/architect-next:main",
+        "inspection/architect-start:all",
+        "inspection/architect-start:main",
+        "spec-review/architect-remarks:all",
+        "spec-review/architect-remarks:main"
+      ]
+    },
+    {
+      "id": "R234",
+      "text": "Кандидатов в прецеденты ищет регламент по ключевым словам, прецеденты получаются до раунда вопросов",
+      "templates": [
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "precedents hand the candidates of the regulation to every scout"
+        }
+      ]
+    },
+    {
+      "id": "R235",
+      "text": "Во время поиска можно задать пользователю независимые вопросы",
+      "templates": [
+        {
+          "file": "inspection/architect-start.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection.test.ts",
+          "name": "answers given during the research go with its turn"
+        }
+      ],
+      "stand": ["stand/inspection/scouts-1-rounds.tui.test.ts"]
+    },
+    {
+      "id": "R236",
+      "text": "Консультации на исследовании даются спорное решение до спеки и файлы для ответа",
+      "templates": [
+        {
+          "file": "inspection/reviewer-consult.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R237",
+      "text": "Скауту даются файл вопросов и путь файла фактов",
+      "templates": [
+        {
+          "file": "inspection/scout-facts.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R238",
+      "text": "Скаут фактов только ищет и читает",
+      "templates": [
+        {
+          "file": "inspection/scout-facts.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R239",
+      "text": "Скаут фактов отвечает DONE или BLOCKED и строкой сути",
+      "templates": [
+        {
+          "file": "inspection/scout-facts.md",
+          "roles": ["scout"]
+        }
+      ],
+      "actions": [
+        "inspection/scout-facts:DONE",
+        "inspection/scout-facts:BLOCKED"
+      ]
+    },
+    {
+      "id": "R240",
+      "text": "Скауту прецедентов даются найденные регламентом кандидаты от новых к старым",
+      "templates": [
+        {
+          "file": "inspection/scout-precedents.md",
+          "roles": ["scout"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "precedents hand the candidates of the regulation to every scout"
+        }
+      ],
+      "stand": ["stand/inspection/scouts-3-precedents.rpc.test.ts"]
+    },
+    {
+      "id": "R241",
+      "text": "Прецеденты просматриваются без лимита, у кандидатов читается полный контекст",
+      "templates": [
+        {
+          "file": "inspection/scout-precedents.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R242",
+      "text": "У прецедента есть место, прогон, дата с источником и дословные вопрос и ответ",
+      "templates": [
+        {
+          "file": "inspection/scout-precedents.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R243",
+      "text": "Если применимого прецедента нет, пишется «не найдено» и ключевые слова",
+      "templates": [
+        {
+          "file": "inspection/scout-precedents.md",
+          "roles": ["scout"]
+        }
+      ]
+    },
+    {
+      "id": "R244",
+      "text": "Скаут прецедентов отвечает DONE или BLOCKED и строкой сути",
+      "templates": [
+        {
+          "file": "inspection/scout-precedents.md",
+          "roles": ["scout"]
+        }
+      ],
+      "actions": [
+        "inspection/scout-precedents:DONE",
+        "inspection/scout-precedents:BLOCKED"
+      ]
+    },
+    {
+      "id": "R245",
+      "text": "Архитектору даются открытые замечания к спеке с прежними решениями и принятые свойства",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R246",
+      "text": "Принятые замечания исправляет новая версия спеки, проверку выбирает регламент: CRIT и новый механизм – полный раунд, WARN – автор",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a fixed CRIT or a rewritten mechanism takes a full round"
+        },
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a fixed WARN goes to its author and to deferred.md"
+        },
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "accepted decisions and a new version reach the base and criteria.md"
+        }
+      ],
+      "stand": [
+        "stand/spec-review/decisions-1-accept.tui.test.ts",
+        "stand/spec-review/decisions-2-accept.web.test.ts"
+      ]
+    },
+    {
+      "id": "R247",
+      "text": "Новые развилки ревью решаются по правилам вопросов, недостающие факты ищет инспекция",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R248",
+      "text": "Прогон для решения по замечанию поручается редакции",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "run goes to the reviewers of the round and its results to the architect"
+        }
+      ]
+    },
+    {
+      "id": "R249",
+      "text": "Следующее действие по замечаниям – новая спека, прогон, инспекция, прецеденты, вопрос или ничего",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ],
+      "actions": [
+        "spec-review/architect-remarks:spec",
+        "spec-review/architect-remarks:run",
+        "spec-review/architect-remarks:inspect",
+        "spec-review/architect-remarks:precedents",
+        "spec-review/architect-remarks:ask",
+        "spec-review/architect-remarks:none"
+      ]
+    },
+    {
+      "id": "R250",
+      "text": "Решение обязательно по каждому замечанию, которое его ждёт, по закрытым не принимается",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R251",
+      "text": "done ставится только принятому, reject после консультации закрывает спор",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R252",
+      "text": "После двух исправлений свойства причина решения – строка «Общая причина» заданной формы",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R253",
+      "text": "При запросе фактов, прогона и вопросов готовые решения применяются сразу, негодный ответ не применяется целиком",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R254",
+      "text": "none – только без принятых замечаний, прежняя версия спеки не переписывается",
+      "templates": [
+        {
+          "file": "spec-review/architect-remarks.md",
+          "roles": ["architect"]
+        }
+      ]
+    },
+    {
+      "id": "R255",
+      "text": "Консультации по спеке даются спорный вопрос и файлы для ответа",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-consult.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R256",
+      "text": "Ревьюеру на перепроверку спеки даются перечисленные замечания",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-recheck.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R257",
+      "text": "Перепроверке спеки даются новый комплект, изменение и принятые свойства",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-recheck.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "spec-files.test.ts",
+          "name": "changes cover the spec, its attachments and missing sides"
+        }
+      ]
+    },
+    {
+      "id": "R258",
+      "text": "Повторному ревью спеки даются новый комплект, изменение и список файлов",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-repeat.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "spec-files.test.ts",
+          "name": "changes cover the spec, its attachments and missing sides"
+        }
+      ]
+    },
+    {
+      "id": "R259",
+      "text": "Повторному ревью спеки даются прежние замечания с решениями",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-repeat.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R260",
+      "text": "Ревью спеки даются комплект и закрытый список файлов",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-review.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "the assignment names the diff of full replacements and spaced paths"
+        }
+      ]
+    },
+    {
+      "id": "R261",
+      "text": "Ревьюер до спеки и без кода записывает свой план и сравнивает с ним спеку",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-review.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "a missing plan goes back three times, then to the human"
+        }
+      ],
+      "stand": ["stand/spec-review/assignments-3-no-plan.rpc.test.ts"]
+    },
+    {
+      "id": "R262",
+      "text": "Порученный прогон даётся ревьюеру с комплектом спеки",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-run.md",
+          "roles": ["reviewer"]
+        }
+      ],
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "run goes to the reviewers of the round and its results to the architect"
+        }
+      ]
+    },
+    {
+      "id": "R263",
+      "text": "Ревьюер записывает команды, коды и вывод прогона, непроверенные отмечает",
+      "templates": [
+        {
+          "file": "spec-review/reviewer-run.md",
+          "roles": ["reviewer"]
+        }
+      ]
+    },
+    {
+      "id": "R264",
+      "text": "Варианты 03, 05 и 06: прогон применяет спеку во временном клоне worktree и удаляет его",
+      "templates": [
+        {
+          "file": "spec-review/variants/03/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["03", "05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R265",
+      "text": "Варианты 03, 05 и 06: прогон не пишет вне временного каталога, опасные команды отмечаются непроверенными",
+      "templates": [
+        {
+          "file": "spec-review/variants/03/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["03", "05", "06"]
+        }
+      ]
+    },
+    {
+      "id": "R266",
+      "text": "Каталоги из инструкций проекта для прогона готовит, передаёт и удаляет регламент",
+      "templates": [
+        {
+          "file": "spec-review/variants/03/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["03", "05", "06"]
+        },
+        {
+          "file": "spec-review/variants/04/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R267",
+      "text": "Варианты 03 и 05: ревью ищет места, где ошибётся буквальный слабый исполнитель",
+      "templates": [
+        {
+          "file": "spec-review/variants/03/reviewer-task.md",
+          "roles": ["reviewer"],
+          "variants": ["03", "05"]
+        }
+      ]
+    },
+    {
+      "id": "R268",
+      "text": "Вариант 04: прогон проверяет предпосылки спеки, спека не применяется",
+      "templates": [
+        {
+          "file": "spec-review/variants/04/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R269",
+      "text": "Вариант 04: прогон идёт во временном клоне worktree",
+      "templates": [
+        {
+          "file": "spec-review/variants/04/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R270",
+      "text": "Вариант 04: зависимости и проверки – в клоне, после прогона он удаляется",
+      "templates": [
+        {
+          "file": "spec-review/variants/04/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R271",
+      "text": "Вариант 04: запись прогона вне временного каталога подменяется его подкаталогами",
+      "templates": [
+        {
+          "file": "spec-review/variants/04/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R272",
+      "text": "Вариант 04: команды, которые затрагивают общее, не выполняются и отмечаются непроверенными",
+      "templates": [
+        {
+          "file": "spec-review/variants/04/reviewer-run-rules.md",
+          "roles": ["reviewer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R273",
+      "text": "Вариант 04: ревью ищет места, где ошибётся исполнитель без контекста обсуждения",
+      "templates": [
+        {
+          "file": "spec-review/variants/04/reviewer-task.md",
+          "roles": ["reviewer"],
+          "variants": ["04"]
+        }
+      ]
+    },
+    {
+      "id": "R274",
+      "text": "Вариант 06: ревью ищет ошибки слабого исполнителя, символ вместо строки и неточные правки",
+      "templates": [
+        {
+          "file": "spec-review/variants/06/reviewer-task.md",
+          "roles": ["reviewer"],
+          "variants": ["06"]
+        }
+      ]
+    },
+    {
+      "id": "R275",
+      "text": "Модератор узнаёт об агенте, который не делает хода дольше порога",
+      "templates": [
+        {
+          "file": "watch/moderator-idle.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R276",
+      "text": "Модератор видит сводку последних ходов агента",
+      "templates": [
+        {
+          "file": "watch/moderator-idle.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R277",
+      "text": "Модератор ищет причину простоя, открытый долгий тул простоем не считается",
+      "templates": [
+        {
+          "file": "watch/moderator-idle.md",
+          "roles": ["moderator"]
+        }
+      ]
+    },
+    {
+      "id": "R278",
+      "text": "Решение о простое – ждать, запросить подробности или прервать агента промптом",
+      "templates": [
+        {
+          "file": "watch/moderator-idle.md",
+          "roles": ["moderator"]
+        }
+      ],
+      "actions": [
+        "watch/moderator-idle:wait",
+        "watch/moderator-idle:details",
+        "watch/moderator-idle:prompt"
+      ]
+    },
+    {
+      "id": "R279",
+      "text": "Прогон начинает только команда /mega-slam, обычный ввод и открытие сессии его не начинают",
+      "tests": [
+        {
+          "file": "extension.test.ts",
+          "name": "typed text and an opened session start no run"
+        },
+        {
+          "file": "extension.test.ts",
+          "name": "a start writes task.md and ledger.md"
+        }
+      ]
+    },
+    {
+      "id": "R280",
+      "text": "Прогон не начинается, если у pi-subagents нет нужной возможности",
+      "tests": [
+        {
+          "file": "extension.test.ts",
+          "name": "a start is refused without a capability of pi-subagents"
+        }
+      ]
+    },
+    {
+      "id": "R281",
+      "text": "Свой тул ask_user регистрируется, только когда другого нет",
+      "tests": [
+        {
+          "file": "extension.test.ts",
+          "name": "the own ask_user tool is registered only without another"
+        }
+      ]
+    },
+    {
+      "id": "R282",
+      "text": "Старт записывает в каталог прогона task.md и ledger.md",
+      "tests": [
+        {
+          "file": "extension.test.ts",
+          "name": "a start writes task.md and ledger.md"
+        }
+      ]
+    },
+    {
+      "id": "R283",
+      "text": "task.md хранит задание дословно вместе с копией названного плана",
+      "tests": [
+        {
+          "file": "extension.test.ts",
+          "name": "task.md keeps the argument and an intact copy of the plan"
+        }
+      ]
+    },
+    {
+      "id": "R284",
+      "text": "Каждый этап собирает задания только из своих зарегистрированных шаблонов",
+      "tests": [
+        {
+          "file": "templates.test.ts",
+          "name": "the templates of a stage are exactly its registered assignments"
+        }
+      ]
+    },
+    {
+      "id": "R285",
+      "text": "Блок ожидания – первый раздел заданий исполнителя, доработчика, ревьюера и эксперта",
+      "tests": [
+        {
+          "file": "templates.test.ts",
+          "name": "every assignment builds in every variant with all its fields filled"
+        }
+      ]
+    },
+    {
+      "id": "R286",
+      "text": "Модели и уровни ролей по умолчанию заданы таблицей, у варианта 04 исполнитель работает на high",
+      "tests": [
+        {
+          "file": "stages-setup-defaults.test.ts",
+          "name": "the defaults follow the roles of the skill and variant 04"
+        }
+      ]
+    },
+    {
+      "id": "R287",
+      "text": "Настройка с неизвестной моделью, неподдерживаемым уровнем или повтором модели не принимается",
+      "tests": [
+        {
+          "file": "stages-setup.test.ts",
+          "name": "the checks of the code refuse what the schema lets through"
+        },
+        {
+          "file": "core-models.test.ts",
+          "name": "a model is usable when Pi knows it with credentials and the level"
+        }
+      ]
+    },
+    {
+      "id": "R288",
+      "text": "Модели роли меняются выбором Sonnet 5.5 или 5.6, у архитектора – модели сессии, Opus 5.5 или 5.6, либо вводом списка",
+      "tests": [
+        {
+          "file": "stages-setup.test.ts",
+          "name": "a Sonnet of the menu takes the place and the level of the one in the list"
+        },
+        {
+          "file": "stages-setup.test.ts",
+          "name": "the architect is picked at the level of the session"
+        },
+        {
+          "file": "stages-setup.test.ts",
+          "name": "a pick leaves the architect one model of two typed ones"
+        },
+        {
+          "file": "stages-setup.test.ts",
+          "name": "the menu hides the models Pi cannot run"
+        },
+        {
+          "file": "stages-setup.test.ts",
+          "name": "a role without one Sonnet and the last choice take a typed list"
+        }
+      ]
+    },
+    {
+      "id": "R289",
+      "text": "При отказе модели участника работа идёт с остальными, пока их хватает",
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "a reviewer the core gave up on drops out unless fewer than two remain"
+        },
+        {
+          "file": "stages-inspection-scouts.test.ts",
+          "name": "a round where every scout fails pauses the run"
+        }
+      ]
+    },
+    {
+      "id": "R290",
+      "text": "Отказ модели исполнителя передаёт работу следующей, отказ последней ставит прогон на паузу",
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a failed executor gives way to the next model, the last pauses"
+        }
+      ]
+    },
+    {
+      "id": "R291",
+      "text": "Запросы уходят всем экспертам до первого ответа",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the academy asks every expert before the first answer"
+        }
+      ]
+    },
+    {
+      "id": "R292",
+      "text": "Роль работает в своей постоянной сессии через pi-subagents",
+      "tests": [
+        {
+          "file": "core-rpc.test.ts",
+          "name": "spawn and resume are caller-owned, give the run and the session"
+        }
+      ]
+    },
+    {
+      "id": "R293",
+      "text": "Перед показом вопросы пишутся в questions-NN.md, ответы – в decisions.md дословно",
+      "tests": [
+        {
+          "file": "core-questions.test.ts",
+          "name": "questions and answers land in the run files as in the skill"
+        },
+        {
+          "file": "core-run.test.ts",
+          "name": "questions of an agent reach the human, answers its session"
+        }
+      ],
+      "stand": ["stand/core/05-questions.tui.test.ts"]
+    },
+    {
+      "id": "R294",
+      "text": "О раунде вопросов без единого ответа архитектор узнаёт отдельной пометкой",
+      "tests": [
+        {
+          "file": "stages-inspection.test.ts",
+          "name": "the architect asks the human and leaves with the checked spec"
+        }
+      ]
+    },
+    {
+      "id": "R295",
+      "text": "После порога раундов без вопросов и сообщений пользователь считается ушедшим, вопрос или поправка сбрасывает счёт",
+      "tests": [
+        {
+          "file": "stages-inspection.test.ts",
+          "name": "three research rounds without questions mark the human away"
+        },
+        {
+          "file": "stages-inspection.test.ts",
+          "name": "an amendment during the research brings the human back"
+        }
+      ]
+    },
+    {
+      "id": "R296",
+      "text": "После 33 раундов цикла регламент спрашивает человека и без разрешения не продолжает",
+      "tests": [
+        {
+          "file": "stages-spec-review-limits.test.ts",
+          "name": "the limit asks the human and the answer names the rounds"
+        },
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the limit asks before the academy; a spec of fixes counts anew"
+        }
+      ]
+    },
+    {
+      "id": "R297",
+      "text": "Итог прогона называет worktree, ветку, коммит и по строке на решение без пользователя",
+      "tests": [
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "the message makes one commit, the outcome lists the decisions"
+        }
+      ],
+      "stand": ["stand/execution/commit-1.tui.test.ts"]
+    },
+    {
+      "id": "R298",
+      "text": "Раунд редакции уходит всем ревьюерам сразу",
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "a refused remarks file goes back to the same session"
+        }
+      ],
+      "stand": ["stand/spec-review/next-step-1-full-round.tui.test.ts"]
+    },
+    {
+      "id": "R299",
+      "text": "В повторное ревью идут прежние замечания с решением, причиной, свойством и областью",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "an earlier remark comes with its property and scope"
+        }
+      ]
+    },
+    {
+      "id": "R300",
+      "text": "Изменение тяжести с причиной пишется в журнал",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "accept starts the final review on the closed base of stage 2"
+        }
+      ]
+    },
+    {
+      "id": "R301",
+      "text": "REVISE без открытых CRIT и WARN считается APPROVED",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "REVISE counts as APPROVED once its CRIT and WARN are closed"
+        }
+      ]
+    },
+    {
+      "id": "R302",
+      "text": "BLOCKED ревью сразу показывается человеку, повтор откладывает прежние файлы с суффиксом -blocked",
+      "tests": [
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "BLOCKED goes to the human, and a repeat sets the files aside"
+        }
+      ]
+    },
+    {
+      "id": "R303",
+      "text": "Пачка перепроверки увеличивает счётчик раундов цикла",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a recheck takes the fields its stage names"
+        }
+      ]
+    },
+    {
+      "id": "R304",
+      "text": "На перепроверку идут только файлы с перепроверяемыми замечаниями",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a recheck takes the fields its stage names"
+        }
+      ]
+    },
+    {
+      "id": "R305",
+      "text": "Повторная перепроверка раунда пишется в новый файл с номером попытки",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a second recheck of a round writes its own file"
+        }
+      ]
+    },
+    {
+      "id": "R306",
+      "text": "Отказавшего автора на перепроверке заменяет другой работающий ревьюер",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "an author that failed goes without the recheck"
+        }
+      ]
+    },
+    {
+      "id": "R307",
+      "text": "DISPUTED и спорное решение решает консультация без вопроса человеку",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a disputable decision and a DISPUTED mark go to a consultation"
+        }
+      ],
+      "stand": ["stand/spec-review/limits-1-disputed.tui.test.ts"]
+    },
+    {
+      "id": "R308",
+      "text": "Консультация по DISPUTED идёт без автора замечания, экспертов на консультацию не зовут",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "a rejected CRIT of the academy is consulted and answered by its expert"
+        }
+      ],
+      "stand": ["stand/spec-review/limits-1-disputed.tui.test.ts"]
+    },
+    {
+      "id": "R309",
+      "text": "Одобрение – больше половины APPROVED у двух и более работающих ревьюеров без открытых замечаний",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "half of the approvals is no quorum"
+        },
+        {
+          "file": "stages-spec-review.test.ts",
+          "name": "a reviewer the core gave up on drops out unless fewer than two remain"
+        }
+      ]
+    },
+    {
+      "id": "R310",
+      "text": "Каталог прогона – владелец, проект, тема, день с номером и имя в репозитории спек",
+      "tests": [
+        {
+          "file": "run-dir.test.ts",
+          "name": "the first run of the day is 01 under owner/repo/topic"
+        },
+        {
+          "file": "run-dir.test.ts",
+          "name": "the next number follows the largest run directory of the day"
+        }
+      ]
+    },
+    {
+      "id": "R311",
+      "text": "Репозиторий спек по умолчанию – /workspace/vscode/agent/man4llm, SPECS_REPO его заменяет",
+      "tests": [
+        {
+          "file": "run-dir.test.ts",
+          "name": "the specs repository has a fixed default"
+        },
+        {
+          "file": "run-dir.test.ts",
+          "name": "without specsRepo the run goes to SPECS_REPO"
+        }
+      ]
+    },
+    {
+      "id": "R312",
+      "text": "Имя и тема прогона – строчная латиница, цифры и дефисы, связанный worktree не принимается",
+      "tests": [
+        {
+          "file": "run-dir.test.ts",
+          "name": "bad short names and topics are refused"
+        },
+        {
+          "file": "run-dir.test.ts",
+          "name": "a linked worktree is refused, a non-repository fails the step"
+        }
+      ]
+    },
+    {
+      "id": "R313",
+      "text": "Файлы ролей называются этапом, двузначным номером и моделью",
+      "tests": [
+        {
+          "file": "stages-spec-review-consult.test.ts",
+          "name": "a consultation asks each reviewer for its own file"
+        },
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "accept starts the final review on the closed base of stage 2"
+        }
+      ]
+    },
+    {
+      "id": "R314",
+      "text": "Журнал начинается заголовком и только дописывается, по строке на событие",
+      "tests": [
+        {
+          "file": "core-ledger.test.ts",
+          "name": "the ledger is a header and a line per event"
+        }
+      ]
+    },
+    {
+      "id": "R315",
+      "text": "Открытый заново прогон продолжается с записанного места и сделанного не повторяет",
+      "tests": [
+        {
+          "file": "core-run.test.ts",
+          "name": "a reopened regulation waits for a running agent and asks an idle one again"
+        }
+      ],
+      "stand": ["stand/core/12-restart.rpc.test.ts"]
+    },
+    {
+      "id": "R316",
+      "text": "Сбой шага не оставляет следов и не считается результатом",
+      "tests": [
+        {
+          "file": "core-run.test.ts",
+          "name": "a stage handler that fails leaves none of its effects"
+        }
+      ]
+    },
+    {
+      "id": "R317",
+      "text": "Worktree и ветка создаются от HEAD основной копии, занятое имя получает суффикс",
+      "tests": [
+        {
+          "file": "worktree.test.ts",
+          "name": "names come from the branch, the syllables and the root"
+        },
+        {
+          "file": "worktree.test.ts",
+          "name": "a taken branch or directory moves both names to the next suffix"
+        }
+      ],
+      "stand": ["stand/core/01-setup.tui.test.ts"]
+    },
+    {
+      "id": "R318",
+      "text": "Отсоединённый HEAD и связанный worktree вместо основной копии не принимаются",
+      "tests": [
+        {
+          "file": "worktree.test.ts",
+          "name": "detached HEAD, linked worktrees, subdirectories and bad input are refused"
+        }
+      ]
+    },
+    {
+      "id": "R319",
+      "text": "Грязная основная копия – вопрос человеку, worktree без этих файлов – только по согласию с DIRTY в журнале",
+      "tests": [
+        {
+          "file": "core-run.test.ts",
+          "name": "a dirty main work tree needs the consent of the human"
+        }
+      ]
+    },
+    {
+      "id": "R320",
+      "text": "Путь worktree, ветка и HEAD пишутся в журнал",
+      "tests": [
+        {
+          "file": "core-run.test.ts",
+          "name": "a dirty main work tree needs the consent of the human"
+        }
+      ]
+    },
+    {
+      "id": "R321",
+      "text": "Снимок – хеш дерева с неотслеживаемыми файлами, индекс и HEAD не меняются",
+      "tests": [
+        {
+          "file": "snapshot.test.ts",
+          "name": "modified, deleted and untracked files count, ignored do not"
+        }
+      ]
+    },
+    {
+      "id": "R322",
+      "text": "Пакет ревью – stat и diff с десятью строками контекста в новом файле",
+      "tests": [
+        {
+          "file": "review-bundle.test.ts",
+          "name": "the bundle is the stat and the diff with ten lines of context"
+        },
+        {
+          "file": "review-bundle.test.ts",
+          "name": "an existing output stays and bad hashes are refused"
+        }
+      ]
+    },
+    {
+      "id": "R323",
+      "text": "Манифест вложений отсортирован, ссылки и пустые каталоги не принимаются",
+      "tests": [
+        {
+          "file": "spec-files.test.ts",
+          "name": "the manifest is sorted bytewise and escapes backslashes and CR"
+        },
+        {
+          "file": "spec-files.test.ts",
+          "name": "links, empty directories, newlines in names and empty sets are refused"
+        }
+      ]
+    },
+    {
+      "id": "R324",
+      "text": "База вложений – хеш заменяемого файла или absent",
+      "tests": [
+        {
+          "file": "spec-files.test.ts",
+          "name": "the base gives the hash of a replaced file and absent for a new one"
+        }
+      ]
+    },
+    {
+      "id": "R325",
+      "text": "Diff двух версий спеки включает вложения",
+      "tests": [
+        {
+          "file": "spec-files.test.ts",
+          "name": "changes cover the spec, its attachments and missing sides"
+        }
+      ]
+    },
+    {
+      "id": "R326",
+      "text": "Поиск прецедентов идёт от новых прогонов к старым без текущего и без учёта регистра слов",
+      "tests": [
+        {
+          "file": "precedents.test.ts",
+          "name": "runs come newest first, own ones marked, nested and excluded ones left out"
+        },
+        {
+          "file": "precedents.test.ts",
+          "name": "keywords match lines regardless of case, Cyrillic included"
+        }
+      ]
+    },
+    {
+      "id": "R327",
+      "text": "Каталог прогона коммитится отдельно от чужих изменений, без изменений коммита нет",
+      "tests": [
+        {
+          "file": "commit.test.ts",
+          "name": "a run directory is committed alone, first as add and then as update"
+        }
+      ]
+    },
+    {
+      "id": "R328",
+      "text": "Каталог прогона коммитится на выходе этапа",
+      "tests": [
+        {
+          "file": "core-run.test.ts",
+          "name": "a refused line «этап inspection: выход» leaves the next stage to continue"
+        }
+      ]
+    },
+    {
+      "id": "R329",
+      "text": "Коммит проекта берёт только названные пути или всё, без изменений – ошибка",
+      "tests": [
+        {
+          "file": "commit.test.ts",
+          "name": "the project commit takes only the given paths or all changes"
+        }
+      ]
+    },
+    {
+      "id": "R330",
+      "text": "Автор и коммитер – из настройки git, коммиты без подписи",
+      "tests": [
+        {
+          "file": "commit.test.ts",
+          "name": "a commit is by the author of the git configuration"
+        }
+      ]
+    },
+    {
+      "id": "R331",
+      "text": "Сообщение с трейлером …-by регламент не принимает",
+      "tests": [
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "a commit with a trailer made while the moderator is asked is not taken"
+        }
+      ]
+    },
+    {
+      "id": "R332",
+      "text": "Путь и SHA256 спеки пишутся в журнал до ревью",
+      "tests": [
+        {
+          "file": "stages-inspection.test.ts",
+          "name": "the architect asks the human and leaves with the checked spec"
+        }
+      ]
+    },
+    {
+      "id": "R333",
+      "text": "Исправления без полного раунда попадают в deferred.md",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a fixed WARN goes to its author and to deferred.md"
+        },
+        {
+          "file": "stages-spec-review-remarks.test.ts",
+          "name": "remarks go through decisions, marks and deferrals to the files"
+        }
+      ]
+    },
+    {
+      "id": "R334",
+      "text": "Принятые свойства попадают в criteria.md",
+      "tests": [
+        {
+          "file": "stages-spec-review-remarks.test.ts",
+          "name": "remarks go through decisions, marks and deferrals to the files"
+        }
+      ]
+    },
+    {
+      "id": "R335",
+      "text": "Исполнитель не начинает, если SHA256 спеки отличается от одобренного",
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a spec changed since its approval starts no executor"
+        }
+      ]
+    },
+    {
+      "id": "R336",
+      "text": "Исполнитель не начинает, если заменяемые файлы разошлись с diff, который видела редакция",
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "a work tree moved since the review starts no executor"
+        }
+      ]
+    },
+    {
+      "id": "R337",
+      "text": "T0 снимается до первого запуска исполнителя",
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "the executor gets the approved spec, its answer a snapshot"
+        }
+      ],
+      "stand": ["stand/execution/executor-run-1.tui.test.ts"]
+    },
+    {
+      "id": "R338",
+      "text": "После запуска собирается diff от T0, пакет раунда – от прошлой проверки",
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "the executor gets the approved spec, its answer a snapshot"
+        },
+        {
+          "file": "stages-execution.test.ts",
+          "name": "the round bundle starts at the latest check"
+        }
+      ]
+    },
+    {
+      "id": "R339",
+      "text": "Расхождение вложений после запуска записывается",
+      "tests": [
+        {
+          "file": "stages-execution.test.ts",
+          "name": "an attachment missing after the run is recorded"
+        }
+      ]
+    },
+    {
+      "id": "R340",
+      "text": "Исправленный CRIT и переписанный механизм проверяет полный раунд редакции",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a fixed CRIT or a rewritten mechanism takes a full round"
+        }
+      ]
+    },
+    {
+      "id": "R341",
+      "text": "Финальное ревью получает task.md, decisions.md, autonomous-decisions.md, criteria.md и deferred.md",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the final review gets the contract files of the run"
+        }
+      ]
+    },
+    {
+      "id": "R342",
+      "text": "Академия начинается после одобрения редакцией",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "the academy follows the quorum of the reviewers in files of its own"
+        }
+      ]
+    },
+    {
+      "id": "R343",
+      "text": "Исправленный CRIT академии один раз перепроверяет нашедший эксперт, общий для нескольких – один из них",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "a fixed CRIT of the academy gets one recheck by its expert"
+        },
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "one expert rechecks the CRIT of one criteria line two experts found"
+        }
+      ]
+    },
+    {
+      "id": "R344",
+      "text": "NOT ADDRESSED от эксперта ведёт к полному раунду без академии",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "NOT ADDRESSED of the expert leads to a full round without the academy"
+        }
+      ]
+    },
+    {
+      "id": "R345",
+      "text": "Исправленный WARN академии перепроверяет ревьюер",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "a fixed WARN of the academy goes to a reviewer"
+        }
+      ]
+    },
+    {
+      "id": "R346",
+      "text": "Отклонённый CRIT или WARN академии сразу идёт на консультацию",
+      "tests": [
+        {
+          "file": "stages-spec-review-cycle.test.ts",
+          "name": "a rejected expert CRIT or WARN is disputed by itself, an INFO is not"
+        }
+      ]
+    },
+    {
+      "id": "R347",
+      "text": "Отклонённый INFO академии ничего не держит",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "a rejected INFO of the academy holds nothing"
+        }
+      ]
+    },
+    {
+      "id": "R348",
+      "text": "Принятый INFO академии закрывается исправлением без перепроверки",
+      "tests": [
+        {
+          "file": "stages-execution-final.test.ts",
+          "name": "an accepted INFO of the academy needs no recheck"
+        }
+      ]
+    },
+    {
+      "id": "R349",
+      "text": "Полная проверка засчитывается по успешному логу с tree= одобренного снимка",
+      "tests": [
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "a check DONE without a passed log names what is missing"
+        }
+      ]
+    },
+    {
+      "id": "R350",
+      "text": "Итог – один коммит файлов одобренного diff",
+      "tests": [
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "the message makes one commit, the outcome lists the decisions"
+        },
+        {
+          "file": "stages-execution-finish.test.ts",
+          "name": "files changed before T0 and left alone stay out of the commit"
+        }
+      ],
+      "stand": ["stand/execution/commit-1.tui.test.ts"]
+    },
+    {
+      "id": "R351",
+      "text": "Правила тестов получает архитектор, который пишет спеку или спеку исправлений",
+      "tests": [
+        {
+          "file": "templates.test.ts",
+          "name": "an architect writing a spec or a fix spec gets the tests rules"
+        }
+      ]
+    },
+    {
+      "id": "R352",
+      "text": "Критерии формы получает каждое полное ревью спеки",
+      "tests": [
+        {
+          "file": "templates.test.ts",
+          "name": "every full review of a spec gets the form criteria"
+        }
+      ]
+    }
+  ],
+  "dropped": [
+    {
+      "id": "R353",
+      "text": "Имя варианта скилла",
+      "reason": "метаданные варианта скилла: в пакете вариант – запись VARIANTS в src/templates.ts, запуск – команда /mega-slam",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R354",
+      "text": "Требования скилла к окружению: PI WEB, ask_user и расширение компакта",
+      "reason": "требования окружения скилла: регламент знает только Pi и pi-subagents",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R355",
+      "text": "Скрипты скилла заменяют ручные команды git, diff и sha256sum",
+      "reason": "скрипты скилла заменены библиотекой пакета, регламент вызывает её сам, ролям скрипты не поручаются",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R356",
+      "text": "После сжатия контекста перечитываются файлы скилла",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R357",
+      "text": "Вводные строки и заголовки об области действия правил",
+      "reason": "вводная строка области действия: в пакете область задаёт то, в какие задания входит шаблон",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R358",
+      "text": "Правило ожидания не относится к подсессиям",
+      "reason": "агенты не запускают подсессий, ожидание агентов – код регламента",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R359",
+      "text": "Условный компакт выполняется перед каждой самостоятельной работой оркестратора: запуском ролей, своим разбором, переходом этапа",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R360",
+      "text": "Указание пользователя, когда спрашивать, важнее счёта раундов",
+      "reason": "сейчас не выполняется: ни шаблоны, ни код таких указаний не учитывают",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R361",
+      "text": "Ревьюеру не подсказывают, какие замечания не выдавать",
+      "reason": "свободного текста оркестратора в заданиях нет, они собираются из шаблонов",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R362",
+      "text": "Общее замечание нескольких ревьюеров перепроверяет один из них",
+      "reason": "сейчас не выполняется, D01: перепроверяет каждый автор",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R363",
+      "text": "Автор замечания не участвует в консультации по спорному решению архитектора",
+      "reason": "сейчас не выполняется, D02: исключается только автор отметки DISPUTED",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R364",
+      "text": "Каталог прогона коммитится после каждой роли, изменившей его файлы",
+      "reason": "сейчас не выполняется, D03: коммит – на выходе этапа",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R365",
+      "text": "После запуска исполнителя сверяется git status --short",
+      "reason": "сейчас не выполняется, D04: сверяются снимок, отчёт, логи и вложения",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R366",
+      "text": "Правка вложений и файлов правок после одобрения требует нового ревью",
+      "reason": "сейчас не выполняется, D09: сверяются SHA256 спеки и текстовые замены",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R367",
+      "text": "Снимок основной рабочей копии сверяется, расхождение останавливает прогон",
+      "reason": "сейчас не выполняется, D10: снимка основной копии нет",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R368",
+      "text": "Первый BLOCKED с доступным недостающим повторяется без человека",
+      "reason": "сейчас не выполняется, D12: BLOCKED сразу показывается человеку",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R369",
+      "text": "Замена отказавшего перепроверяющего считается раундом цикла",
+      "reason": "сейчас не выполняется, D13: счётчик увеличивает только пачка",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R370",
+      "text": "Решения без пользователя перечисляются при любой остановке прогона",
+      "reason": "сейчас не выполняется, D14: перечень есть только в итоге",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R371",
+      "text": "Вопрос о лимите доработки показывает оставшиеся замечания",
+      "reason": "сейчас не выполняется, D15: вопрос называет число раундов и следующий шаг",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R372",
+      "text": "Diff раунда читается целиком наравне с diff от T0",
+      "reason": "сейчас не выполняется, D16: целиком велено читать только diff от T0",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R373",
+      "text": "Исполнитель, доработчик и скаут считают решения без пользователя согласованными",
+      "reason": "сейчас не выполняется, D17: сказано только архитектору и ревью",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R374",
+      "text": "Непроверенные ревьюером команды передаются исполнителю как обязательные",
+      "reason": "сейчас не выполняется, D18: они остаются в файле результатов",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R375",
+      "text": "Манифесты вложений и правок перечисляются в спеке, чтобы её SHA256 их покрывал",
+      "reason": "по форме спеки манифесты вычисляет регламент, в спеке их не перечисляют",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R376",
+      "text": "Цикл финала идёт, пока оркестратор сам не сочтёт итог соответствующим заданию",
+      "reason": "отдельного решения архитектора нет: конец цикла задают кворум и закрытые замечания",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R377",
+      "text": "До первой версии спеки компакт не вызывается",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R378",
+      "text": "Параллельная пачка и совпавшие точки получают один компакт, ради самого ожидания он не выполняется",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R379",
+      "text": "До вызова компакта сохраняются замечания, задания и следующий шаг, каталог прогона коммитится",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R380",
+      "text": "context-state.md хранит телеметрию, порог компакта и следующий шаг",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R381",
+      "text": "Порог компакта начинается с 222222 токенов и держится между 111111 и 60% окна модели",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R382",
+      "text": "Порог повышается на 22222 токена после двух слабых сжатий подряд",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R383",
+      "text": "Порог снижается на 11111 токенов после трёх пропусков подряд, если контекст не больше 77% порога",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R384",
+      "text": "Счётчики слабых сжатий и пропусков обновляются после каждого вызова, смена порога их обнуляет",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R385",
+      "text": "Рост контекста до первой точки порог не меняет",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R386",
+      "text": "Чтение не урезается ради порога, при раннем переполнении работает автоматическое сжатие",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R387",
+      "text": "Размеры до и после сжатия берутся из результата вызова и продолжения, null не считается нулём",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R388",
+      "text": "Телеметрия каждого вызова записывается в журнал и context-state.md",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R389",
+      "text": "compact_context вызывается один в сообщении и передаёт пути, состояние и следующий шаг",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R390",
+      "text": "После пропуска сразу выполняется следующий шаг, после запуска компакта ход кончается, повтор – только в новой точке",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R391",
+      "text": "Порог выбирается динамически по окну модели и расходу прошлой работы",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R392",
+      "text": "Под следующую работу остаётся запас не меньше 20% окна, иначе уменьшается блок работы",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R393",
+      "text": "Описание варианта скилла",
+      "reason": "метаданные варианта скилла: в пакете вариант – запись VARIANTS в src/templates.ts, запуск – команда /mega-slam",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R394",
+      "text": "Скрипты скилла запускают, а не перечитывают",
+      "reason": "скрипты скилла заменены библиотекой пакета, регламент вызывает её сам, ролям скрипты не поручаются",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R395",
+      "text": "Роль получает скрипт абсолютным путём с аргументами, ненулевой код записывает в отчёт как ошибку",
+      "reason": "скрипты скилла заменены библиотекой пакета, регламент вызывает её сам, ролям скрипты не поручаются",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R396",
+      "text": "В вариантах 03 и 04 прецеденты скриптом ищет скаут, вложения сверяет и исполнитель, остальные скрипты запускает оркестратор",
+      "reason": "скрипты скилла заменены библиотекой пакета, регламент вызывает её сам, ролям скрипты не поручаются",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R397",
+      "text": "Скрипт вызывается по абсолютному пути, значения прошлых вызовов передаются ему литералами",
+      "reason": "скрипты скилла заменены библиотекой пакета, регламент вызывает её сам, ролям скрипты не поручаются",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R398",
+      "text": "В вариантах 05 и 06 прецеденты скриптом ищет скаут, вложения сверяют и исполнитель, и доработчик, остальные скрипты запускает оркестратор",
+      "reason": "скрипты скилла заменены библиотекой пакета, регламент вызывает её сам, ролям скрипты не поручаются",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R399",
+      "text": "Счётчики серий и причина последнего пропуска компакта хранятся в context-state.md",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R400",
+      "text": "В варианте 05 в context-state.md записывается и запас под следующую работу",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    },
+    {
+      "id": "R401",
+      "text": "Порог компакта меняется только правилами повышения и снижения",
+      "reason": "компакт контекста оркестратора не переносится: политику сжатия постоянных сессий задаёт регламент",
+      "date": "2027-01-02"
+    }
+  ]
+}

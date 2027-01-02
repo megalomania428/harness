@@ -24,10 +24,20 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
-      - name: check
-        run: pi-dev/mega-slam/scripts/check.sh
-      - name: integration
-        run: pi-dev/mega-slam/scripts/integration.sh
+      - name: setup go
+        uses: actions/setup-go@v7
+        with:
+          cache: false
+          check-latest: false
+          go-version-file: golang/go.mod
+      - name: go test
+        run: |
+          go -C golang mod verify
+          go -C golang build ./...
+          go -C golang vet ./...
+          go -C golang test -race -count=1 -timeout=300s ./...
+      - name: bulge check
+        run: go -C golang run ./cmd/bulge check
   linters:
     name: linters
     timeout-minutes: 11

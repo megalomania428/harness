@@ -16,7 +16,9 @@ import { executionStage } from '../src/stages/execution/index.ts'
 import { architectState } from '../src/stages/spec-review/architect.ts'
 import { cycleState } from '../src/stages/spec-review/cycle.ts'
 import type { RoundReviewer } from '../src/stages/spec-review/index.ts'
-import { git, initRepo, tempDir, withEnv, write } from './helpers.ts'
+import {
+  addSubmodule, git, initRepo, moveSubmodule, tempDir, withEnv, write
+} from './helpers.ts'
 import { MODEL, buildRun, json, validSetup, type BuiltRun } from './run-builder.ts'
 const EXECUTOR = 'executor/fake/worker:medium'
 const ARCHITECT = 'architect/fake/lead:high'
@@ -516,24 +518,6 @@ for (const file of ['README.md', 'new [1].txt', 'old.txt']) {
     await mend(run)
     run.controller.close()
   })
-}
-// A submodule with ignore=all, set in .gitmodules or in the config of the repository.
-async function addSubmodule (
-  wtDir: string, where: 'gitmodules' | 'config'
-): Promise<void> {
-  const sub = join(wtDir, 'sub')
-  await initRepo(sub, { 'inside.txt': 'one\n' })
-  const ignore = where === 'gitmodules' ? '\tignore = all\n' : ''
-  await write(join(wtDir, '.gitmodules'),
-    `[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n${ignore}`)
-  git(wtDir, 'add', '.gitmodules', 'sub')
-  git(wtDir, 'commit', '-q', '-m', 'add a submodule')
-  if (where === 'config') git(wtDir, 'config', 'submodule.sub.ignore', 'all')
-}
-async function moveSubmodule (wtDir: string): Promise<void> {
-  const sub = join(wtDir, 'sub')
-  await write(join(sub, 'inside.txt'), 'two\n')
-  git(sub, 'commit', '-q', '-a', '-m', 'move')
 }
 function gitlink (wtDir: string, rev: string): string {
   return git(wtDir, 'rev-parse', `${rev}:sub`)

@@ -12,13 +12,16 @@
 Files the functions write appear only complete: the content goes to a hidden `.mega-slam-<uuid>.tmp` next to the output, which is hard-linked in place and removed, so the output directory needs a file system with hard links. A process killed in the middle can leave that file behind, and `commitRunDir` then commits it with the run directory.
 
 - `createRunDir` – the next free run directory of the day `<owner>/<repo>/[<topic>/]<YYYYMMDD>-<NN>-<slug>` in the specs repository (`run-dir.sh`).
-  - Without `specsRepo` the repository is `SPECS_REPO` or `/workspace/vscode/raven/man4llm`, where the script takes it as an argument.
+  - Without `specsRepo` the repository is `SPECS_REPO` or `/workspace/vscode/agent/man4llm`, where the script takes it as an argument.
   - The number is chosen and the directory created under the `flock` of the parent directory, so parallel calls get different numbers; past 99 runs a day the call fails, where the script makes `-100-`.
 - `createWorktree` – the branch `<branch>-<task>` and the worktree `<root>/<repo>-<branch without - and />-<task>` from HEAD of the main work tree, with suffixes `-2`, `-3` while a name is taken (`worktree.sh`).
   - The root is `WT_ROOT` or `/workspace/jobs/wtr4sdd`. Names are taken under the same `flock` of the root as the script takes.
 - `snapshotTree` – the tree hash of the work tree state without touching its index, HEAD or refs, and without the configuration of the user and the system (`snapshot.sh`).
   - `snapshot.sh` honours that configuration and inherited `GIT_*` variables such as `GIT_DIR`, which every git call of `snapshotTree` drops, so any of them can make the hashes differ.
   - Without that configuration there is no `safe.directory`, so a work tree of another owner is refused, and no filters such as Git LFS run, so their files enter the tree as they are.
+  - A moved submodule counts whatever its `ignore` in `.gitmodules`, where `snapshot.sh` misses it with `ignore = all` on newer git, such as 2.55.
+  - A plain directory in place of a submodule counts as the old commit of the submodule, and its files do not enter the tree.
+  - A moved submodule outside the sparse checkout whose directory is on disk fails the snapshot with the message of git, and `commitProject` too unless its paths leave the submodule out.
 - `writeReviewBundle` – `git diff --stat` and `git diff -U10` between two trees, computed in a temporary bare repository without any configuration (`review-bundle.sh`).
 - `manifest`, `baseHashes`, `writeReplaceDiff`, `writeChanges` – manifests, base hashes and diffs of spec attachments (`spec-files.sh`).
   - The diffs come from the `diff` package, not from GNU `diff`: three lines of context, only the `---` and `+++` headers and `/dev/null` for a missing side.
@@ -29,6 +32,7 @@ Files the functions write appear only complete: the content goes to a hidden `.m
 - `commitRunDir` and `commitProject` – a commit of only the run directory to the specs repository and the final project commit, unsigned, by the author of the git configuration (`commit-specs.sh`, `commit-project.sh`).
   - `commitRunDir` also refuses `.` and `..` components in the run directory path, which the script lets through.
   - `commitProject` takes paths literally, where the script lets git read `*`, `?` and `[` in them as patterns.
+  - `commitProject` commits a moved submodule whatever its `ignore`, even as the only change.
 
 Errors are `ToolkitError` subclasses with the distinction of the exit codes of the scripts: `InvalidArgumentError` for code 2, `DirtyWorkTreeError` for code 3 and `StepFailedError` for any other failure.
 
@@ -39,7 +43,18 @@ Errors are `ToolkitError` subclasses with the distinction of the exit codes of t
 - An assignment is `<stage>/<role>-<task>.md`. Each stage directory belongs to the task of its stage – `setup` to 30, `inspection` to 40, `spec-review` to 50, `execution` to 60, `watch` to 70 – and `common/` to the run core of task 30.
 - `{{name}}` is a field filled from the run data. A line holding only `{{> common/<name>}}`, spaces and line endings aside, inserts a common part; `{{> variant/<name>}}` and `{{> common/variant/<name>}}` insert the part of the architect type from `variants/<variant>/` of the stage or of `common/`, named `<role>-<slot>.md` in a stage, and a variant without its own part takes the part of its parent in `VARIANTS`. Inserted files lose their title line, and every file loses its full-line HTML comments.
 - `buildAssignment` refuses missing, blank and unused data and fills `answer_schema`, where the template has it, with the JSON Schema of the answer from `<stage>/answers.ts`; `root` builds from another tree of templates. The common part `common/answer.md` asks the agent for the answer as the last `json` block of its reply; task 30 may replace that part, with or without the field. `assignmentFields` lists the data an assignment needs, `listAssignments` all assignments with their roles and answer schemas.
-- `templates/trace.json` traces every rule of `SKILL.md` and `references/*.md` of the skill variants `03`–`06` at a commit of `update-graves`. It records the number of source files and lines and a SHA256 digest of the rule segments, the line ranges of every source file, and for every rule its text, its SHA256 and where it goes: templates, a task 30–90 whose code takes it over, or the reason it is dropped. The segments follow the sources at that commit; the tests check the ranges, totals and digest, and that every template target is part of some assignment.
+- `test/rules.json` is the table of the rules of the regulation as it is now. It stays out of the tarball.
+  - A rule has a number `R001`, one phrase in Russian and its places: templates with the roles they reach, tests and scenarios of the stand. A rule of some architect types only names them in `variants`.
+  - `actions` lists the choices of the answer schemas the rule describes, as `<stage>/<assignment>:<value>`.
+  - A template marks a rule by a line `<!-- R001 -->` that the builder drops: with the indent of the text right after the text of a list item, before its nested items, or before a paragraph between blank lines.
+  - `dropped` holds the rules no longer in force with a reason and a date. Numbers are never reused.
+  - `test/rules.test.ts` checks the numbers, the places, the marks and the choices. `npm test` then checks that every named test has passed under its name, which a run of chosen files skips.
+
+To change the table:
+
+- add a rule – take the number after the largest one of both lists, name its places and mark its templates;
+- change a rule – keep its number while its subject stays, and update the phrase, the places and the marks together;
+- drop a rule – move its number and phrase to `dropped` with a reason and the date, and remove its marks; a rule that comes back gets a new number.
 
 ## Run regulation
 
@@ -54,6 +69,9 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 - `/mega-slam <task or plan path>` creates the run directory with `task.md`, `ledger.md` and `state.json`; for a plan file `task.md` keeps a copy of the plan with its SHA256.
 - The short name and the topic come from the path `<topic>/_plans/<date>-<n>-<name>.md` of a plan, otherwise from a form.
 - The model of the session becomes the model of the moderator and the default architect.
+- The form changes the models of a role by a menu or a typed list.
+  - A role with one Sonnet offers Sonnet 5.5 and 5.6 in its place at its level, the architect the model of the session, Opus 5.5 and Opus 5.6 at the level of the session; the pick is then its only model.
+  - A model Pi does not know, without a key or without that level is not offered; any other role takes the typed list at once.
 - Then the session switches to `mega-slam/none`: a stray turn reaches no real provider and is logged, and a model picked by hand is switched back.
 - Pi saves a session only once it has an answer of a model, so the binding adds an empty aborted answer of `mega-slam/none`. It reaches no provider; a reopened session keeps the run and goes back to `mega-slam/none`.
 - The moderator proposes the architect type, the models of the roles, the idle threshold and the worktree syllables. The code checks them, the human confirms or edits them by a form, and `createWorktree` makes the worktree.
@@ -414,14 +432,41 @@ A stage reaches its agents only through `StageContext`: requests, `retire`, the 
 
 ## Stand
 
-The stand runs whole regulation runs on Pi, `pi-subagents` and pi-web of the releases `scripts/releases.sh` names, with the provider stub `stand/lib/provider.ts`. Every scenario `stand/<area>/<name>.<driver>.test.ts` runs in its own container of the image `node-builder` with tmux, `MS_STAND_JOBS` of them at once, 4 by default. It runs only on `coder@coding` and in CI.
+The stand runs whole regulation runs on the tarball of the package, installed into one npm prefix with the Pi, `pi-subagents` and pi-web that `build.yaml` names, with the provider stub `stand/lib/provider.ts`. From the work tree it takes only `stand/`, `scripts/` and `package.json`. It runs only on `coder@coding` and in CI.
 
-- The whole stand: `scripts/stand.sh`.
-- A group: `scripts/stand.sh core`, or several directories and files at once.
-- One scenario: `scripts/stand.sh core/05-questions.web.test.ts`.
-- A batch of the CI matrix: `scripts/stand.sh --batch 2/3`; `--record` writes the durations of the passed scenarios into `stand/durations.json`.
+Every scenario `stand/<area>/<name>.<driver>.test.ts` runs in its own container of the image `node-builder` with tmux, `MS_STAND_JOBS` of them at once, 4 by default.
 
-`MS_IMAGE`, `MS_CACHE_DIR`, `MS_PI_URL` and `MS_SUBAGENTS_URL` work as for `scripts/integration.sh`, `MS_WEB_URL` replaces pi-web. `MS_STAND_TIMEOUT` limits one scenario, 900 s by default. `MS_STAND_DIR` names a new directory that keeps the prefix and the logs; otherwise a temporary one is removed at the end.
+- `bulge` of `golang/` runs the whole stand as three jobs, from the root of the repository. `bulge pack` prints the path of the tarball and is repeated after every change of `src/`:
+
+  ```bash
+  export BULGE_PACKAGE=mega-slam
+  bulge deps && bulge pack && (
+    failed=0
+    for target in post post-stand-2 post-stand-3; do
+      BULGE_TARGET="${target}" bulge test || failed=1
+    done
+    exit "${failed}"
+  )
+  ```
+
+- Chosen scenarios run by the script itself, which takes the directory of `bulge deps` and that path:
+
+  ```bash
+  export BULGE_DEPS_DIR=.bulge/deps/mega-slam
+  export BULGE_TARBALL='<path>'
+  pi-dev/mega-slam/scripts/stand.sh core
+  ```
+
+Arguments of the script select the scenarios:
+
+- The whole stand: no arguments.
+- A group: `core`, or several directories and files at once.
+- One scenario: `core/05-questions.web.test.ts`.
+- A batch of the CI matrix: `--batch 2/3`; `--record` writes the durations of the passed scenarios into `stand/durations.json`.
+
+Without the tarball or one of `pi.tgz`, `subagents.tgz` and `web.tgz` the stand stops with code 2. `BULGE_CACHE_DIR` names the cache, `~/.cache/bulge` by default, with the npm cache in its `npm/`. `MS_IMAGE` replaces `ghcr.io/megalomania428/node-builder:latest`, the image under tmux.
+
+`MS_STAND_TIMEOUT` limits one scenario, 900 s by default. `MS_STAND_DIR` names a new directory that keeps the prefix and the logs; otherwise a temporary one is removed at the end. On a signal the stand removes its containers first, for 25 seconds at most.
 
 The directory of the stand, `MS_STAND_DIR` or the temporary one, takes at most 67 characters of letters, digits and `._/+-`: the socket of pi-web lies up to 40 bytes deeper within the 107 of a Unix socket path. A run of more than 100 scenarios takes one character less for each digit of its last index past two and stops with code 2 after the prepare step otherwise. `MS_STAND_JOBS` takes a positive integer. Otherwise the stand stops with code 2.
 
@@ -431,13 +476,27 @@ A scenario file holds its body or calls a body several scenarios share in `helpe
 
 ## Build, tests and linters
 
-The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi. `scripts/check.sh` runs every check in the image `ghcr.io/megalomania428/node-builder:latest`, see `AGENTS.md` in the repository root.
+The package ships its TypeScript sources: Pi loads them as they are, so there is no build step besides `tsc` without output files. Plain Node does not strip types under `node_modules`, so an installed package is not importable outside Pi.
 
-- `npm run typecheck` – `tsc -p tsconfig.json`;
-- `npm test` – `node --test "test/*.test.ts"` on temporary git repositories;
-- `scripts/integration.sh` – `node --test` of `test/integration/` on the Pi and `pi-subagents` of their releases with the provider stub; `npm run test:integration` alone lacks their paths;
-- `scripts/stand.sh` – the stand, see «Stand» above;
-- `npm run lint` – `ts-standard`;
-- `npm pack` – the tarball, named by `scripts/check.sh` as the release or draft asset, see the root `README.md`.
+`build.yaml` is the recipe of the package for `bulge`: the image, the releases of Pi, `pi-subagents` and pi-web it is tested on, and the test jobs.
+
+- `scripts/check.sh`, the job `pre` – `npm ci`, then the type check, the tests and the linter below;
+  - `npm run typecheck` – `tsc -p tsconfig.json`;
+  - `npm test` – `node --test` over `test/*.test.ts` on temporary git repositories, then the names of the tests in `test/rules.json`; `npm test -- <file>` runs only that file;
+  - `npm run lint` – `ts-standard`;
+- `scripts/integration.sh`, the job `pre-integration` – `node --test` of `test/integration/` on Pi and `pi-subagents` of `bulge deps` with the provider stub; `npm run test:integration` alone lacks their paths;
+- `scripts/new-git.sh`, the job `pre-new-git` – `npm ci` and `npm test` with git from Debian sid, while `pre` has the git of `node-builder`;
+  - the script runs on the host, builds its image anew each time and removes it at the end or on a signal;
+  - the job fails when that git is not newer than the one of `node-builder`, and `MS_IMAGE` replaces `node-builder`;
+- `scripts/stand.sh`, the jobs `post`, `post-stand-2` and `post-stand-3` – the stand, see «Stand» above;
+- `bulge pack` – the tarball, named as the release or draft asset, see the root `README.md`.
+- The jobs `pre` and `pre-integration` run in the image and `pre-new-git` on the host, all on the work tree after `bulge deps`:
+
+  ```bash
+  BULGE_PACKAGE=mega-slam bulge deps
+  BULGE_PACKAGE=mega-slam BULGE_TARGET=pre bulge test
+  BULGE_PACKAGE=mega-slam BULGE_TARGET=pre-integration bulge test
+  BULGE_PACKAGE=mega-slam BULGE_TARGET=pre-new-git bulge test
+  ```
 
 The library runs `git` and `flock`; the diffs of attachments come from the `diff` package.

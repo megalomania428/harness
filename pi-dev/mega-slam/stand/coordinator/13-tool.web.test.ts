@@ -1,7 +1,7 @@
 // The stand scenario coordinator 13 in pi-web.
 import assert from 'node:assert/strict'
 import { type Web, web } from '../lib/harness.ts'
-import { QUESTIONS } from '../lib/provider.ts'
+import { QUESTIONS } from '../lib/questions.ts'
 import {
   COORDINATOR, askThenSpec, coordinatorAnswers, inspected, openPeer, reviewersHeld,
   toolResults

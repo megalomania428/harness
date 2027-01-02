@@ -1,7 +1,6 @@
 {
   "version": "0.2",
   "import": [".cspell-action.json"],
-  "words": ["earendil", "tui"],
-  "ignoreRegExpList": ["GHSA-[a-z0-9-]+"],
-  "ignorePaths": ["pi-dev/mega-slam/src/templates/trace.json"]
+  "words": ["bulge", "earendil", "tui"],
+  "ignoreRegExpList": ["GHSA-[a-z0-9-]+"]
 }

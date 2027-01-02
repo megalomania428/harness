@@ -1,51 +1,14 @@
 // cspell:ignore спека
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { cp, readFile, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { InvalidArgumentError, StepFailedError } from '../src/errors.ts'
-import { isFile } from '../src/paths.ts'
 import {
   ANSWER_FIELD, ROLES, STAGES, TEMPLATES_ROOT, VARIANTS, assignmentFields,
   buildAssignment, listAssignments, renderTemplate, templateFiles
 } from '../src/templates.ts'
 import { tempDir, write } from './helpers.ts'
-// A range of source lines: a unit with its id or, without one, lines outside any rule.
-type Segment = [number, number, string?]
-interface SourceFile {
-  variant: string
-  path: string
-  lines: number
-  segments: Segment[]
-}
-interface Target {
-  template?: string
-  task?: string
-  note?: string
-  dropped?: string
-}
-interface Unit {
-  id: string
-  sha256: string
-  text: string
-  targets: Target[]
-}
-interface Trace {
-  source: {
-    repo: string
-    dir: string
-    commit: string
-    files: number
-    lines: number
-    segments_sha256: string
-  }
-  files: SourceFile[]
-  units: Unit[]
-}
-const trace: Trace = JSON.parse(
-  await readFile(join(TEMPLATES_ROOT, 'trace.json'), 'utf8'))
-const units = new Map(trace.units.map((unit) => [unit.id, unit]))
 // The fixed values of an answer schema: the actions, results and decisions to pick from.
 function constants (schema: unknown): string[] {
   if (Array.isArray(schema)) return schema.flatMap(constants)
@@ -69,7 +32,6 @@ async function filled (stage: string, name: string, variant: string): Promise<st
   const data = Object.fromEntries(fields.map((field) => [field, `<${field}>`]))
   return await buildAssignment({ stage, name, variant, data })
 }
-const TASKS = ['30', '40', '50', '60', '70', '80', '90']
 // The roles that run long commands get the wait block as the first section.
 const WAITING = ['executor', 'fixer', 'reviewer', 'expert']
 const waitTitle = (await readFile(join(TEMPLATES_ROOT, 'common', 'wait.md'), 'utf8'))
@@ -179,99 +141,6 @@ void test('cycles, missing inserts and stray braces fail the step', async () => 
     await assert.rejects(
       renderTemplate({ root: tree, stage: 'watch', name, variant: '06', data: {} }),
       StepFailedError, name)
-  }
-})
-void test('trace segments cover each source file from the first line to the last', () => {
-  assert.match(trace.source.commit, /^[0-9a-f]{40}$/)
-  const variants = VARIANTS.map((variant) => variant.id)
-  const keys = new Set<string>()
-  for (const file of trace.files) {
-    const key = `${file.variant} ${file.path}`
-    assert.ok(!keys.has(key), key)
-    keys.add(key)
-    assert.ok(variants.includes(file.variant), key)
-    let next = 1
-    for (const [start, end, id] of file.segments) {
-      assert.equal(start, next, `${key}:${start}`)
-      assert.ok(end >= start, `${key}:${start}`)
-      if (id !== undefined) {
-        const unit = units.get(id)
-        assert.ok(unit !== undefined, id)
-        assert.equal(unit.text.split('\n').length - 1, end - start + 1, `${key}:${start}`)
-      }
-      next = end + 1
-    }
-    assert.equal(next - 1, file.lines, key)
-  }
-  // A lost file entry leaves the rest consistent; only the recorded totals show it.
-  assert.equal(trace.files.length, trace.source.files)
-  assert.equal(trace.files.reduce((sum, file) => sum + file.lines, 0), trace.source.lines)
-  // A rule turned into a gap keeps every range whole; only the digest of the units shows
-  // it. The segments follow the sources at the commit, so only a new commit renews it.
-  const listing = trace.files.flatMap((file) => file.segments
-    .filter((segment) => segment[2] !== undefined)
-    .map((segment) => [file.variant, file.path, ...segment].join(' ') + '\n'))
-  assert.equal(createHash('sha256').update(listing.join('')).digest('hex'),
-    trace.source.segments_sha256)
-})
-void test('each trace unit matches its hash, occurs in a source and has existing targets',
-  async () => {
-    assert.equal(units.size, trace.units.length)
-    const used = new Set(trace.files.flatMap((file) => file.segments)
-      .map((segment) => segment[2]))
-    for (const unit of trace.units) {
-      assert.ok(unit.text.endsWith('\n'), unit.id)
-      assert.equal(createHash('sha256').update(unit.text).digest('hex'), unit.sha256,
-        unit.id)
-      assert.ok(used.has(unit.id), unit.id)
-      assert.ok(unit.targets.length > 0, unit.id)
-      for (const target of unit.targets) {
-        const keys = target.task !== undefined ? 2 : 1
-        assert.equal(Object.keys(target).length, keys, unit.id)
-        if (target.template !== undefined) {
-          assert.ok(target.template.endsWith('.md'), unit.id)
-          assert.ok(await isFile(join(TEMPLATES_ROOT, target.template)), target.template)
-        } else if (target.task !== undefined) {
-          assert.ok(TASKS.includes(target.task), unit.id)
-          assert.ok((target.note ?? '') !== '', unit.id)
-        } else {
-          assert.ok((target.dropped ?? '') !== '', unit.id)
-        }
-      }
-    }
-  })
-void test('each template target of the trace is part of some assignment', async () => {
-  const used = new Map<string, Set<string>>()
-  for (const { id: variant } of VARIANTS) {
-    const files = new Set<string>()
-    for (const { stage, name } of listAssignments()) {
-      const ref = { root: TEMPLATES_ROOT, stage, name, variant }
-      for (const file of await templateFiles(ref)) files.add(file)
-    }
-    used.set(variant, files)
-  }
-  const all = new Set([...used.values()].flatMap((files) => [...files]))
-  const sources = new Map<string, Set<string>>()
-  for (const file of trace.files) {
-    for (const segment of file.segments) {
-      const id = segment[2]
-      if (id === undefined) continue
-      sources.set(id, (sources.get(id) ?? new Set<string>()).add(file.variant))
-    }
-  }
-  for (const unit of trace.units) {
-    const templates = unit.targets.flatMap(({ template }) =>
-      template === undefined ? [] : [template])
-    for (const template of templates) {
-      assert.ok(all.has(template), `${unit.id} ${template}`)
-    }
-    // A rule of a variant reaches the assignments of that variant, not only of another.
-    if (templates.length === 0) continue
-    for (const variant of sources.get(unit.id) ?? []) {
-      const files = used.get(variant) ?? new Set<string>()
-      const where = `${unit.id} ${variant}`
-      assert.ok(templates.some((template) => files.has(template)), where)
-    }
   }
 })
 void test('an architect writing a spec or a fix spec gets the tests rules', async () => {

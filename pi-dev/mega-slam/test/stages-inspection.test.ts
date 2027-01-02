@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { after, beforeEach, test } from 'node:test'
+import { SKIP_LABEL } from '../src/core/form.ts'
 import type { RunController } from '../src/core/run.ts'
 import type { StageRegistry } from '../src/core/stage.ts'
 import { loadState, saveState } from '../src/core/state.ts'
@@ -116,6 +117,13 @@ void test('the architect asks the human and leaves with the checked spec', async
   assert.ok(decisions.includes('Как быть?') && decisions.includes('selected a'))
   assert.equal(turns(run).length, 2)
   assert.ok(lastTurn(run).includes('ask-01.md – они записаны в decisions.md'))
+  const again = join(run.built.runDir, 'ask-02.md')
+  await writeAsk(again)
+  await answer(run, { action: 'ask', questions_path: again })
+  run.built.ui.script.push(SKIP_LABEL)
+  await run.controller.showPrompts()
+  await settle(run.controller)
+  assert.ok(lastTurn(run).includes('ни на один вопрос раунда ответа нет'))
   const spec = await writeSpec(run)
   await answer(run, { action: 'spec', spec_path: spec.path, sha256: spec.sha256 })
   const result = outcome(run)

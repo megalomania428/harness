@@ -4,7 +4,7 @@
 // The stand framework: the files of one scenario, the drivers of pi-web, of a terminal
 // Pi in the RPC mode and of its TUI under tmux, and the node:test wrapper of a
 // scenario. It runs inside the stand image, see scripts/stand.sh: MS_STAND_PREFIX names
-// the npm prefix with Pi, pi-subagents and pi-web of their releases.
+// the npm prefix with Pi, pi-subagents, pi-web and the tarball of the package.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import {
@@ -20,7 +20,6 @@ import { fileURLToPath } from 'node:url'
 import type { Rule } from './provider.ts'
 const LIB = dirname(fileURLToPath(import.meta.url))
 const STAND = dirname(LIB)
-const PACKAGE = dirname(STAND)
 const FIXTURES = join(STAND, 'fixtures')
 export const SETUP_HEAD = 'Модератор: настройка прогона'
 export const IDLE_HEAD = 'Модератор: простой агента'
@@ -56,6 +55,7 @@ function required (name: string): string {
 const modules = (): string => join(required('MS_STAND_PREFIX'), 'node_modules')
 const piCli = (): string =>
   join(modules(), '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js')
+const installed = (): string => join(modules(), '@raven428', 'mega-slam')
 export async function sleep (ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms)) // DevSkim: ignore DS172411
 }
@@ -204,14 +204,14 @@ import { setupStage } from './setup/index.ts'
 import { standStage } from './stand-stage.ts'
 export const STAGES: StageRegistry = { setup: setupStage, inspection: standStage }
 `
-// A copy of the package with the fixtures of the scenario; the rest of the scenarios
-// load the package itself.
+// A copy of the installed package with the fixtures of the scenario; the rest of the
+// scenarios load that package itself. npm puts its dependencies beside it in the prefix.
 function packageCopy (root: string, options: Options): string {
   const copy = join(root, 'mega-slam')
   mkdirSync(copy)
-  cpSync(join(PACKAGE, 'package.json'), join(copy, 'package.json'))
-  cpSync(join(PACKAGE, 'src'), join(copy, 'src'), { recursive: true })
-  symlinkSync(join(PACKAGE, 'node_modules'), join(copy, 'node_modules'))
+  cpSync(join(installed(), 'package.json'), join(copy, 'package.json'))
+  cpSync(join(installed(), 'src'), join(copy, 'src'), { recursive: true })
+  symlinkSync(modules(), join(copy, 'node_modules'))
   const stages = join(copy, 'src', 'stages')
   if (options.registry === 'core') {
     cpSync(join(FIXTURES, 'stage.ts'), join(stages, 'stand-stage.ts'))
@@ -272,7 +272,7 @@ function layout (options: Options): Fixture {
     compaction: { enabled: false },
     retry: { enabled: false },
     packages: [join(modules(), '@raven428', 'pi-subagents'),
-      copy ? packageCopy(root, options) : PACKAGE],
+      copy ? packageCopy(root, options) : installed()],
     extensions
   }))
   writeFileSync(join(root, 'web-config.json'), '{}\n')
