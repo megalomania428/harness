@@ -84,13 +84,26 @@ func (c *Container) Run(ctx context.Context, dir string, env []string, script st
 		"npm_config_cache=" + filepath.Join(c.cache, "npm")}, env...) {
 		args = append(args, "--env", kv)
 	}
+	args = append(args, passedEnv()...)
+	args = append(args, "--", c.image, "-euo", "pipefail", "-c", script)
+	return runContainer(ctx, name, args)
+}
+
+// Podman runs a container with the variables of the runner: args are the options, the
+// image and its command. Its output goes to stderr, apart from the outputs on stdout.
+func Podman(ctx context.Context, args []string) error {
+	name := "bulge-" + rand.Text()
+	all := append([]string{"run", "--name", name, "--rm", "--network=host"}, passedEnv()...)
+	return runContainer(ctx, name, append(all, args...), ci.WithCommandStdout(os.Stderr))
+}
+
+func passedEnv() (args []string) {
 	for _, key := range passed {
 		if os.Getenv(key) != "" {
 			args = append(args, "--env", key)
 		}
 	}
-	args = append(args, "--", c.image, "-euo", "pipefail", "-c", script)
-	return runContainer(ctx, name, args)
+	return args
 }
 
 // refresh pulls the image and falls back to the local one.
@@ -120,14 +133,16 @@ func refresh(ctx context.Context, image string) error {
 
 // runContainer runs a podman run command whose container has a name of its own. A
 // cancelled context must not just kill the client: that leaves the container running.
-func runContainer(ctx context.Context, name string, args []string) error {
+func runContainer(ctx context.Context, name string, args []string,
+	opts ...ci.CommandOption) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	clientCtx, kill := context.WithCancel(context.WithoutCancel(ctx))
 	defer kill()
 	done := make(chan error, 1)
-	go func() { done <- ci.RunCommand(clientCtx, ci.WithCommand("podman", args...)) }()
+	opts = append(opts, ci.WithCommand("podman", args...))
+	go func() { done <- ci.RunCommand(clientCtx, opts...) }()
 	remove := func() error {
 		limit, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
 		defer cancel()

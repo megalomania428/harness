@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/megalomania428/harness/golang/internal/manifest"
+	"github.com/megalomania428/harness/golang/internal/notes"
 	"github.com/megalomania428/harness/golang/internal/release"
 )
 
@@ -18,7 +19,7 @@ func runEnsureRelease(ctx context.Context, root string) error {
 	if err != nil {
 		return err
 	}
-	target, err := releaseTarget(ctx, root)
+	target, err := releaseTarget(ctx, root, publisher.DryRun)
 	if err != nil {
 		return err
 	}
@@ -29,7 +30,7 @@ func runEnsureRelease(ctx context.Context, root string) error {
 	return writeOutputs("release_id=" + strconv.FormatInt(id, 10))
 }
 
-func releaseTarget(ctx context.Context, root string) (release.Target, error) {
+func releaseTarget(ctx context.Context, root string, dry bool) (release.Target, error) {
 	mode, err := manifest.Mode()
 	if err != nil {
 		return release.Target{}, err
@@ -45,8 +46,12 @@ func releaseTarget(ctx context.Context, root string) (release.Target, error) {
 	if err != nil {
 		return release.Target{}, err
 	}
+	body, err := notes.Generate(ctx, root, pkg, dry)
+	if err != nil {
+		return release.Target{}, err
+	}
 	tag := pkg.Name + "-v" + pkg.Version
-	return release.Target{Tag: tag, Name: tag}, nil
+	return release.Target{Tag: tag, Name: tag, Body: body}, nil
 }
 
 // writeOutputs appends key=value lines to GITHUB_OUTPUT, or prints them without it.
