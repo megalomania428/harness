@@ -24,13 +24,14 @@ The checks of a package are the jobs of its recipe. `bulge deps` downloads the r
 - `pre-integration` – `scripts/integration.sh`: `npm ci`, then `test/integration/*.test.ts` on a terminal Pi in the RPC mode with the provider stub of `test/integration/fixtures/`.
   - Pi and `pi-subagents` of `bulge deps` are installed into one temporary prefix.
   - A skipped or missing test fails it.
+- `pre-new-git` – `scripts/new-git.sh`: runs on the host, builds an image with git from Debian sid over `node-builder` and runs `npm ci` and `npm test` in it. It fails when that git is not newer than the one of `node-builder`.
 - `post`, `post-stand-2` and `post-stand-3` – the batches of the stand, see «Stand».
 
 Run `pre` before finishing any task that changes the package. `package-lock.json` is committed and `npm ci` follows it. A change of `golang/` or of a recipe takes the Go steps and `bulge check` of the full check.
 
 ### Full check
 
-The full check repeats the jobs `tests`, `linters` and `MegaLinter` of `.github/workflows/repo-test.yaml` and the jobs `pre` and `pre-integration` of `mega-slam` over the whole tree, on a separate copy of it, never in the work tree.
+The full check repeats the jobs `tests`, `linters` and `MegaLinter` of `.github/workflows/repo-test.yaml` and the jobs `pre`, `pre-integration` and `pre-new-git` of `mega-slam` over the whole tree, on a separate copy of it, never in the work tree.
 
 It runs on `coder@coding`, in a `tmux` session of your own. Pick the name `harness-check-` with a random suffix and create the session with `tmux new-session -d -s <name>`, which refuses a name already in use. Run the block in it from the root of the work tree:
 
@@ -61,6 +62,7 @@ It runs on `coder@coding`, in a `tmux` session of your own. Pick the name `harne
   "${tmp}/go/bulge" deps
   BULGE_TARGET=pre "${tmp}/go/bulge" test
   BULGE_TARGET=pre-integration "${tmp}/go/bulge" test
+  BULGE_TARGET=pre-new-git "${tmp}/go/bulge" test
   rm -rf pi-dev/mega-slam/node_modules .bulge
   base=https://raw.githubusercontent.com/megalomania428/container-images/refs/heads/master
   curl -fsSL -o "${tmp}/check-linters.sh" \
@@ -102,7 +104,9 @@ The subshell stops at the first failed command, so the check passes only when it
   - For example, `src/core/run.ts` is tested in `test/core-run.test.ts` and `src/stages/setup/index.ts` in `test/stages-setup.test.ts`.
   - The run state builder and the fakes of Pi and `pi-subagents` are in `test/run-builder.ts`.
 - Git fixtures are temporary repositories under `os.tmpdir()` with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and a fixed identity, so the configuration of the host cannot break them.
-- Tests do not use the internet. The only external programs are `git` and `flock`; the integration tests of `test/integration/` also run the Pi that `scripts/integration.sh` installed.
+- Tests do not use the internet. The only external programs are `git` and `flock`.
+  - The tests of the `tree=` command of `common/report.md` also run `sh` and the utilities of that command: `env`, `sed`, `mktemp` and `rm`.
+  - The integration tests of `test/integration/` also run the Pi that `scripts/integration.sh` installed.
 
 ### Go tests
 
