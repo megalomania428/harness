@@ -1,0 +1,37 @@
+---
+# cspell:ignore subagents
+image: ghcr.io/megalomania428/node-builder:latest
+deps:
+  - name: pi
+    repo: megalomania428/update-graves
+    tag: pi-v0.85.1p004
+    asset: pi-0_85_1-p004.tgz
+  - name: subagents
+    repo: megalomania428/update-graves
+    tag: pi-subagents-v0.69.0p012
+    asset: pi-subagents-0_69_0-p012.tgz
+  - name: web
+    repo: megalomania428/update-graves
+    tag: pi-web-v1.202609.0p025
+    asset: pi-web-1_202609_0-p025.tgz
+tests:
+  pre:
+    timeout: 15
+    steps:
+      - bash scripts/check.sh
+    jobs:
+      - name: integration
+        steps:
+          - bash scripts/integration.sh
+  post:
+    host: true
+    timeout: 20
+    steps:
+      - bash scripts/stand.sh --batch 1/3
+    jobs:
+      - name: stand-2
+        steps:
+          - bash scripts/stand.sh --batch 2/3
+      - name: stand-3
+        steps:
+          - bash scripts/stand.sh --batch 3/3
