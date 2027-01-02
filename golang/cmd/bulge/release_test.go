@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,6 +36,10 @@ func newReleaseRepo(t *testing.T, env map[string]string) *releaseRepo {
 		"GITHUB_OUTPUT": repo.output, "GITHUB_REF_NAME": "topic",
 		"GITHUB_REF_TYPE": "branch", "GITHUB_REPOSITORY": "o/n",
 		"GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_NUMBER": "42",
+		"LLM_URL": "", "LLM_NAME": "", "LLM_KEY": "",
+		"SEARCH_MCP_URL": "", "SEARCH_MCP_KEY": "",
+		"FETCH_MCP_URL": "", "FETCH_MCP_KEY": "",
+		"NOTES_EXTENSIONS": "", "NOTES_IMAGE": "", "NOTES_TIMEOUT": "",
 	}
 	for name, value := range env {
 		values[name] = value
@@ -46,6 +51,13 @@ func newReleaseRepo(t *testing.T, env map[string]string) *releaseRepo {
 		"alpha/package.json": `{"version":"1.2.3"}`,
 		"alpha/build.yaml":   "image: img\ntests:\n  pre:\n    steps: [a]\n",
 	})
+	for _, args := range [][]string{{"add", "-A"}, {"-c", "user.name=Test", "-c",
+		"user.email=test@example.com", "commit", "-qm", "initial"}} {
+		command := exec.Command("git", append([]string{"-C", repo.root}, args...)...)
+		if out, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v: %s", args, err, out)
+		}
+	}
 	if err := os.WriteFile(repo.output, []byte("sentinel\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -152,9 +164,11 @@ func Test_runEnsureRelease(t *testing.T) {
 		"GITHUB_REF_NAME": "alpha-v9.0.0"}
 	const draft = `POST /repos/o/n/releases {"body":"branch [topic] build from recent ` +
 		`commit","draft":true,"name":"branch [topic] binaries","tag_name":"v999"}`
-	const created = `POST /repos/o/n/releases {"draft":false,"name":"alpha-v1.2.3",` +
-		`"tag_name":"alpha-v1.2.3"}`
-	const updated = `PATCH /repos/o/n/releases/5 {"name":"alpha-v1.2.3"}`
+	const body = `"body":"## Package\nalpha 1.2.3\n## First release\nThis is the first ` +
+		`release of the package.\n\nGenerated without LLM release notes."`
+	const created = `POST /repos/o/n/releases {` + body + `,"draft":false,` +
+		`"name":"alpha-v1.2.3","tag_name":"alpha-v1.2.3"}`
+	const updated = `PATCH /repos/o/n/releases/5 {` + body + `,"name":"alpha-v1.2.3"}`
 	tests := []struct {
 		name      string
 		env       map[string]string
