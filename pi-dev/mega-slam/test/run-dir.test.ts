@@ -3,7 +3,7 @@ import { mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { InvalidArgumentError, StepFailedError } from '../src/errors.ts'
-import { createRunDir } from '../src/run-dir.ts'
+import { createRunDir, DEFAULT_SPECS_REPO } from '../src/run-dir.ts'
 import { git, initRepo, tempDir, withEnv, write } from './helpers.ts'
 const root = await tempDir()
 after(async () => { await rm(root, { recursive: true, force: true }) })
@@ -63,6 +63,9 @@ void test('parallel calls get different numbers', async () => {
     await createRunDir({ mainDir: main, specsRepo, slug, topic: 'five', now })))
   const numbers = rels.map((rel) => rel.split('/').at(-1)?.slice(9, 11) ?? '').sort()
   assert.deepEqual(numbers, ['01', '02', '03', '04', '05'])
+})
+void test('the specs repository has a fixed default', () => {
+  assert.equal(DEFAULT_SPECS_REPO, '/workspace/vscode/agent/man4llm')
 })
 void test('without specsRepo the run goes to SPECS_REPO', async () => {
   const fromEnv = join(root, 'env-specs')

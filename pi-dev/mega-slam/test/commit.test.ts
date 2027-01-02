@@ -6,7 +6,7 @@ import { after, test } from 'node:test'
 import { commitProject, commitRunDir } from '../src/commit.ts'
 import { InvalidArgumentError, StepFailedError } from '../src/errors.ts'
 import {
-  addSubmodule, git, initRepo, moveSubmodule, tempDir, write
+  addSubmodule, git, initRepo, moveSubmodule, tempDir, withEnv, write
 } from './helpers.ts'
 const root = await tempDir()
 after(async () => { await rm(root, { recursive: true, force: true }) })
@@ -66,6 +66,21 @@ void test('run directories off the pattern or the repository are refused', async
   for (const run of bad) {
     await assert.rejects(commitRunDir(run, { specsRepo }), InvalidArgumentError)
   }
+})
+void test('a commit is by the author of the git configuration', async () => {
+  const main = await signingRepo('author')
+  git(main, 'config', 'user.name', 'Owner')
+  git(main, 'config', 'user.email', 'owner@example.com')
+  await writeFile(join(main, 'a.txt'), 'a\n')
+  const fixed = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME',
+    'GIT_COMMITTER_EMAIL']
+  // withEnv restores the identity of the fixtures, which would win over the config.
+  await withEnv(Object.fromEntries(fixed.map((name) => [name, ''])), async () => {
+    for (const name of fixed) Reflect.deleteProperty(process.env, name)
+    await commitProject(main, 'by the owner')
+  })
+  assert.equal(git(main, 'log', '-1', '--format=%an <%ae>, %cn <%ce>'),
+    'Owner <owner@example.com>, Owner <owner@example.com>')
 })
 void test('the project commit takes only the given paths or all changes', async () => {
   const main = await signingRepo('project')

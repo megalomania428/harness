@@ -7,6 +7,7 @@
 ## Вопрос
 
 - {{question}}
+  <!-- R255 -->
 - Файлы для ответа: {{inputs}}
 
 {{> common/consult-rules}}
