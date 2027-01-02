@@ -1,0 +1,18 @@
+---
+name: Set up bulge
+description: Build the repository's copy of bulge and add it to PATH.
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        cache: false
+        check-latest: false
+        go-version-file: golang/go.mod
+    - name: Build bulge
+      shell: bash
+      run: |
+        mkdir -p "${RUNNER_TEMP}/bulge-bin"
+        go -C golang build -o "${RUNNER_TEMP}/bulge-bin/bulge" ./cmd/bulge
+        printf '%s\n' "${RUNNER_TEMP}/bulge-bin" >>"${GITHUB_PATH}"

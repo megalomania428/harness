@@ -1,149 +1,125 @@
 # kics-scan disable=555ab8f9-2001-455e-a077-f2d0f41e2fb9
-# cspell:ignore dependabot ncipollo
+# cspell:ignore dependabot esac
 ---
 name: build
 on:
   pull_request:
   push:
     tags:
-      - "mega-slam-v*"
-  # The weekly and the manual run take the latest releases of update-graves instead of
-  # the pinned ones, to see a break before the move to them; they publish nothing.
+      - "*-v*"
+  # The weekly and the manual run take the latest releases of the dependencies instead
+  # of the pinned ones, to see a break before the move to them.
   schedule:
     - cron: "33 12 * * 1"
   workflow_dispatch:
+    inputs:
+      packages:
+        description: Packages separated by spaces or commas, all of them when empty
+        type: string
+        required: false
+        default: ""
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 permissions: {}
 jobs:
-  releases:
-    name: releases
-    timeout-minutes: 5
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    # Empty outside the weekly and the manual run: scripts/releases.sh then takes its own.
-    outputs:
-      pi: ${{ steps.latest.outputs.pi }}
-      subagents: ${{ steps.latest.outputs.subagents }}
-      web: ${{ steps.latest.outputs.web }}
-    steps:
-      - name: latest releases
-        id: latest
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # The list has no strict order; a release may carry tarballs of other packages.
-        run: |
-          list="${RUNNER_TEMP}/releases.json"
-          gh api --paginate --slurp \
-            'repos/megalomania428/update-graves/releases?per_page=100' >"${list}"
-          for pair in pi:pi subagents:pi-subagents web:pi-web; do
-            url="$(jq -er --arg name "${pair#*:}" '
-              [.[][] | select((.draft or .prerelease) | not)
-                | select(.tag_name | startswith($name + "-v"))]
-              | max_by([.tag_name | scan("[0-9]+") | tonumber])
-              | [.assets[]? | select(.name | test("^" + $name + "-[0-9].*[.]tgz$"))
-                | .browser_download_url]
-              | if length == 1 then .[0]
-                else error("no single tarball of " + $name) end' "${list}")"
-            echo "${pair%%:*}=${url}" | tee -a "${GITHUB_OUTPUT}"
-          done
-  check:
-    name: check
-    needs: releases
-    # Pull requests from forks and dependabot neither build nor publish the draft.
+  prepare:
+    name: prepare
+    # Pull requests from forks and dependabot neither build nor publish the draft; the
+    # other jobs are skipped with this one or repeat the condition.
     if: github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]')
     timeout-minutes: 33
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
+    outputs:
+      packages: ${{ steps.matrix.outputs.packages }}
+      has_packages: ${{ steps.matrix.outputs.has_packages }}
+      mode: ${{ steps.matrix.outputs.mode }}
+      release_id: ${{ steps.release.outputs.release_id }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
-      - name: match the tag to the package version
-        if: github.ref_type == 'tag'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version="$(jq -r .version pi-dev/mega-slam/package.json)"
-          if [[ "${TAG}" != "mega-slam-v${version}" ]]; then
-            echo "::error::tag ${TAG} is not mega-slam-v${version} of package.json"
-            exit 1
-          fi
-      - name: integration
-        env:
-          MS_PI_URL: ${{ needs.releases.outputs.pi }}
-          MS_SUBAGENTS_URL: ${{ needs.releases.outputs.subagents }}
-        run: pi-dev/mega-slam/scripts/integration.sh
-      - name: check
-        run: pi-dev/mega-slam/scripts/check.sh
-      - uses: actions/upload-artifact@v7
+      # Only the ignored .bulge/ hides foreign files from the search for recipes.
+      - name: checkout release notes extensions
+        uses: actions/checkout@v7
         with:
-          name: mega-slam
-          path: pi-dev/mega-slam/out/mega-slam-*.tgz
-          if-no-files-found: error
-          retention-days: 1
-  stand:
-    name: stand ${{ matrix.batch }}
-    needs: releases
-    timeout-minutes: 20
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        batch: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          submodules: recursive
+          repository: megalomania428/github-actions
+          ref: master
+          path: .bulge/github-actions
           persist-credentials: false
-      - name: stand
+      - uses: ./.github/actions/setup-bulge
+      - name: matrix
+        id: matrix
         env:
-          BATCH: ${{ matrix.batch }}/${{ strategy.job-total }}
-          MS_PI_URL: ${{ needs.releases.outputs.pi }}
-          MS_SUBAGENTS_URL: ${{ needs.releases.outputs.subagents }}
-          MS_WEB_URL: ${{ needs.releases.outputs.web }}
-        run: pi-dev/mega-slam/scripts/stand.sh --batch "${BATCH}"
-  publish:
-    name: publish
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
-    needs:
-      - check
-      - stand
-    timeout-minutes: 10
-    runs-on: ubuntu-24.04
+          GH_TOKEN: ${{ github.token }}
+          BULGE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' &&
+            inputs.packages || '' }}
+        run: bulge matrix
+      - name: ensure release
+        id: release
+        if: steps.matrix.outputs.has_packages == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BULGE_MODE: ${{ steps.matrix.outputs.mode }}
+          LLM_URL: ${{ secrets.LLM_API_URL }} # gitleaks:allow
+          LLM_NAME: ${{ secrets.LLM_API_MDL2PI }} # gitleaks:allow
+          LLM_KEY: ${{ secrets.LLM_API_KEY }}
+          SEARCH_MCP_URL: ${{ secrets.SEARCH_MCP_URL }}
+          SEARCH_MCP_KEY: ${{ secrets.SEARCH_MCP_KEY }}
+          FETCH_MCP_URL: ${{ secrets.FETCH_MCP_URL }}
+          FETCH_MCP_KEY: ${{ secrets.FETCH_MCP_KEY }}
+          NOTES_EXTENSIONS: ${{ github.workspace }}/.bulge/github-actions/review-pi_dev
+        # The model writes to the repository it gets, and post steps read the work tree.
+        run: |
+          copy=$(mktemp -d "${RUNNER_TEMP}/repo.XXXXXX")
+          cp -a . "${copy}/"
+          cd "${copy}"
+          bulge ensure-release
+  packages:
+    name: ${{ matrix.package }}
+    needs: prepare
+    if: needs.prepare.outputs.has_packages == 'true'
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.packages) }}
+    uses: ./.github/workflows/bulge-package.yaml
+    with:
+      package: ${{ matrix.package }}
+      deps: ${{ toJSON(matrix.deps) }}
+      has_pre: ${{ matrix.has_pre }}
+      pre: ${{ toJSON(matrix.pre) }}
+      has_post: ${{ matrix.has_post }}
+      post: ${{ toJSON(matrix.post) }}
+      mode: ${{ needs.prepare.outputs.mode }}
+      release_id: ${{ needs.prepare.outputs.release_id }}
+  packages-green:
+    name: packages green
+    needs:
+      - prepare
+      - packages
+    if: always() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: mega-slam
-          path: ${{ runner.temp }}/mega-slam-out
-      # A pull request adds its tarball to the draft v999 named after its branch, a pushed
-      # tag again replaces the asset of its release.
-      - name: publish
-        uses: ncipollo/release-action@v1
-        with:
-          tag: ${{ github.ref_type == 'tag' && github.ref_name || 'v999' }}
-          name: >-
-            mega-slam ${{ github.ref_type == 'tag' && github.ref_name ||
-            format('branch [{0}] binaries', github.head_ref) }}
-          body: >-
-            ${{ github.ref_type != 'tag' &&
-            format('branch [{0}] build from recent commit', github.head_ref) || '' }}
-          draft: ${{ github.ref_type != 'tag' }}
-          allowUpdates: true
-          updateOnlyUnreleased: ${{ github.ref_type != 'tag' }}
-          omitBodyDuringUpdate: ${{ github.ref_type == 'tag' }}
-          generateReleaseNotes: ${{ github.ref_type == 'tag' }}
-          replacesArtifacts: true
-          artifacts: ${{ runner.temp }}/mega-slam-out/*.tgz
-          artifactErrorsFailBuild: true
+      # A skipped matrix passes only when prepare has chosen no packages.
+      - name: check packages
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          HAS_PACKAGES: ${{ needs.prepare.outputs.has_packages }}
+          PACKAGES: ${{ needs.packages.result }}
+        run: |
+          echo "prepare=${PREPARE} has_packages=${HAS_PACKAGES} packages=${PACKAGES}"
+          case "${PREPARE}/${HAS_PACKAGES}/${PACKAGES}" in
+            success/true/success | success/false/skipped) ;;
+            *) exit 1 ;;
+          esac

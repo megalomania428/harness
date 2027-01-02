@@ -1,0 +1,126 @@
+# kics-scan disable=555ab8f9-2001-455e-a077-f2d0f41e2fb9
+---
+name: bulge package
+on:
+  workflow_call:
+    inputs:
+      package:
+        type: string
+        required: true
+      deps:
+        type: string
+        required: true
+      has_pre:
+        type: boolean
+        required: true
+      pre:
+        type: string
+        required: true
+      has_post:
+        type: boolean
+        required: true
+      post:
+        type: string
+        required: true
+      mode:
+        type: string
+        required: true
+      release_id:
+        type: string
+        required: true
+permissions: {}
+env:
+  BULGE_PACKAGE: ${{ inputs.package }}
+jobs:
+  pre:
+    name: ${{ matrix.target }}
+    # Evaluated before the matrix expands, so the null of a package without tests is
+    # never read.
+    if: inputs.has_pre
+    timeout-minutes: ${{ matrix.timeout }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.pre) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bulge
+      # jscpd:ignore-start
+      - name: deps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BULGE_DEPS: ${{ inputs.deps }}
+        run: bulge deps
+      - name: test
+        env:
+          BULGE_TARGET: ${{ matrix.target }}
+        run: bulge test
+        # jscpd:ignore-end
+  build:
+    name: build
+    needs: pre
+    # A skip counts only for a package without tests: failed or cancelled ones stop it.
+    if: ${{ !cancelled() && (needs.pre.result == 'success' ||
+      (!inputs.has_pre && needs.pre.result == 'skipped')) }}
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      asset: ${{ steps.upload.outputs.asset }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bulge
+      - name: pack
+        env:
+          BULGE_MODE: ${{ inputs.mode }}
+        run: bulge pack
+      - name: upload
+        id: upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BULGE_MODE: ${{ inputs.mode }}
+          BULGE_RELEASE_ID: ${{ inputs.release_id }}
+        run: bulge upload
+  post:
+    name: ${{ matrix.target }}
+    needs: build
+    # Without !cancelled() a skipped pre would skip this job too.
+    if: ${{ !cancelled() && needs.build.result == 'success' && inputs.has_post }}
+    timeout-minutes: ${{ matrix.timeout }}
+    runs-on: ${{ matrix.runner }}
+    # A draft is visible only to a token with write access.
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.post) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bulge
+      - name: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BULGE_MODE: ${{ inputs.mode }}
+          BULGE_RELEASE_ID: ${{ inputs.release_id }}
+          BULGE_ASSET: ${{ needs.build.outputs.asset }}
+        run: bulge fetch
+      # jscpd:ignore-start
+      - name: deps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BULGE_DEPS: ${{ inputs.deps }}
+        run: bulge deps
+      - name: test
+        env:
+          BULGE_TARGET: ${{ matrix.target }}
+        run: bulge test
+        # jscpd:ignore-end

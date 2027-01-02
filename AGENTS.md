@@ -1,50 +1,67 @@
 # AGENTS.md
 
-<!-- cspell:ignore userns gpgsign NOSYSTEM pipefail subshell -->
+<!-- cspell:ignore userns gpgsign NOSYSTEM pipefail subshell GOMODCACHE GOCACHE MEGALIPASE gotests cweill aquasec testdata -->
 
-Pi packages of the LLM agent harness, one per `pi-dev/<package>/`; `README.md` describes the layout, the installation and the releases.
+Pi packages of the LLM agent harness, one per `pi-dev/<package>/`, and `bulge` of `golang/`, which tests, packs and releases them by their recipes `build.yaml`. `README.md` describes the layout, the recipe, the commands and variables of `bulge`, the workflows and the releases.
 
 ## Running Node
 
-Node runs only inside the image `ghcr.io/megalomania428/node-builder:latest`. `pi-dev/mega-slam/scripts/check.sh` pulls it and runs itself there through `podman run --rm --init --network=host --userns=keep-id`, mounting the package, the caches and a temporary `HOME` at the same paths. Variables:
+Node runs only inside the image of the recipe, `ghcr.io/megalomania428/node-builder:latest` for `mega-slam`. `bulge` starts a new container for every step and mounts the root of the repository, the cache and a temporary `HOME` at the same paths. The stand runs on the host and starts its containers itself.
 
-- `MS_IMAGE` – image, default `ghcr.io/megalomania428/node-builder:latest`;
-- `MS_CACHE_DIR` – npm cache, default `~/.cache/mega-slam`;
-- `MS_OUT_DIR` – directory of the tarball, default `out/` of the package;
-- `GITHUB_REF_TYPE`, `GITHUB_RUN_NUMBER`, `GITHUB_RUN_ATTEMPT` – passed on for the version of the tarball.
+- `BULGE_CACHE_DIR` – the cache, `~/.cache/bulge` by default, with the npm cache in its `npm/`.
+- `GITHUB_RUN_NUMBER` and `GITHUB_RUN_ATTEMPT` – the version of a draft tarball, `0` by default.
+- `GITHUB_REF_TYPE` and both numbers are passed to the steps in containers.
 
 ## Checks
 
-`pi-dev/mega-slam/scripts/check.sh` is the first step of the CI job `tests`: it runs every check of the package in order, prints `rc=<code>` after each step and stops at the first failure:
+The checks of a package are the jobs of its recipe. `bulge deps` downloads the releases they need, `bulge test` runs one job, see «Local runs» of `README.md`. Scripts of `mega-slam` print `rc=<code>` after each step. `check.sh` and `integration.sh` stop at the first failure, `stand.sh` stops at a failed preparation step, but after a failed scenario it runs the rest of the batch and fails at the end.
 
-1. `npm ci`;
-2. `npm run typecheck` – `tsc` without output files;
-3. `npm test` – `node --test` over `test/*.test.ts`;
-4. `npm run lint` – `ts-standard`;
-5. `npm pack`, named as the asset of the release or the draft, see «Releases and drafts» of `README.md`.
+- `pre` – `scripts/check.sh`:
+  1. `npm ci`;
+  2. `npm run typecheck` – `tsc` without output files;
+  3. `npm test` – `node --test` over `test/*.test.ts`;
+  4. `npm run lint` – `ts-standard`.
+- `pre-integration` – `scripts/integration.sh`: `npm ci`, then `test/integration/*.test.ts` on a terminal Pi in the RPC mode with the provider stub of `test/integration/fixtures/`.
+  - Pi and `pi-subagents` of `bulge deps` are installed into one temporary prefix.
+  - A skipped or missing test fails it.
+- `post`, `post-stand-2` and `post-stand-3` – the batches of the stand, see «Stand».
 
-Run it before finishing any task. `package-lock.json` is committed and `npm ci` follows it.
-
-`pi-dev/mega-slam/scripts/integration.sh` is the second step of the job `tests` and runs before `check.sh` in the job `check` of `build.yaml`. In the same image it runs `npm ci`, fetches the release tarballs of Pi and `pi-subagents` that `scripts/releases.sh` names (`MS_PI_URL` and `MS_SUBAGENTS_URL` replace them) and installs both into one prefix.
-
-Then it runs `test/integration/*.test.ts` on a terminal Pi in the RPC mode with the provider stub of `test/integration/fixtures/`. It prints `rc=<code>` after each step, and a skipped or missing test fails it.
+Run `pre` before finishing any task that changes the package. `package-lock.json` is committed and `npm ci` follows it. A change of `golang/` or of a recipe takes the Go steps and `bulge check` of the full check.
 
 ### Full check
 
-The full check repeats the jobs `tests`, `linters` and `MegaLinter` of `.github/workflows/repo-test.yaml` over the whole tree, on a separate copy of it, never in the work tree. On `coder@coding`, in a `tmux` session of your own: pick the name `harness-check-` with a random suffix, create the session with `tmux new-session -d -s <name>`, which refuses a name already in use, and run the block in it from the root of the work tree:
+The full check repeats the jobs `tests`, `linters` and `MegaLinter` of `.github/workflows/repo-test.yaml` and the jobs `pre` and `pre-integration` of `mega-slam` over the whole tree, on a separate copy of it, never in the work tree.
+
+It runs on `coder@coding`, in a `tmux` session of your own. Pick the name `harness-check-` with a random suffix and create the session with `tmux new-session -d -s <name>`, which refuses a name already in use. Run the block in it from the root of the work tree:
 
 ```bash
 (
   set -euo pipefail
   tmp=$(mktemp -d /var/tmp/harness-check.XXXXXX)
   echo "${tmp}"
-  rsync -a --exclude=.git --exclude=node_modules --exclude=/pi-dev/mega-slam/out \
-    ./ "${tmp}/tree/"
+  rsync -a --exclude=.git --exclude=node_modules --exclude=/.bulge ./ "${tmp}/tree/"
   cd "${tmp}/tree"
   git init -q && git add -A && git -c commit.gpgsign=false commit -qm check
-  pi-dev/mega-slam/scripts/check.sh
-  pi-dev/mega-slam/scripts/integration.sh
-  rm -rf pi-dev/mega-slam/node_modules pi-dev/mega-slam/out
+  mod="${HOME}/.cache/bulge/mod"
+  mkdir -p "${mod}" "${tmp}/go" "${tmp}/tmp"
+  export TMPDIR="${tmp}/tmp"
+  podman run --rm --init --network=host --userns=keep-id \
+    --name "check-${tmp##*.}-go" -v "${PWD}:${PWD}" -v "${mod}:${mod}" \
+    -v "${tmp}/go:${tmp}/go" -v "${tmp}/tmp:${tmp}/tmp" -w "${PWD}" \
+    -e TMPDIR="${tmp}/tmp" -e GOMODCACHE="${mod}" \
+    -e GOCACHE="${tmp}/go/cache" -e HOME="${tmp}/go" \
+    "mirror.gcr.io/library/golang:$(sed -n 's/^go //p' golang/go.mod)" bash -euc '
+      go -C golang mod verify
+      go -C golang build ./...
+      go -C golang vet ./...
+      go -C golang test -race -count=1 -timeout=300s ./...
+      CGO_ENABLED=0 go -C golang build -o "${HOME}/bulge" ./cmd/bulge'
+  "${tmp}/go/bulge" check
+  export BULGE_PACKAGE=mega-slam
+  "${tmp}/go/bulge" deps
+  BULGE_TARGET=pre "${tmp}/go/bulge" test
+  BULGE_TARGET=pre-integration "${tmp}/go/bulge" test
+  rm -rf pi-dev/mega-slam/node_modules .bulge
   base=https://raw.githubusercontent.com/megalomania428/container-images/refs/heads/master
   curl -fsSL -o "${tmp}/check-linters.sh" \
     "${base}/sources/linters-ubuntu-22_04/check-dir.sh"
@@ -55,12 +72,19 @@ The full check repeats the jobs `tests`, `linters` and `MegaLinter` of `.github/
     "${tmp}/github-actions"
   mkdir "${tmp}/runner"
   GITHUB_WORKSPACE="${tmp}/tree" RUNNER_TEMP="${tmp}/runner" \
-    GITHUB_RUN_ID="check-${tmp##*.}" \
+    GITHUB_RUN_ID="check-${tmp##*.}" MEGALIPASE='TRIVY_DB_REPOSITORY TRIVY_TIMEOUT' \
+    TRIVY_TIMEOUT=30m TRIVY_DB_REPOSITORY=mirror.gcr.io/aquasec/trivy-db:2 \
     bash "${tmp}/github-actions/megalinter/launch.sh" </dev/null
 )
 ```
 
-The subshell stops at the first failed command, so the check passes only when it ends with code 0. Keep the output, then remove the directory whose path it printed first and that `tmux` session, both by their exact names; the images stay as a cache.
+The `TRIVY_*` variables are there because the trivy database of ghcr often does not download in time on this host. A network failure of trivy, lychee or a Go download stops the block. It is a failure to download or to reach a host in the output, not a finding of a linter.
+
+1. Open a new subshell with `set -euo pipefail`, set `tmp` to the printed path, repeat all assignments and exports of the block except the one of `tmp`, and enter `${tmp}/tree`.
+2. A step is one top-level command of the block, so the `podman run` with the Go checks is one step. Repeat the failed step as a whole, up to three times, with the configuration as it is. Passed steps are not repeated.
+3. Run the rest of the block in the same subshell.
+
+The subshell stops at the first failed command, so the check passes only when it ends with code 0 or, after a network failure, the repeated step and all the steps below it have ended with code 0. Keep the output, then remove the directory whose path it printed first and that `tmux` session, both by their exact names; the images and the caches stay.
 
 ## Tests
 
@@ -80,9 +104,17 @@ The subshell stops at the first failed command, so the check passes only when it
 - Git fixtures are temporary repositories under `os.tmpdir()` with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and a fixed identity, so the configuration of the host cannot break them.
 - Tests do not use the internet. The only external programs are `git` and `flock`; the integration tests of `test/integration/` also run the Pi that `scripts/integration.sh` installed.
 
+### Go tests
+
+- New code of `golang/` gets tests: this is a standing explicit request. They cover decisions and refusals, not every function.
+- `github.com/cweill/gotests/gotests@v1.6.0`, installed outside the repository, makes the skeletons for the functions under test and does not change `go.mod`.
+- The network, GitHub and podman are replaced: a test HTTP server and a fake `podman` in `PATH`.
+- A test with a temporary git repository clears the inherited `GIT_*` variables, as `isolateGit` does.
+- Recipes for tests are created in temporary directories, not in `testdata`: `bulge check` would find them there.
+
 ### Stand
 
-`pi-dev/mega-slam/stand/` is the stand of the package: scenarios of whole runs on Pi, `pi-subagents` and pi-web of their releases with the provider stub, without a human. `scripts/stand.sh` runs them, see «Stand» in the README of the package; the job `stand` of `build.yaml` runs them in a matrix of batches.
+`pi-dev/mega-slam/stand/` is the stand of the package: scenarios of whole runs on Pi, `pi-subagents` and pi-web of their releases with the provider stub, without a human. `scripts/stand.sh` runs them, see «Stand» in the README of the package; the jobs `post`, `post-stand-2` and `post-stand-3` of its recipe run them in batches on the tarball from the draft.
 
 #### Rules
 
@@ -105,8 +137,11 @@ The subshell stops at the first failed command, so the check passes only when it
   - Only `**/*.test.ts` are excluded from jscpd and DevSkim: `helpers.ts`, `stand/lib/` and `stand/fixtures/` are linted as the test helpers of the package.
   - A finding of DevSkim on a local address takes a `DevSkim: ignore` comment on its line.
 - `stand/durations.json` holds the measured durations that `--batch` balances by; `--record` updates them after a run.
-- A task that adds or changes scenarios records their durations with `--record`; when a batch outgrows the limit of the CI job, it adds a batch to the matrix of `.github/workflows/build.yaml`.
-- The stand fetches the release tarballs and runs podman, tmux and pi-web: the limits of «Package tests» on the internet and external programs do not cover it.
+- A task that adds or changes scenarios records their durations with `--record`.
+  - When a batch outgrows the `timeout` of `post`, the task adds a job to the recipe `pi-dev/mega-slam/build.yaml`.
+  - Every job of `post` then gets the new number of batches in its `--batch <k>/<n>`.
+- The stand takes the tarballs of `bulge deps` and of `bulge pack` or `bulge fetch`.
+- The stand prepares its prefix over the network and runs podman, tmux and pi-web: the limits of «Package tests» on the internet and external programs do not cover it.
 
 ## Package `mega-slam`: layout and file ownership
 
@@ -121,7 +156,7 @@ The stages of the regulation are developed by parallel runs, the tasks 040–210
 - Task 260, the end-to-end run in the terminal: `src/stages/inspection/consult.ts` and `stand/end-to-end/`; it may change any file of the package.
 - Task 270, the end-to-end run in pi-web: `src/coordinator/stall.ts` and the web scenarios of `stand/end-to-end/`; it may change any file of the package.
 - Tasks 160–170 own `src/watch/` and `src/templates/watch/`, tasks 180–210 `src/coordinator/`.
-- The framework of the stand is shared, a task only adds to it: `stand/lib/`, `stand/fixtures/`, `stand/durations.json`, `scripts/stand.sh` and `scripts/releases.sh`.
+- The framework of the stand is shared, a task only adds to it: `stand/lib/`, `stand/fixtures/`, `stand/durations.json` and `scripts/stand.sh`.
 - The scenarios of the stand and their `helpers.ts` belong to the owner of their area: `stand/core/` to task 30, `stand/<stage>/` to the stage, `stand/watch/` to tasks 160–170, `stand/coordinator/` to tasks 180–210.
 - Tasks 220–230, the tool of the coordinator, share `src/coordinator/` and `stand/coordinator/` with tasks 180–210.
 - `src/stages/architect-checks.ts` holds the checks of the files an architect answer names, shared by stages 1–4: task 080 made it, the stage tasks only add to it.
