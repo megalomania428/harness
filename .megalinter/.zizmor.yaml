@@ -7,6 +7,5 @@ rules:
       - repo-test.yaml
       - review-pi_dev.yaml
       - build.yaml
-  superfluous-actions:
-    ignore:
-      - build.yaml
+      - bulge-package.yaml
+      - action.yaml

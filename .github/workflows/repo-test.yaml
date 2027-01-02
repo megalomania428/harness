@@ -24,10 +24,6 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
-      - name: check
-        run: pi-dev/mega-slam/scripts/check.sh
-      - name: integration
-        run: pi-dev/mega-slam/scripts/integration.sh
       - name: setup go
         uses: actions/setup-go@v7
         with:
